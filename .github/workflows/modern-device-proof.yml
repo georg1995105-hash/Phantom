@@ -68,13 +68,13 @@ jobs:
       matrix:
         include:
           - device: phone-api37
-            api: 37
+            api: '37.0'
             target: google_apis
             arch: x86_64
             profile: pixel_6
             ram: 4096M
           - device: tablet-api37
-            api: 37
+            api: '37.0'
             target: google_apis
             arch: x86_64
             profile: pixel_c
