@@ -191,14 +191,9 @@ jobs:
           pre-emulator-launch-script: bash scripts/ci_qr_camera.sh
           disable-animations: true
           script: |
-            set -e
             test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = "37"
             adb shell getprop ro.build.fingerprint
-            if [ "${{ matrix.device }}" = "phone-api37" ]; then
-              python3 scripts/ci_upgrade.py previous.apk app/build/outputs/apk/release/phantom-universal-release.apk
-            else
-              python3 scripts/ci_tablet.py
-            fi
+            if [ "${{ matrix.device }}" = "phone-api37" ]; then python3 scripts/ci_upgrade.py previous.apk app/build/outputs/apk/release/phantom-universal-release.apk; else python3 scripts/ci_tablet.py; fi
 
       - name: Test modern Google TV on the real signed APK
         if: matrix.device == 'tv-api36'
@@ -214,7 +209,6 @@ jobs:
           emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim
           disable-animations: true
           script: |
-            set -e
             test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = "36"
             adb shell getprop ro.build.fingerprint
             python3 scripts/ci_tv.py
