@@ -11,6 +11,7 @@ import time
 import xml.etree.ElementTree as ET
 import urllib.request
 from ci_verify_installed_native import verify_native
+from ci_endpoint_proof import processes, tunnels, persisted_state, tcp_probe, udp_dns_probe
 
 PACKAGE = "xyz.wraithnet.phantom"
 ACTIVITY = PACKAGE + "/.MainActivity"
@@ -30,8 +31,9 @@ def report_crash(kind, error, traceback):
 sys.excepthook = report_crash
 
 
-def node(label, attempts=8):
+def node(label, attempts=8, allow_legacy_update_prompt=False):
     launcher_recovered = False
+    legacy_prompt_dismissed = False
     # Native JNI tests can temporarily exhaust the shared CI emulator and
     # cause a SYSTEM launcher ANR (Pixel Launcher or AOSP Quickstep). Verify
     # that the focused ANR window belongs to a known launcher package before
@@ -44,6 +46,27 @@ def node(label, attempts=8):
             if label in values:
                 return item
         visible_text = " ".join((item.get("text") or "") for item in root.iter("node"))
+        if allow_legacy_update_prompt and not legacy_prompt_dismissed:
+            app_nodes = [item for item in root.iter("node") if item.get("package") == PACKAGE]
+            texts = {item.get("text", "") for item in app_nodes}
+            required = {"Обновление Phantom", "Позже", "Обновить"}
+            versions = [match for text in texts if
+                        (match := re.fullmatch(r"Версия (\d{1,3})\.(\d{1,3})\.(\d{1,3})", text))]
+            if (required <= texts and len(versions) == 1 and
+                    tuple(map(int, versions[0].groups())) >= (0, 3, 29)):
+                assert installed_version() == (55, "0.3.28"), "Historical OTA prompt is only expected on the baseline"
+                path = Path("upgrade-screens")
+                path.mkdir(exist_ok=True)
+                (path / "baseline-public-update-prompt.xml").write_text(ET.tostring(root, encoding="unicode"))
+                screenshot("baseline-public-update-prompt")
+                later = next(item for item in app_nodes if item.get("text") == "Позже")
+                left, top, right, bottom = map(int, re.findall(r"\d+", later.get("bounds", "")))
+                assert right > left and bottom > top
+                adb("shell", "input", "tap", str((left + right) // 2), str((top + bottom) // 2))
+                legacy_prompt_dismissed = True
+                print("Dismissed the observed public " + ".".join(versions[0].groups()) +
+                      " update offer on historical 0.3.28 via Later", flush=True)
+                continue
         known_launcher = ("Pixel Launcher isn't responding" in visible_text or
                           "Quickstep isn't responding" in visible_text)
         focused_window = adb("shell", "dumpsys", "window", "displays") if known_launcher else ""
@@ -188,12 +211,108 @@ def measured_full_install(apk, *flags):
 
 
 def shade_snapshot(name):
-    adb("shell", "uiautomator", "dump", "/sdcard/phantom-shade.xml")
-    xml = adb("shell", "cat", "/sdcard/phantom-shade.xml")
+    # A failed dump must never reuse an earlier open/closed shade observation.
+    command = ["adb", "shell"]
+    subprocess.check_output(command + ["rm", "-f", "/sdcard/phantom-shade.xml"], timeout=8)
+    subprocess.check_output(command + ["uiautomator", "dump", "/sdcard/phantom-shade.xml"], timeout=35)
+    xml = subprocess.check_output(command + ["cat", "/sdcard/phantom-shade.xml"], text=True, timeout=8)
     path = Path("upgrade-screens")
     path.mkdir(exist_ok=True)
     (path / (name + ".xml")).write_text(xml, encoding="utf-8")
     return ET.fromstring(xml)
+
+
+def scroll_home_actions_to_end(evidence_name, min_control_pixels):
+    previous = None
+    labels = ("Добавить подписку или ключ", "Сканировать QR-код подписки")
+    for attempt in range(7):
+        root = shade_snapshot(evidence_name + "-scroll-" + str(attempt))
+        app_nodes = [n for n in root.iter("node") if n.get("package") == PACKAGE]
+        viewports = [n for n in app_nodes if n.get("scrollable") == "true"]
+        assert len(viewports) == 1, "The combined Home page must have one scroll viewport"
+        viewport = tile_bounds(viewports[0])
+        navigation = [n for n in app_nodes if n.get("content-desc") == "Вкладка Главная"]
+        assert len(navigation) == 1
+        navigation_top = tile_bounds(navigation[0])[1]
+        actions = []
+        for label in labels:
+            matches = [n for n in app_nodes if n.get("content-desc") == label]
+            assert len(matches) == 1, "Missing final Home action: " + label
+            actions.append(tile_bounds(matches[0]))
+        geometry = tuple(actions)
+        if geometry == previous:
+            for label, bounds in zip(labels, actions):
+                assert viewport[0] <= bounds[0] < bounds[2] <= viewport[2]
+                assert viewport[1] <= bounds[1] < bounds[3] <= min(viewport[3], navigation_top), (
+                    "Bottom navigation covers the final action: " + label)
+                assert bounds[3] - bounds[1] >= min_control_pixels, "Final Home action is vertically clipped: " + label
+            qr = actions[1]
+            assert abs((qr[2] - qr[0]) - (qr[3] - qr[1])) <= 2, "The final circular QR action is clipped"
+            return
+        previous = geometry
+        if attempt < 6:
+            left, top, right, bottom = viewport
+            assert bottom - top > 80
+            adb("shell", "input", "swipe", str((left + right) // 2), str(bottom - 12),
+                str((left + right) // 2), str(top + 12), "350")
+    raise AssertionError("Home footer did not reach stable scroll-end geometry")
+
+
+def system_shade_visible(root):
+    # Status-bar clock/icons alone do not prove that the shade is open. These
+    # containers are present in the actual API 35/37 expanded hierarchies.
+    containers = {"notification_panel", "notification_stack_scroller",
+                  "quick_settings_panel", "quick_qs_panel", "qqs_tile_layout"}
+    for item in root.iter("node"):
+        if (item.get("package") == "com.android.systemui" and
+                item.get("resource-id", "").rsplit("/", 1)[-1] in containers):
+            bounds = tuple(map(int, re.findall(r"-?\d+", item.get("bounds", ""))))
+            if len(bounds) == 4 and bounds[2] > bounds[0] and bounds[3] > bounds[1]:
+                return True
+    return False
+
+
+def collapse_system_shade(evidence_name):
+    # `cmd statusbar collapse` returns before the closing animation finishes.
+    # Wait for the observed closed UI before the next expand command, otherwise
+    # the pending collapse can close that newly requested notification shade.
+    primary_error = sys.exc_info()[1]
+    try:
+        adb("shell", "cmd", "statusbar", "collapse")
+        for _ in range(6):
+            root = shade_snapshot(evidence_name + "-closed")
+            if not system_shade_visible(root):
+                return
+            time.sleep(.15)
+        screenshot(evidence_name + "-collapse-failure")
+        raise AssertionError("SystemUI shade did not finish closing before the next UI operation")
+    except Exception as cleanup_error:
+        if primary_error is None:
+            raise
+        # Keep the failed assertion as the primary error, with cleanup evidence.
+        print(f"SystemUI cleanup also failed: {cleanup_error}", flush=True)
+
+
+def open_system_shade(kind, evidence_name):
+    assert kind in ("settings", "notifications")
+    adb("shell", "cmd", "statusbar", "expand-" + kind)
+    for attempt in range(6):
+        root = shade_snapshot(evidence_name + "-opening-" + str(attempt))
+        if system_shade_visible(root):
+            return
+        screenshot(evidence_name + "-opening-failure-" + str(attempt))
+        if attempt in (0, 2):
+            bounds = [tuple(map(int, re.findall(r"-?\d+", n.get("bounds", ""))))
+                      for n in root.iter("node")]
+            bounds = [b for b in bounds if len(b) == 4 and b[2] > b[0] and b[3] > b[1]]
+            assert bounds, "Closed SystemUI observation has no display bounds"
+            width, height = max(b[2] for b in bounds), max(b[3] for b in bounds)
+            # A normal pull-down is allowed only after observing the closed
+            # shade. It cannot satisfy the name/state/pixel assertions below.
+            adb("shell", "input", "swipe", str(width // 4), "0", str(width // 4), str(height - 1), "450")
+        time.sleep(.15)
+    packages = sorted({n.get("package", "") for n in root.iter("node")})
+    raise AssertionError(f"SystemUI {kind} shade did not open; observed packages: {packages}")
 
 
 def prepare_visible_quick_tile():
@@ -211,45 +330,174 @@ def prepare_visible_quick_tile():
     raise AssertionError("Android did not add the Phantom Quick Settings tile")
 
 
-def assert_quick_tile_primary(expected_label, full_name, connected, evidence_name):
-    adb("shell", "cmd", "statusbar", "expand-settings")
+def tile_bounds(item):
+    bounds = tuple(map(int, re.findall(r"-?\d+", item.get("bounds", ""))))
+    assert len(bounds) == 4 and bounds[2] > bounds[0] and bounds[3] > bounds[1], "Tile has no visible bounds"
+    return bounds
+
+
+def matching_quick_tiles(root, full_name, connected):
+    state = "Подключено" if connected else "Отключено"
+    found = []
+    for item in root.iter("node"):
+        if item.get("package") != "com.android.systemui":
+            continue
+        compose = item.get("resource-id", "").rsplit("/", 1)[-1] in ("qs_tile_small", "qs_tile_large")
+        children = list(item.iter("node")) if compose else [item]
+        if not compose and not item.get("text", ""):
+            continue
+        if any("Phantom" in child.get("content-desc", "") and
+               (not full_name or full_name in child.get("content-desc", "")) and
+               state in child.get("content-desc", "") for child in children):
+            tile_bounds(item)
+            found.append(item)
+    return found
+
+
+def has_visible_tile_label(tile, expected_label):
+    left, top, right, bottom = tile_bounds(tile)
+    # Compose places the description on the icon and the visible TextView in
+    # its sibling. Restrict both to the same tile, never a notification/global label.
+    for child in tile.iter("node"):
+        text = child.get("text", "").split(", ", 1)[0].split("\n", 1)[0].strip()
+        if text != expected_label or child.get("package") != "com.android.systemui":
+            continue
+        if (tile.get("resource-id", "").endswith("/qs_tile_large") and
+                child.get("class") != "android.widget.TextView"):
+            continue
+        x1, y1, x2, y2 = tile_bounds(child)
+        if left <= x1 < x2 <= right and top <= y1 < y2 <= bottom:
+            return True
+    return False
+
+
+_shield_pixels = None
+
+
+def assert_country_icon_pixels(tile, expected_code, evidence_name):
+    """Read the rendered pixels, not TileService state or accessibility text."""
+    from PIL import Image, ImageOps
+    global _shield_pixels
+    icons = [n for n in tile.iter("node") if n.get("resource-id", "").endswith("/qs_tile_icon")]
+    assert len(icons) == 1, "Compact Phantom tile has no unique visible icon"
+    screenshot(evidence_name)
+    path = Path("upgrade-screens")
+    source = path / (evidence_name + ".png")
+    bounds = tile_bounds(icons[0])
+    with Image.open(source) as picture:
+        assert 0 <= bounds[0] < bounds[2] <= picture.width and 0 <= bounds[1] < bounds[3] <= picture.height
+        crop = picture.crop(bounds).convert("RGB")
+    crop.save(path / (evidence_name + "-icon.png"))
+    gray = ImageOps.grayscale(crop)
+    low, high = gray.getextrema()
+    assert high - low >= 30, "SystemUI icon crop is blank or illegible"
+    gray = ImageOps.autocontrast(gray)
+    corners = sorted(gray.getpixel(point) for point in (
+        (0, 0), (gray.width - 1, 0), (0, gray.height - 1), (gray.width - 1, gray.height - 1)))
+    if corners[1] < 128:
+        gray = ImageOps.invert(gray)
+    pixels = gray.resize((96, 96)).point(lambda value: 0 if value < 128 else 255).tobytes()
+    ocr_input = path / (evidence_name + "-icon-ocr.png")
+    ImageOps.expand(gray.resize((gray.width * 6, gray.height * 6), Image.Resampling.LANCZOS),
+                    border=30, fill=255).save(ocr_input)
+    version = subprocess.check_output(["tesseract", "--version"], text=True, timeout=10).splitlines()[0]
+    result = subprocess.run(["tesseract", str(ocr_input), "stdout", "-l", "eng", "--psm", "7",
+                             "--dpi", "300", "-c", "tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ"],
+                            capture_output=True, text=True, timeout=15, check=True)
+    observed = re.sub(r"\s+", "", result.stdout).upper()
+    proof = {"source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(), "crop_bounds": bounds,
+             "ocr_version": version, "ocr_stdout": result.stdout, "ocr_stderr": result.stderr,
+             "expected_code": expected_code, "observed_code": observed}
+    (path / (evidence_name + "-icon-ocr.json")).write_text(json.dumps(proof, indent=2) + "\n")
+    if expected_code is None:
+        assert observed not in ("DE", "SE"), "Disconnected tile retained a country icon"
+        if _shield_pixels is None:
+            _shield_pixels = pixels
+        else:
+            mismatch = sum(a != b for a, b in zip(_shield_pixels, pixels)) / len(pixels)
+            assert mismatch <= .01, "Disconnected icon differs from the initial Phantom shield control"
+        print("Visible SystemUI compact icon: Phantom shield negative control (OCR=" + repr(observed) + ")", flush=True)
+    else:
+        assert _shield_pixels is not None, "Missing initial visible Phantom shield negative control"
+        assert pixels != _shield_pixels, "Connected tile still renders the old Phantom shield"
+        assert observed == expected_code, f"Visible SystemUI icon must read {expected_code}, OCR read {observed!r}"
+        print(f"Visible SystemUI compact country icon: {expected_code} (actual PNG OCR)", flush=True)
+
+
+def enlarge_quick_tile(expected_label, evidence_name):
+    """Use Android's Edit UI when a full non-country node name needs a large tile."""
+    edit = None
+    for attempt in range(3):
+        root = shade_snapshot(evidence_name + "-expand-" + str(attempt))
+        edit = next((n for n in root.iter("node") if n.get("package") == "com.android.systemui" and
+                     (n.get("content-desc") in ("Edit", "Изменить", "Edit order of Quick Settings.") or
+                      n.get("resource-id", "").endswith("/edit"))), None)
+        if edit is not None:
+            break
+        bounds = [tuple(map(int, re.findall(r"-?\d+", n.get("bounds", "")))) for n in root.iter("node")]
+        bounds = [b for b in bounds if len(b) == 4]
+        width, height = max(b[2] for b in bounds), max(b[3] for b in bounds)
+        # The platform's own SystemUI TAPL uses a downward swipe in the first
+        # quarter to expand QQS without touching desktop-window handles.
+        adb("shell", "input", "swipe", str(width // 4), "0", str(width // 4), str(height - 1), "450")
+    assert edit is not None, "SystemUI exposed no Edit action for its compact custom tile"
+    left, top, right, bottom = tile_bounds(edit)
+    adb("shell", "input", "tap", str((left + right) // 2), str((top + bottom) // 2))
+    tile = None
+    for _ in range(8):
+        root = shade_snapshot(evidence_name + "-edit")
+        grid = next((n for n in root.iter("node") if n.get("resource-id", "").endswith("CurrentTilesGrid")), None)
+        if grid is not None:
+            tile = next((n for n in grid.iter("node") if n.get("content-desc") in ("Phantom", expected_label)), None)
+        if tile is not None:
+            break
+        time.sleep(.2)
+    assert tile is not None, "Phantom was absent from SystemUI's editable current tiles"
+    left, top, right, bottom = tile_bounds(tile)
+    adb("shell", "input", "tap", str((left + right) // 2), str((top + bottom) // 2))
+    root = shade_snapshot(evidence_name + "-edit-selected")
+    tile = next((n for n in root.iter("node") if n.get("content-desc") in ("Phantom", expected_label)), None)
+    assert tile is not None
+    left, top, right, bottom = tile_bounds(tile)
+    # AOSP ResizingHandle is a normal clickable target centred on the selected
+    # tile's right edge. Its click toggles size; no private SystemUI prefs are written.
+    adb("shell", "input", "tap", str(right - 1), str((top + bottom) // 2))
+    screenshot(evidence_name + "-edit-resized", include_ui=True)
+    adb("shell", "input", "keyevent", "KEYCODE_BACK")
+
+
+def assert_visible_quick_tile(expected_label, full_name, connected, evidence_name):
+    resized = False
     try:
+        open_system_shade("settings", evidence_name)
         for _ in range(12):
             root = shade_snapshot(evidence_name)
-            matches = []
-            for item in root.iter("node"):
-                if item.get("package") != "com.android.systemui":
-                    continue
-                description = item.get("content-desc", "")
-                if "Phantom" not in description or (full_name and full_name not in description):
-                    continue
-                # AOSP exposes the TextView's actual primary text followed by
-                # ", secondary text" in AccessibilityNodeInfo.text. Do NOT
-                # accept contentDescription or subtitle as the visible label.
-                text = item.get("text", "")
-                primary = text.split(", ", 1)[0].split("\n", 1)[0].strip()
-                if primary != expected_label:
-                    continue
-                bounds = list(map(int, re.findall(r"\d+", item.get("bounds", ""))))
-                if len(bounds) != 4 or bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
-                    continue
-                state = "Подключено" if connected else "Отключено"
-                if state in description:
-                    matches.append(item)
-            if matches:
-                screenshot(evidence_name)
-                print(f"Visible SystemUI primary tile: {expected_label}; connected={connected}", flush=True)
-                return
+            matches = matching_quick_tiles(root, full_name, connected)
+            for item in matches:
+                if has_visible_tile_label(item, expected_label):
+                    screenshot(evidence_name)
+                    print(f"Visible SystemUI primary tile label: {expected_label}; connected={connected}", flush=True)
+                    return
+                if item.get("resource-id", "").endswith("/qs_tile_small"):
+                    country = {"🇩🇪 Германия": "DE", "🇸🇪 Швеция": "SE"}.get(expected_label)
+                    if country is not None or (not connected and expected_label == "Phantom"):
+                        assert_country_icon_pixels(item, country, evidence_name)
+                        return
+                    if not resized:
+                        screenshot(evidence_name + "-compact-before-resize")
+                        enlarge_quick_tile(expected_label, evidence_name)
+                        resized = True
+                        break
             time.sleep(.25)
         screenshot(evidence_name + "-failure")
-        raise AssertionError("SystemUI did not visibly display the expected primary tile label: " + expected_label)
+        raise AssertionError("SystemUI did not visibly display the expected tile label/country: " + expected_label)
     finally:
-        adb("shell", "cmd", "statusbar", "collapse")
+        collapse_system_shade(evidence_name)
 
 
 def assert_vpn_notification(full_name, evidence_name):
-    adb("shell", "cmd", "statusbar", "expand-notifications")
     try:
+        open_system_shade("notifications", evidence_name)
         for _ in range(10):
             root = shade_snapshot(evidence_name)
             texts = [item.get("text", "") for item in root.iter("node")
@@ -263,7 +511,164 @@ def assert_vpn_notification(full_name, evidence_name):
         screenshot(evidence_name + "-failure")
         raise AssertionError("SystemUI did not display Phantom's full active server and connection state")
     finally:
-        adb("shell", "cmd", "statusbar", "collapse")
+        collapse_system_shade(evidence_name)
+
+
+def read_private_preferences():
+    # Read only on the disposable rooted AVD. Never save the full XML or edit
+    # selection behind the UI; the receipt below contains only fixture IDs.
+    for attempt in range(5):
+        try:
+            raw = subprocess.check_output(["adb", "shell", "su", "0", "cat",
+                f"/data/user/0/{PACKAGE}/shared_prefs/phantom_preferences.xml"],
+                text=True, stderr=subprocess.STDOUT, timeout=8)
+            root = ET.fromstring(raw)
+            return {item.get("name"): item.text or item.get("value") for item in root}
+        except subprocess.CalledProcessError as error:
+            if attempt == 4 or "No such file or directory" not in (error.output or ""):
+                raise
+        except ET.ParseError:
+            if attempt == 4:
+                raise
+        time.sleep(.04)
+
+
+def active_session_identity(expected_profile):
+    owned, tun, state = processes(), tunnels(), persisted_state()
+    assert set(owned) == {"vpn", "xray", "singbox"}, "Missing actual Germany TUIC owner or worker"
+    assert all(pid > 1 for pid in owned.values()) and len(set(owned.values())) == 3
+    assert len(tun) == 1, "Expected exactly one real Android TUN"
+    assert state["status"] == "connected" and state["since"] > 0
+    assert state["profile_sha256"] == expected_profile, "Active profile changed to the selected replacement"
+    return {**owned, "tun_index": tun[0][0], "tun_name": tun[0][1], **state}
+
+
+def require_same_session(anchor, expected_profile):
+    observed = active_session_identity(expected_profile)
+    assert observed == anchor, "Main/selection operation changed the live VPN, worker, TUN, profile or timer"
+    return observed
+
+
+def verified_main_identity():
+    packages = adb("shell", "pm", "list", "packages", "--user", "0", "-U", PACKAGE).splitlines()
+    assert len(packages) == 1
+    owner = re.fullmatch(r"package:" + re.escape(PACKAGE) + r" uid:([1-9][0-9]*)", packages[0].strip())
+    assert owner and int(owner.group(1)) >= 10000, "Could not authenticate the installed package UID"
+    uid = int(owner.group(1))
+    pid = adb("shell", "pidof", PACKAGE).strip()
+    assert re.fullmatch(r"[1-9][0-9]*", pid) and int(pid) > 1, "Expected one exact main process"
+
+    def read_proc(name):
+        return subprocess.check_output(["adb", "shell", "su", "0", "cat", f"/proc/{pid}/{name}"],
+                                       text=True, stderr=subprocess.STDOUT, timeout=8)
+
+    assert read_proc("cmdline").rstrip("\0\r\n") == PACKAGE, "PID is not the exact main process"
+    actual_uid = re.search(r"(?m)^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$", read_proc("status"))
+    assert actual_uid and all(int(value) == uid for value in actual_uid.groups()), "Main PID has a different UID"
+    fields = read_proc("stat").rsplit(") ", 1)[1].split()
+    assert fields[19].isdigit() and int(fields[19]) > 0
+    return {"pid": int(pid), "uid": uid, "cmdline": PACKAGE, "start_ticks": int(fields[19])}
+
+
+def kill_verified_main(identity):
+    # Recheck all identities in the SAME root shell immediately before kill.
+    # No process search, wildcard, force-stop, or externally supplied PID.
+    pid, uid, started = identity["pid"], identity["uid"], identity["start_ticks"]
+    assert all(isinstance(value, int) and value > 1 for value in (pid, uid, started))
+    assert identity["cmdline"] == PACKAGE and uid >= 10000
+    command = (
+        'test "$(getprop ro.kernel.qemu)" = 1 && '
+        f'test "$(tr -d \'\\000\' < /proc/{pid}/cmdline)" = {shlex.quote(PACKAGE)} && '
+        f'test "$(sed -n \'s/^Uid:[[:space:]]*\\([0-9]*\\).*/\\1/p\' /proc/{pid}/status)" = {uid} && '
+        f'test "$(sed \'s/^[0-9][0-9]* ([^)]*) //\' /proc/{pid}/stat | cut -d \' \' -f 20)" = {started} && '
+        f'kill -9 {pid}'
+    )
+    subprocess.check_output(["adb", "shell", shlex.join(["su", "0", "sh", "-c", command])],
+                            text=True, stderr=subprocess.STDOUT, timeout=8)
+    for _ in range(25):
+        command = f'if [ -r /proc/{pid}/stat ]; then cat /proc/{pid}/stat; fi'
+        stat = subprocess.check_output(["adb", "shell", shlex.join(["su", "0", "sh", "-c", command])],
+                                       text=True, stderr=subprocess.STDOUT, timeout=8).strip()
+        if not stat or stat.rsplit(") ", 1)[1].split()[0] == "Z":
+            return
+        assert int(stat.rsplit(") ", 1)[1].split()[19]) == started, "The old PID was unexpectedly reused"
+        time.sleep(.1)
+    raise AssertionError("The verified main process did not terminate")
+
+
+def verify_active_label_ownership(apk, active_raw):
+    """UI selection and UI-process death must not rename the real VPN session."""
+    proof = {"schema": 1, "success": False}
+    path = Path("upgrade-screens/active-session-ownership.json")
+    expected_profile = hashlib.sha256(active_raw.encode()).hexdigest()
+    rejected_name = "Sweden-Rejected-Provider"
+    # Same malformed provider as the native preflight regression, with only a
+    # unique display remark. Import and selection use the normal application UI.
+    rejected_profile = json.dumps({"remarks": rejected_name, "outbounds": []}, separators=(",", ":"))
+    try:
+        assert adb("shell", "getprop", "ro.kernel.qemu").strip() == "1", "Refusing a physical device"
+        assert adb("shell", "id", "-u").strip() == "2000", "TUN test traffic must remain a separate shell UID"
+        assert adb("shell", "su", "0", "id", "-u").strip() == "0", "Read-only session proof requires the rooted AVD"
+        actual_path = adb("shell", "pm", "path", PACKAGE).splitlines()
+        assert len(actual_path) == 1 and actual_path[0].startswith("package:")
+        with Path(apk).open("rb") as stream:
+            expected_apk = hashlib.file_digest(stream, "sha256").hexdigest()
+        assert adb("shell", "sha256sum", actual_path[0].removeprefix("package:")).split()[0] == expected_apk
+        proof["installed_apk_sha256"] = expected_apk
+        anchor = active_session_identity(expected_profile)
+        proof["initial_active_session"] = anchor
+        initial_selection = read_private_preferences().get("selected_server_id")
+        assert initial_selection, "The connected profile has no persisted UI selection"
+        proof["initial_selected_server_id"] = initial_selection
+        adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY, "-a", "android.intent.action.SEND",
+            "-t", "text/plain", "--es", "android.intent.extra.TEXT", rejected_profile]))
+        show_servers()
+        tap_in_list("Выбрать сервер " + rejected_name)
+        for _ in range(20):
+            selected_id = read_private_preferences().get("selected_server_id")
+            if selected_id and selected_id != initial_selection:
+                break
+            time.sleep(.1)
+        assert selected_id and selected_id != initial_selection, "Ordinary UI did not select the rejected provider"
+        proof["selected_server_id"] = selected_id
+        node("Подключено")
+        assert adb("shell", "id", "-u").strip() == "2000"
+        proof["tun_after_rejected_selection"] = {"tcp_204": tcp_probe(), "udp_dns_a": udp_dns_probe()}
+        assert all(proof["tun_after_rejected_selection"].values()), "Rejected selection interrupted real TCP/UDP through TUN"
+        proof["after_rejected_selection"] = require_same_session(anchor, expected_profile)
+        screenshot("selected-rejected-provider-active-germany", include_ui=True)
+        assert_visible_quick_tile("🇩🇪 Германия", "Germany-TUIC-v5", True, "tile-germany-rejected-selection")
+        assert_vpn_notification("Germany-TUIC-v5", "notification-germany-rejected-selection")
+        proof["selected_differs_from_active"] = True
+
+        main = verified_main_identity()
+        proof["main_before"] = main
+        adb("shell", "input", "keyevent", "KEYCODE_HOME")
+        assert verified_main_identity() == main, "Main changed before the targeted process-death test"
+        require_same_session(anchor, expected_profile)
+        kill_verified_main(main)
+        proof["after_main_death"] = require_same_session(anchor, expected_profile)
+        adb("shell", "am", "start", "-W", "-n", ACTIVITY)
+        node("Подключено")
+        replacement = verified_main_identity()
+        assert replacement["pid"] != main["pid"] and replacement["uid"] == main["uid"]
+        proof["main_after"] = replacement
+        assert read_private_preferences().get("selected_server_id") == selected_id
+        assert adb("shell", "id", "-u").strip() == "2000"
+        proof["tun_after_main_restart"] = {"tcp_204": tcp_probe(), "udp_dns_a": udp_dns_probe()}
+        assert all(proof["tun_after_main_restart"].values()), "Main restart interrupted real TCP/UDP through TUN"
+        proof["after_main_restart"] = require_same_session(anchor, expected_profile)
+        assert_visible_quick_tile("🇩🇪 Германия", "Germany-TUIC-v5", True, "tile-germany-main-restarted")
+        assert_vpn_notification("Germany-TUIC-v5", "notification-germany-main-restarted")
+        proof["main_restarted_without_session_restart"] = True
+        proof["success"] = True
+    except Exception as error:
+        proof["error"] = str(error)
+        raise
+    finally:
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(proof, indent=2) + "\n")
+        print("PHANTOM_SYSTEMUI_OWNERSHIP " + json.dumps(proof), flush=True)
 
 
 def installed_version():
@@ -286,7 +691,7 @@ adb("shell", "svc", "wifi", "disable")
 adb("shell", "svc", "data", "disable")
 adb("shell", "am", "start", "-W", "-n", ACTIVITY, "-a", "android.intent.action.VIEW",
     "-d", "vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443#UpgradeCheck")
-node("UpgradeCheck")
+node("UpgradeCheck", allow_legacy_update_prompt=True)
 tap("Настройки")
 tap("Тема оформления")
 tap("Светлая")
@@ -394,11 +799,11 @@ try:
     show_servers()
     visible_after_scroll("Выбрать сервер Germany-TUIC-v5", max_swipes=18)
     screenshot("phone-320dp-font160-server", include_ui=True)
-    add = visible_after_scroll("Добавить подписку или ключ", max_swipes=18)
-    add_bounds = list(map(int, re.findall(r"\d+", add.get("bounds", ""))))
-    nav_bounds = list(map(int, re.findall(r"\d+", node("Вкладка Главная").get("bounds", ""))))
-    assert len(add_bounds) == len(nav_bounds) == 4 and add_bounds[3] <= nav_bounds[1], (
-        "Bottom navigation covers the final import action at 320 dp / font scale 1.6")
+    visible_after_scroll("Добавить подписку или ключ", max_swipes=18)
+    # Accessibility bounds are clipped to the viewport: the first visible
+    # fragment is insufficient. Finish ordinary scrolling and require the full
+    # 48 dp controls at this scenario's verified 480 dpi (3 px/dp).
+    scroll_home_actions_to_end("phone-320dp-font160-final-actions", min_control_pixels=144)
     screenshot("phone-320dp-font160-final-actions", include_ui=True)
     tap("Добавить подписку или ключ")
     node("Добавить конфигурацию")
@@ -414,11 +819,13 @@ finally:
     adb("shell", "am", "start", "-W", "-n", ACTIVITY)
     tap("Главная")
 adb("shell", "appops", "set", PACKAGE, "ACTIVATE_VPN", "allow")
+assert_visible_quick_tile("Phantom", "", False, "tile-initially-disconnected")
 tap("Подключить VPN")
 node("Подключено")
 screenshot("forest-home-connected")
-assert_quick_tile_primary("🇩🇪 Германия", "Germany-TUIC-v5", True, "tile-germany-connected")
+assert_visible_quick_tile("🇩🇪 Германия", "Germany-TUIC-v5", True, "tile-germany-connected")
 assert_vpn_notification("Germany-TUIC-v5", "notification-germany-connected")
+verify_active_label_ownership(new, profiles[0])
 adb("shell", "input", "keyevent", "KEYCODE_SLEEP")
 time.sleep(4)
 adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
@@ -461,11 +868,11 @@ tap_in_list("Выбрать сервер Sweden-AnyTLS")
 tap("Главная")
 node("Sweden-AnyTLS")
 node("Подключено")
-assert_quick_tile_primary("🇸🇪 Швеция", "Sweden-AnyTLS", True, "tile-sweden-after-switch")
+assert_visible_quick_tile("🇸🇪 Швеция", "Sweden-AnyTLS", True, "tile-sweden-after-switch")
 assert_vpn_notification("Sweden-AnyTLS", "notification-sweden-after-switch")
 tap("Отключить VPN")
 node("Отключено")
-assert_quick_tile_primary("Phantom", "", False, "tile-disconnected")
+assert_visible_quick_tile("Phantom", "", False, "tile-disconnected")
 show_servers()
 tap_in_list("Свернуть подписку Germany-TUIC-v5")
 tap("Главная")
@@ -508,7 +915,7 @@ try:
                 raise
             time.sleep(1)
     node("Подключено")
-    assert_quick_tile_primary("Автовыбор", "Автовыбор", True, "tile-provider-after-recovery")
+    assert_visible_quick_tile("Автовыбор", "Автовыбор", True, "tile-provider-after-recovery")
     print("Provider DNS and TUN transfer recovered after loss and return of Wi-Fi", flush=True)
 finally:
     adb("shell", "svc", "data", "enable")
@@ -541,7 +948,7 @@ time.sleep(1)
 adb("shell", "cmd", "statusbar", "click-tile", component)
 adb("shell", "cmd", "statusbar", "collapse")
 node("Подключено", attempts=20)
-assert_quick_tile_primary("Автовыбор", "Автовыбор", True, "tile-started-from-shade")
+assert_visible_quick_tile("Автовыбор", "Автовыбор", True, "tile-started-from-shade")
 def app_uid(package):
     packages = adb("shell", "pm", "list", "packages", "-U", package)
     return re.search(r"package:" + re.escape(package) + r" uid:(\d+)", packages).group(1)
@@ -564,7 +971,7 @@ time.sleep(1)
 adb("shell", "cmd", "statusbar", "click-tile", component)
 adb("shell", "cmd", "statusbar", "collapse")
 node("Отключено")
-assert_quick_tile_primary("Phantom", "", False, "tile-stopped-from-shade")
+assert_visible_quick_tile("Phantom", "", False, "tile-stopped-from-shade")
 
 # Scan the public HTTPS subscription through the actual Android camera.
 adb("shell", "pm", "grant", PACKAGE, "android.permission.CAMERA")

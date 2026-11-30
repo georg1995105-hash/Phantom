@@ -32,10 +32,13 @@ adb shell am force-stop com.android.launcher3 || exit $?
 adb shell am start -W -a android.settings.SETTINGS >/dev/null || exit $?
 preflight="xyz.wraithnet.phantom.aaa.AQuickSubscriptionUiTest"
 ota="xyz.wraithnet.phantom.data.OtaArtifactAndroidTest"
+observer="xyz.wraithnet.phantom.service.SingBoxTransportObserverAndroidTest"
+theme="xyz.wraithnet.phantom.ui.ThemeScreenProofUiTest"
 timeout --signal=TERM --kill-after=15s 240s ./gradlew --no-daemon --max-workers=1 -PnativeSmoke \
     "-Pandroid.testInstrumentationRunnerArguments.class=$preflight" :app:connectedDebugAndroidTest
 preflight_rc=$?
 ota_rc=""
+observer_rc=""
 if [ "$preflight_rc" -eq 0 ]; then
     python3 scripts/ci_prepare_ota_proof.py app/build/outputs/apk/release/phantom-universal-release.apk
     ota_rc=$?
@@ -57,14 +60,30 @@ if [ "$preflight_rc" -eq 0 ]; then
         adb shell am force-stop xyz.wraithnet.phantom || true
     fi
     adb shell rm -rf /data/local/tmp/phantom-ota-proof || true
+    # A real blackholed QUIC handshake and the expanded layout regression need
+    # their own bounded observation; all cases remain mandatory.
+    # Keep the existing 480s native-suite deadline unchanged; this exact test
+    # remains mandatory and cannot be hidden by the subsequent independent suite.
+    timeout --signal=TERM --kill-after=15s 90s ./gradlew --no-daemon --max-workers=1 -PnativeSmoke \
+        "-Pandroid.testInstrumentationRunnerArguments.class=$observer,$theme" :app:connectedDebugAndroidTest
+    observer_rc=$?
+    mkdir -p full-native-evidence/targeted-regressions
+    if [ -d app/build/outputs/androidTest-results ]; then
+        cp -a app/build/outputs/androidTest-results full-native-evidence/targeted-regressions/ || true
+    fi
+    adb logcat -d -s PhantomTransport:I '*:S' > full-native-evidence/targeted-regressions/events.log || true
+    if [ "$observer_rc" -eq 124 ] || [ "$observer_rc" -eq 137 ]; then
+        adb shell am force-stop xyz.wraithnet.phantom || true
+    fi
     timeout --signal=TERM --kill-after=15s 480s ./gradlew --no-daemon --max-workers=1 -PnativeSmoke \
-        "-Pandroid.testInstrumentationRunnerArguments.notClass=$preflight,$ota" :app:connectedDebugAndroidTest
+        "-Pandroid.testInstrumentationRunnerArguments.notClass=$preflight,$ota,$observer,$theme" :app:connectedDebugAndroidTest
     rc=$?
 else
     rc=$preflight_rc
 fi
-echo "Android isolated UI preflight: $preflight_rc; real APK delta proof: ${ota_rc:-not-run}; all remaining instrumentation: $rc"
+echo "Android isolated UI preflight: $preflight_rc; real APK delta proof: ${ota_rc:-not-run}; native observer and layout regressions: ${observer_rc:-not-run}; all remaining instrumentation: $rc"
 if [ -n "$ota_rc" ] && [ "$ota_rc" -ne 0 ]; then rc=$ota_rc; fi
+if [ -n "$observer_rc" ] && [ "$observer_rc" -ne 0 ]; then rc=$observer_rc; fi
 # Preserve only synthetic visual test evidence from this disposable emulator.
 mkdir -p theme-screens
 adb pull /sdcard/Pictures/PhantomThemeProof/. theme-screens/ || true

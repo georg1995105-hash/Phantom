@@ -33,6 +33,7 @@ internal class SingBoxBridge(
     private val context: Context,
     val bridgePassword: String = java.util.Base64.getEncoder().encodeToString(
         ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }),
+    private val onTransportFailure: () -> Unit = {},
     private val onUnexpectedExit: () -> Unit = {},
 ) {
     private val sessionId = UUID.randomUUID().toString()
@@ -126,6 +127,13 @@ internal class SingBoxBridge(
                 override fun handleMessage(message: Message) {
                     if (stopping || cancelled) return
                     when (message.what) {
+                        SingBoxWorkerService.MSG_TRANSPORT_FAILURE -> {
+                            if (port.get() > 0 && workerPid == message.arg2 &&
+                                message.data.getString(SingBoxWorkerService.KEY_SESSION) == sessionId) {
+                                onTransportFailure()
+                            }
+                            return
+                        }
                         SingBoxWorkerService.MSG_STARTING -> {
                             workerPid = message.arg2
                             return

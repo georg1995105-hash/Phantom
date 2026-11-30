@@ -48,6 +48,10 @@ import xyz.wraithnet.phantom.R
 import xyz.wraithnet.phantom.MainActivity
 import xyz.wraithnet.phantom.BuildConfig
 
+/** Both parts commit together under the service mutex; a later outage cannot earn a reset. */
+internal fun interruptedHealthyRetryPeriod(attempts: Int, healthySince: Long, endedAt: Long): Pair<Int, Long> =
+    SingBoxRecoveryPolicy.attemptsAfterHealthyPeriod(attempts, healthySince, endedAt) to 0L
+
 class PhantomVpnService : VpnService() {
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutex = Mutex()
@@ -102,6 +106,7 @@ class PhantomVpnService : VpnService() {
     private val endpointAttempts = linkedSetOf<String>()
     private var endpointQuietLast: String? = null
     private var endpointHealthySince = 0L
+    private var lastTransportVerificationAt: Long? = null
     private var singBoxRecoveryJob: Job? = null
     private var singBoxRecoveryAttempts = 0
     private var wakeLock: PowerManager.WakeLock? = null
@@ -191,6 +196,7 @@ class PhantomVpnService : VpnService() {
                     }
                     PhysicalHandoverPolicy.Decision.NETWORK_LOST -> {
                         // Fail closed: retain TUN while the physical route is unavailable.
+                        interruptHealthyPeriod(SystemClock.elapsedRealtime())
                         lastPhysicalRoute = null
                         endpointFallbackJob?.cancel()
                         verificationSession = null
@@ -199,6 +205,7 @@ class PhantomVpnService : VpnService() {
                         updateNotification("VPN · ожидание сети")
                     }
                     PhysicalHandoverPolicy.Decision.PRESERVE_TUN -> {
+                        interruptHealthyPeriod(SystemClock.elapsedRealtime())
                         lastPhysicalRoute = route
                         endpointFallbackJob?.cancel()
                         endpointFallbackJob = null
@@ -450,7 +457,8 @@ class PhantomVpnService : VpnService() {
                 // keeps Android TUN and all existing per-app VPN routing.
                 val session = Any()
                 singBoxSession = session
-                val engine = SingBoxBridge(this) {
+                val engine = SingBoxBridge(this,
+                    onTransportFailure = { onSingBoxTransportFailure(session) }) {
                     onSingBoxUnexpectedExit(session)
                 }
                 singBoxBridge = engine
@@ -576,6 +584,7 @@ class PhantomVpnService : VpnService() {
 
     /** A crashed Xray loses only its FD duplicate; retain the coordinator's TUN as a blocker. */
     private fun onXrayUnexpectedExit(owner: Any) {
+        val failedAt = SystemClock.elapsedRealtime()
         ioScope.launch {
             mutex.withLock {
                 if (destroyed || revokedByAndroid || xraySession !== owner) return@withLock
@@ -590,8 +599,9 @@ class PhantomVpnService : VpnService() {
                 reconcileAttempts = 0
                 ActiveVpnSubscriptionProxy.clear()
                 xrayCrashAttempts = SingBoxRecoveryPolicy.attemptsAfterHealthyPeriod(
-                    xrayCrashAttempts, xrayHealthySince, SystemClock.elapsedRealtime()) + 1
+                    xrayCrashAttempts, xrayHealthySince, failedAt) + 1
                 xrayHealthySince = 0L
+                interruptHealthyPeriod(failedAt)
                 running = false
                 connectedSince = 0L
                 vpnInterface?.let { tun ->
@@ -612,9 +622,11 @@ class PhantomVpnService : VpnService() {
      * TUN and revoke stale HTTPS proof before attempting recovery.
      */
     private fun onSingBoxUnexpectedExit(session: Any) {
+        val failedAt = SystemClock.elapsedRealtime()
         ioScope.launch {
             mutex.withLock {
                 if (singBoxSession !== session) return@withLock
+                interruptHealthyPeriod(failedAt)
                 endpointFallbackJob?.cancel()
                 reconcileJob?.cancel()
                 reconcileJob = null
@@ -643,6 +655,33 @@ class PhantomVpnService : VpnService() {
                     updateNotification(if (protected) "VPN · трафик заблокирован"
                         else "Ошибка движка VPN")
                 }
+            }
+        }
+    }
+
+    /** A native handshake failure is a hint to verify this live exit, never a restart command. */
+    private fun onSingBoxTransportFailure(owner: Any) {
+        // Capture the epoch at delivery, not at worker creation: a rejected
+        // replacement may advance commandEpoch while the same worker stays live.
+        val epoch = commandEpoch.get()
+        val receivedAt = SystemClock.elapsedRealtime()
+        ioScope.launch {
+            mutex.withLock {
+                val now = SystemClock.elapsedRealtime()
+                if (destroyed || revokedByAndroid || !requested || !running ||
+                    singBoxSession !== owner || epoch != commandEpoch.get() ||
+                    state != STATUS_CONNECTED || controller == null || vpnInterface == null ||
+                    verificationJob?.isActive == true || endpointFallbackJob?.isActive == true ||
+                    !SingBoxTransportSignalPolicy.intervalElapsed(lastTransportVerificationAt, now)) return@withLock
+                lastTransportVerificationAt = now
+                android.util.Log.i("PhantomTransport", "verify_transport_signal")
+                // A death while the asynchronous probe is pending must not
+                // count that unconfirmed interval toward a healthy reset.
+                interruptHealthyPeriod(receivedAt)
+                // One alternate may have recovered after an earlier failed
+                // attempt. Reuse the bounded quiet-candidate path without
+                // refilling the fast endpoint burst or any native crash budget.
+                verifyCurrentTunnel(quietEndpointCheck = true)
             }
         }
     }
@@ -695,7 +734,8 @@ class PhantomVpnService : VpnService() {
                 val pinnedPort = checkNotNull(singBoxPinnedPort)
                 val session = Any()
                 val bridge = SingBoxBridge(this@PhantomVpnService,
-                    bridgePassword = checkNotNull(singBoxPassword)) {
+                    bridgePassword = checkNotNull(singBoxPassword),
+                    onTransportFailure = { onSingBoxTransportFailure(session) }) {
                     onSingBoxUnexpectedExit(session)
                 }
                 singBoxSession = session
@@ -806,6 +846,16 @@ class PhantomVpnService : VpnService() {
             target.singBoxPort, commandEpoch.get(), quietEndpointCheck)
     }
 
+    /** Finish an earned healthy window now; degraded time must not extend it. */
+    private fun interruptHealthyPeriod(endedAt: Long) {
+        val worker = interruptedHealthyRetryPeriod(singBoxRecoveryAttempts, workerHealthySince, endedAt)
+        singBoxRecoveryAttempts = worker.first
+        workerHealthySince = worker.second
+        val xray = interruptedHealthyRetryPeriod(xrayCrashAttempts, xrayHealthySince, endedAt)
+        xrayCrashAttempts = xray.first
+        xrayHealthySince = xray.second
+    }
+
     /**
      * Probes an authenticated inbound which inherits the Android TUN routing
      * policy. Never hold [mutex] while external websites are unavailable:
@@ -826,6 +876,7 @@ class PhantomVpnService : VpnService() {
     ) {
         verificationJob?.cancel()
         verificationJob = ioScope.launch {
+            val verificationBeganAt = SystemClock.elapsedRealtime()
             val checks = runCatching { ConnectivityProbePlan.forConfig(config) }
                 .getOrDefault(emptyList())
             var verified = false
@@ -875,6 +926,9 @@ class PhantomVpnService : VpnService() {
                     epochMatches = epoch == commandEpoch.get(),
                     jobActive = isActive,
                 )) return@withLock
+                if (quietEndpointCheck) android.util.Log.i("PhantomTransport",
+                    if (verified) "egress_verified" else "egress_unconfirmed")
+                if (!verified) interruptHealthyPeriod(verificationBeganAt)
                 setState(VpnTunnelHealth.afterHttpsProbes(verified), diagnosis)
                 if (verified) {
                     if (workerHealthySince == 0L) workerHealthySince = SystemClock.elapsedRealtime()
@@ -1012,7 +1066,8 @@ class PhantomVpnService : VpnService() {
         singBoxSession = null // Ignore the intentional old worker exit.
         singBoxBridge = null
         val session = Any()
-        val replacement = SingBoxBridge(this, bridgePassword = key) { onSingBoxUnexpectedExit(session) }
+        val replacement = SingBoxBridge(this, bridgePassword = key,
+            onTransportFailure = { onSingBoxTransportFailure(session) }) { onSingBoxUnexpectedExit(session) }
         try {
             previous.stop()
             check(!destroyed && !revokedByAndroid && requested && epoch == commandEpoch.get() && pathCurrent())
@@ -1025,6 +1080,7 @@ class PhantomVpnService : VpnService() {
                 requested && epoch == commandEpoch.get() && pathCurrent())
             singBoxResolvedServerIp = address
             workerHealthySince = 0L
+            android.util.Log.i("PhantomTransport", "endpoint_replaced_same_tun")
             VpnEventLog.record(this, "endpoint", "Выбран подтверждённый адрес той же TUIC-ноды; TUN сохранён")
             verifyCurrentTunnel()
         } catch (_: Exception) {
@@ -1054,6 +1110,7 @@ class PhantomVpnService : VpnService() {
         endpointAttempts.clear()
         endpointQuietLast = null
         endpointHealthySince = 0L
+        lastTransportVerificationAt = null
         singBoxResolvedServerIp = null
         singBoxPinnedPort = null
         singBoxPassword = null

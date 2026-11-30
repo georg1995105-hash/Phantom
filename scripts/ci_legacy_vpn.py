@@ -56,8 +56,26 @@ def tap(label):
 
 def capture(name):
     EVIDENCE.mkdir(exist_ok=True)
+    nodes()
     (EVIDENCE / (name + ".png")).write_bytes(subprocess.check_output(["adb", "exec-out", "screencap", "-p"]))
     (EVIDENCE / (name + ".xml")).write_text(adb("shell", "cat", "/sdcard/phantom-legacy.xml"))
+
+
+def wait_always_on(expected_package):
+    # Android 8 View posts PerformClick after input dispatch. The input command
+    # can finish before Settings handles it and persists the system VPN option.
+    # Observe that exact setting; never repeat the tap or change it via shell.
+    expected = ("null", "") if expected_package is None else (expected_package,)
+    began = time.monotonic()
+    deadline = began + 8
+    while True:
+        actual = adb("shell", "settings", "get", "secure", "always_on_vpn_app")
+        if actual in expected:
+            print(f"Android 8 Always-on setting confirmed after {time.monotonic() - began:.3f}s: {actual!r}", flush=True)
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"Android 8 Always-on setting did not become {expected!r}; actual={actual!r}")
+        time.sleep(.1)
 
 
 def worker_pid():
@@ -134,7 +152,7 @@ find("Always-on VPN")
 assert adb("shell", "settings", "get", "secure", "always_on_vpn_app") in ("null", ""), "Disposable emulator has another Always-on VPN"
 tap("Always-on VPN")
 try:
-    assert adb("shell", "settings", "get", "secure", "always_on_vpn_app") == PACKAGE
+    wait_always_on(PACKAGE)
     # Keep Settings in front. An Activity resume or app Start button cannot be
     # responsible for this connection: Android must launch VpnService itself.
     tun_round_trip()
@@ -145,7 +163,8 @@ finally:
     # The test never enables lockdown and always restores this system option.
     if adb("shell", "settings", "get", "secure", "always_on_vpn_app") == PACKAGE:
         tap("Always-on VPN")
-    assert adb("shell", "settings", "get", "secure", "always_on_vpn_app") in ("null", "")
+    wait_always_on(None)
+    capture("api26-always-on-disabled-setting")
 
 adb("shell", "am", "start", "-W", "-n", ACTIVITY)
 # Android 8 setAlwaysOnPackage(null) prepares LEGACY_VPN, which resets the

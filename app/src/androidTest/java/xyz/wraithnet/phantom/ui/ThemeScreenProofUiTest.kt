@@ -8,6 +8,8 @@ import android.provider.MediaStore
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.LocalContentColor
@@ -16,10 +18,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.ComposeTestRule
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -42,6 +49,101 @@ import xyz.wraithnet.phantom.ui.theme.phantomPageBrush
 @RunWith(AndroidJUnit4::class)
 class ThemeScreenProofUiTest {
     @get:Rule val compose = createEmptyComposeRule()
+
+    @Test fun narrowLargeFontKeepsNavigationWholeAndFinalActionsReachable() {
+        val servers = (1..12).map { index ->
+            ServerProfile("narrow-$index", "Germany-TUIC-v5 · $index", "tuic",
+                raw = "tuic://00000000-0000-0000-0000-000000000001:fixture@test.example:443")
+        }
+        val owner = Subscription("narrow-proof", "Тестовая подписка", "https://example.com/narrow", servers)
+        var tab by mutableStateOf(Destination.HOME)
+        var testFontScale by mutableFloatStateOf(1.6f)
+        var importClicks = 0
+        var qrClicks = 0
+        lateinit var listState: LazyListState
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    val configuration = Configuration(activity.resources.configuration).apply {
+                        uiMode = (uiMode and Configuration.UI_MODE_TYPE_MASK.inv()) or Configuration.UI_MODE_TYPE_NORMAL
+                        screenWidthDp = 320
+                        smallestScreenWidthDp = 320
+                        fontScale = testFontScale
+                    }
+                    val density = LocalDensity.current
+                    CompositionLocalProvider(LocalConfiguration provides configuration,
+                        LocalDensity provides Density(density.density, testFontScale)) {
+                        PhantomTheme(PhantomThemeMode.FOREST) {
+                            listState = rememberLazyListState()
+                            Scaffold(modifier = Modifier.requiredWidth(320.dp).height(600.dp).testTag("narrow-proof"),
+                                bottomBar = { TabBar(tab) { tab = it } }) { padding ->
+                                Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
+                                    ServersPage(subscriptions = listOf(owner), selected = owner to servers.first(),
+                                        pinnedId = null, favorites = emptySet(), latency = emptyMap(),
+                                        probing = emptySet(), measuring = emptyMap(), refreshing = emptySet(),
+                                        failed = emptySet(), onRefresh = {}, manage = {}, onAutoProbe = {},
+                                        onManualPing = {}, favorite = {}, choose = { _, _ -> }, openUrl = {},
+                                        listState = listState,
+                                        footer = {
+                                            ConnectionImportActions(onOpenImport = { importClicks++ },
+                                                onScanQr = { qrClicks++ }, hasSubscriptions = true, importing = false)
+                                        })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            val titles = listOf("Главная", "Подписка", "Настройки")
+            fun textLayout(title: String): TextLayoutResult {
+                val results = mutableListOf<TextLayoutResult>()
+                compose.onNodeWithText(title, useUnmergedTree = true)
+                    .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { assertTrue(it(results)) }
+                return results.single()
+            }
+            val originalBounds = titles.associateWith {
+                compose.onNodeWithContentDescription("Вкладка $it").getUnclippedBoundsInRoot()
+            }
+            for (selected in titles) {
+                compose.onNodeWithContentDescription("Вкладка $selected").performClick().assertIsSelected()
+                titles.forEach { title ->
+                    val layout = textLayout(title)
+                    assertEquals("Navigation must not split $title at 320 dp / font 1.6", 1, layout.lineCount)
+                    assertFalse("Navigation clips $title at 320 dp / font 1.6", layout.hasVisualOverflow)
+                    assertFalse("Navigation ellipsizes $title at 320 dp / font 1.6", layout.isLineEllipsized(0))
+                    assertEquals("Selection changed tab geometry", originalBounds[title],
+                        compose.onNodeWithContentDescription("Вкладка $title").getUnclippedBoundsInRoot())
+                }
+            }
+            val page = compose.onNode(hasScrollAction())
+            page.performScrollToNode(hasContentDescription("Добавить подписку или ключ"))
+            page.performTouchInput { swipeUp() }
+            compose.runOnIdle { assertFalse("The test must reach the real list end", listState.canScrollForward) }
+            val navigationTop = compose.onNodeWithContentDescription("Вкладка Главная")
+                .getUnclippedBoundsInRoot().top
+            for (description in listOf("Добавить подписку или ключ", "Сканировать QR-код подписки")) {
+                val action = compose.onNodeWithContentDescription(description).assertIsDisplayed().assertIsEnabled()
+                val bounds = action.getUnclippedBoundsInRoot()
+                assertTrue("Navigation covers the final action $description", bounds.bottom <= navigationTop)
+                action.performTouchInput { click() }
+            }
+            compose.runOnIdle { assertEquals(1, importClicks); assertEquals(1, qrClicks) }
+            captureUiProof(compose, "phone-320dp-font160-final-actions-complete.png",
+                compose.onNodeWithTag("narrow-proof")).recycle()
+            // At an extreme scale the total title width cannot fit. Keep one
+            // bounded line and full text/role semantics, never an orphan letter.
+            compose.runOnIdle { testFontScale = 3.2f }
+            var boundedFallbackObserved = false
+            titles.forEach { title ->
+                val layout = textLayout(title)
+                assertEquals(1, layout.lineCount)
+                boundedFallbackObserved = boundedFallbackObserved || layout.isLineEllipsized(0)
+                compose.onNodeWithContentDescription("Вкладка $title").assertIsEnabled()
+                    .performClick().assertIsSelected()
+            }
+            assertTrue("Extreme font scale did not exercise the bounded one-line fallback", boundedFallbackObserved)
+        }
+    }
 
     // Synthetic profiles only. Actual production Compose components, no VPN
     // connection, provider requests, real subscription URLs or user data.

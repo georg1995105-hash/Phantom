@@ -100,6 +100,19 @@ internal fun TabBar(current: Destination, select: (Destination) -> Unit) {
     val c = MaterialTheme.colorScheme
     val pages = listOf(Destination.HOME, Destination.SUBSCRIPTIONS, Destination.SETTINGS)
     val selectedIndex = pages.indexOf(current).coerceAtLeast(0)
+    val density = LocalDensity.current
+    val measurer = rememberTextMeasurer()
+    val labelStyle = LocalTextStyle.current.copy(fontSize = 11.sp, lineHeight = 13.sp,
+        fontWeight = FontWeight.SemiBold)
+    // Measure every title at the selected weight, so changing the selected tab
+    // cannot resize its neighbours. Keep the user's actual font scale.
+    val requiredWidths = remember(measurer, density, labelStyle) {
+        pages.map { page ->
+            val width = measurer.measure(AnnotatedString(page.title), style = labelStyle,
+                softWrap = false, maxLines = 1).size.width
+            with(density) { width.toDp() } + 5.dp // Both 2 dp insets + pixel-rounding room.
+        }
+    }
     Column(Modifier.fillMaxWidth().background(c.background).navigationBarsPadding(),
         horizontalAlignment = Alignment.CenterHorizontally) {
         Surface(
@@ -111,10 +124,20 @@ internal fun TabBar(current: Destination, select: (Destination) -> Unit) {
         ) {
             BoxWithConstraints(Modifier.fillMaxWidth().padding(4.dp)) {
                 val tabWidth = maxWidth / pages.size
-                val indicatorOffset by animateDpAsState(tabWidth * selectedIndex,
+                val totalRequired = requiredWidths.fold(0.dp) { sum, width -> sum + width }
+                val tabWidths = if (requiredWidths.all { it <= tabWidth } || totalRequired > maxWidth) {
+                    List(pages.size) { tabWidth }
+                } else {
+                    val spare = (maxWidth - totalRequired) / pages.size
+                    requiredWidths.map { it + spare }
+                }
+                val indicatorOffset by animateDpAsState(
+                    tabWidths.take(selectedIndex).fold(0.dp) { sum, width -> sum + width },
                     animationSpec = tween(220), label = "navigation capsule")
+                val indicatorWidth by animateDpAsState(tabWidths[selectedIndex],
+                    animationSpec = tween(220), label = "navigation capsule width")
                 Box(Modifier.matchParentSize()) {
-                    Box(Modifier.offset(x = indicatorOffset).width(tabWidth).fillMaxHeight()
+                    Box(Modifier.offset(x = indicatorOffset).width(indicatorWidth).fillMaxHeight()
                         .clip(CircleShape).background(c.primaryContainer))
                 }
                 Row(Modifier.fillMaxWidth().selectableGroup()) {
@@ -126,7 +149,7 @@ internal fun TabBar(current: Destination, select: (Destination) -> Unit) {
                         val labelColor by animateColorAsState(
                             if (selected) c.onPrimaryContainer else c.onSurfaceVariant,
                             animationSpec = tween(180), label = "tab label")
-                        Column(Modifier.weight(1f).heightIn(min = 60.dp).clip(CircleShape)
+                        Column(Modifier.weight(tabWidths[index].value.coerceAtLeast(1f)).heightIn(min = 60.dp).clip(CircleShape)
                             .selectable(selected = selected, role = Role.Tab,
                                 onClick = { select(page) })
                             .semantics { contentDescription = "Вкладка ${page.title}" }
@@ -135,8 +158,9 @@ internal fun TabBar(current: Destination, select: (Destination) -> Unit) {
                             verticalArrangement = Arrangement.Center) {
                             Icon(page.icon, null, Modifier.size(23.dp), tint = iconColor)
                             Spacer(Modifier.height(3.dp))
-                            Text(page.title, fontSize = 11.sp, lineHeight = 13.sp,
-                                maxLines = 2, textAlign = TextAlign.Center,
+                            Text(page.title, style = labelStyle,
+                                maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center,
                                 color = labelColor,
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
                         }

@@ -387,6 +387,18 @@ jobs:
           path: ota-evidence/
           retention-days: 7
 
+      - name: Keep full Android instrumentation results
+        if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'full-device-ci')) }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: android-full-instrumentation-results
+          path: |
+            app/build/reports/androidTests/
+            app/build/outputs/androidTest-results/
+            full-native-evidence/
+          retention-days: 7
+          if-no-files-found: warn
+
       - name: Upload actual Android TV screenshots
         if: ${{ !cancelled() && hashFiles('tv-screens/*.png') != '' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -396,7 +408,7 @@ jobs:
           retention-days: 7
 
       - name: Upload upgrade screenshots
-        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && hashFiles('upgrade-screens/*.png') != '' }}
+        if: ${{ !cancelled() && hashFiles('upgrade-screens/*.png') != '' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: upgrade-screens

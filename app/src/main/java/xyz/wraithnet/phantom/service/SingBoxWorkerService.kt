@@ -43,8 +43,20 @@ class SingBoxWorkerService : VpnService() {
     }
     @Volatile private var destroyed = false
     @Volatile private var activeSessionId: String? = null
+    @Volatile private var activeRecipient: Messenger? = null
     @Volatile private var lastStopReason = "не запускался"
-    private val backend by lazy { SingBoxNativeBackend(this, ::submit) }
+    private val backend by lazy { SingBoxNativeBackend(this, ::submit, ::transportFailure) }
+
+    private fun transportFailure() {
+        val id = activeSessionId ?: return
+        val recipient = activeRecipient ?: return
+        if (destroyed) return
+        // Only ownership and the event kind cross Binder, never native messages,
+        // destinations, credentials, or the contents of a failed user request.
+        runCatching { recipient.send(Message.obtain(null, MSG_TRANSPORT_FAILURE, 0, Process.myPid()).apply {
+            data = Bundle().apply { putString(KEY_SESSION, id) }
+        }) }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val id = intent?.getStringExtra(KEY_SESSION)
@@ -89,6 +101,7 @@ class SingBoxWorkerService : VpnService() {
         destroyed = true
         lastStopReason = reason
         activeSessionId = null
+        activeRecipient = null
         leaseStartIds.clear()
         Process.killProcess(Process.myPid())
     }
@@ -124,6 +137,7 @@ class SingBoxWorkerService : VpnService() {
                             require(bridgePassword.isNotBlank()) { "Нет ключа локального моста" }
                             // Publish ownership BEFORE JNI; STOP remains able to end a stuck start.
                             activeSessionId = id
+                            activeRecipient = recipient
                             val raw = VpnProfileSnapshotStore.read(this@SingBoxWorkerService, profileRef)
                             runCatching { recipient?.send(Message.obtain(null, MSG_STARTING, 0, Process.myPid())) }
                             if (testDelay > 0) Thread.sleep(testDelay)
@@ -222,6 +236,7 @@ class SingBoxWorkerService : VpnService() {
 
     override fun onDestroy() {
         destroyed = true
+        activeRecipient = null
         mainHandler.removeCallbacks(orphanCleanup)
         // The worker may have been destroyed while JNI still owns live Go
         // callbacks. Never call native closeService() on Android's main thread.
@@ -245,6 +260,7 @@ class SingBoxWorkerService : VpnService() {
         const val MSG_PONG = 6
         const val MSG_STOPPED = 7
         const val MSG_STARTING = 8
+        const val MSG_TRANSPORT_FAILURE = 9
         const val KEY_PROFILE_REF = "profile_ref"
         const val KEY_BRIDGE_PORT = "bridge_port"
         const val KEY_BRIDGE_PASSWORD = "bridge_password"

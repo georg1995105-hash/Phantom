@@ -19,8 +19,11 @@ import shlex
 import socket
 import struct
 import subprocess
+import tarfile
+import tempfile
 import time
 import urllib.request
+from urllib.parse import parse_qs, unquote, urlsplit
 import xml.etree.ElementTree as ET
 
 from ci_ota_install import ACTIVITY, PACKAGE, Ui, adb, apk_info
@@ -30,6 +33,7 @@ ORIGIN = "198.18.0.1"
 HEALTHY_SCREEN_OFF_SECONDS = 16 * 60
 EXHAUSTED_OBSERVATION_SECONDS = 65
 PEER_OUTAGE_SECONDS = 50
+LATE_ENDPOINT_ATTEMPT_SECONDS = (0, 15, 45, 90)
 
 
 def processes():
@@ -44,8 +48,16 @@ def processes():
 
 
 def tunnels():
-    return [(int(index), name) for index, name in re.findall(
-        r"(?m)^(\d+):\s+(tun\d+)(?:@[^:]+)?:", adb("shell", "ip", "-o", "link", "show"))]
+    # Android 17 denies RTM_GETLINK to shell. Only metadata is read as root on
+    # the already authenticated disposable qemu; every traffic probe remains
+    # in its independent shell UID 2000. An unreadable/empty list cannot pass STOP.
+    raw = adb("shell", "su", "0", "ip", "-o", "link", "show")
+    links = [(int(index), name) for index, name in re.findall(
+        r"(?m)^(\d+):\s+([^\s:@]+)(?:@[^:]+)?:", raw)]
+    assert any(name == "lo" for _, name in links) and all(index > 0 for index, _ in links), (
+        "Android did not expose a real interface table with loopback and valid ifindexes")
+    assert len({index for index, _ in links}) == len(links), "Android returned duplicate interface indices"
+    return [(index, name) for index, name in links if re.fullmatch(r"tun\d+", name)]
 
 
 def persisted_state():
@@ -152,6 +164,227 @@ def physical_network_identity(ui, label):
         "Android's active default was not a confirmed physical network")
     return {"default_network_id": default_id,
             "physical_networks": sorted(networks, key=lambda network: network["network_id"])}
+
+
+def endpoint_dns_answers():
+    """Confirm the actual unchanged two-A fixture reply, including its order."""
+    query = secrets.token_bytes(2) + b"\x01\x00\x00\x01" + b"\0" * 6
+    query += b"\x07tuic-v4\x07phantom\x04test\0\0\x01\0\x01"
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.settimeout(3)
+        client.sendto(query, ("127.0.0.1", 53))
+        response = client.recv(1024)
+    addresses = ["192.0.2.201", "192.0.2.200"]
+    expected = query[:2] + b"\x81\x80" + struct.pack("!4H", 1, 2, 0, 0) + query[12:]
+    for address in addresses:
+        expected += b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 1, 4) + socket.inet_aton(address)
+    assert response == expected, "The endpoint fixture did not preserve its exact ordered DNS answers"
+    return addresses
+
+
+def linux_endpoint_control(raw, address, ui, label):
+    """Independent pinned native TCP/UDP control, entirely on runner loopback."""
+    binary = Path(os.environ["RUNNER_TEMP"]) / "peers/sing-box"
+    archive = binary.with_name("singbox.tgz")
+    with archive.open("rb") as stream:
+        assert hashlib.file_digest(stream, "sha256").hexdigest() == (
+            "699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968"), "Wrong native control artifact"
+    with tarfile.open(archive, "r:gz") as bundle:
+        members = [member for member in bundle.getmembers()
+                   if member.name == "sing-box-1.14.4-linux-amd64/sing-box"]
+        assert len(members) == 1 and members[0].isfile(), "Pinned archive lacks its unique native executable"
+        with bundle.extractfile(members[0]) as stream:
+            expected_binary_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+    with binary.open("rb") as stream:
+        binary_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+    assert binary_sha256 == expected_binary_sha256, "Native control executable differs from its pinned archive"
+    version = subprocess.check_output([str(binary), "version"], text=True, timeout=10)
+    assert re.search(r"(?m)^sing-box version 1\.14\.4$", version), "Wrong native control semantic version"
+    link = urlsplit(raw)
+    query_values = parse_qs(link.query)
+    assert link.scheme == "tuic" and link.hostname == "tuic-v4.phantom.test" and link.port == 34204
+    assert address in ("192.0.2.200", "192.0.2.201")
+    assert query_values.get("insecure") == ["1"], "Unexpected TLS policy in this self-signed disposable fixture"
+
+    def free_port(kind):
+        with socket.socket(socket.AF_INET, kind) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    tcp_port, udp_port = free_port(socket.SOCK_STREAM), free_port(socket.SOCK_DGRAM)
+    config = {"log": {"level": "warn"}, "inbounds": [
+        {"type": "direct", "tag": "tcp-control", "listen": "127.0.0.1", "listen_port": tcp_port,
+         "network": "tcp", "override_address": ORIGIN, "override_port": 34301},
+        {"type": "direct", "tag": "udp-control", "listen": "127.0.0.1", "listen_port": udp_port,
+         "network": "udp", "override_address": ORIGIN, "override_port": 34303}],
+        "outbounds": [{"type": "tuic", "tag": "proxy", "server": address, "server_port": 34204,
+                       "uuid": unquote(link.username), "password": unquote(link.password),
+                       "congestion_control": "cubic", "zero_rtt_handshake": False,
+                       "tls": {"enabled": True, "server_name": query_values["sni"][0],
+                               "insecure": True, "alpn": ["h3"]}}],
+        "route": {"auto_detect_interface": False, "final": "proxy"}}
+    result = {"server_ip": address, "native_version": version.strip(), "binary_sha256": binary_sha256,
+              "tcp_204": False, "udp_dns_a": False}
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="phantom-late-control-", dir=os.environ["RUNNER_TEMP"]) as temporary:
+        path = Path(temporary) / "client.json"
+        path.write_text(json.dumps(config))
+        path.chmod(0o600)
+        subprocess.run([str(binary), "check", "-c", str(path)], check=True, capture_output=True, timeout=10)
+        with (ui.evidence / (label + "-linux.log")).open("w") as log:
+            process = subprocess.Popen([str(binary), "run", "-c", str(path)], stdout=log, stderr=subprocess.STDOUT)
+            try:
+                ready = time.monotonic() + 5
+                while True:
+                    assert process.poll() is None, "Independent Linux TUIC control exited during startup"
+                    try:
+                        connection = socket.create_connection(("127.0.0.1", tcp_port), timeout=.2)
+                        break
+                    except OSError:
+                        if time.monotonic() >= ready:
+                            raise AssertionError("Independent Linux TUIC control did not listen")
+                        time.sleep(.05)
+                with connection:
+                    connection.settimeout(8)
+                    connection.sendall((f"GET /LateEndpointControl HTTP/1.1\r\nHost: {ORIGIN}:34301\r\n"
+                                        "Connection: close\r\n\r\n").encode("ascii"))
+                    response = bytearray()
+                    while b"\r\n\r\n" not in response and len(response) < 8192:
+                        chunk = connection.recv(4096)
+                        if not chunk:
+                            break
+                        response.extend(chunk)
+                    result["tcp_204"] = re.match(rb"HTTP/1\.[01] 204\b", response) is not None
+                query = secrets.token_bytes(2) + struct.pack("!5H", 0x0100, 1, 0, 0, 0)
+                query += b"\x05entry\x07phantom\x04test\0\0\x01\0\x01"
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+                    client.settimeout(8)
+                    client.sendto(query, ("127.0.0.1", udp_port))
+                    response = client.recv(1024)
+                expected = query[:2] + b"\x81\x80" + struct.pack("!4H", 1, 1, 0, 0) + query[12:]
+                expected += bytes.fromhex("c00c000100010000001e0004") + socket.inet_aton("10.0.2.2")
+                result["udp_dns_a"] = response == expected
+                assert result["tcp_204"] and result["udp_dns_a"], "Independent Linux TUIC control did not carry TCP and UDP DNS"
+            finally:
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=3)
+    result["seconds"] = time.monotonic() - started
+    return result
+
+
+def late_endpoint_change_scenario(ui, anchor, expected_profile, raw, receipt):
+    """Make the other existing A work after Connected; keep Android's network unchanged."""
+    assert os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_TEMP")
+    fixture = Path(os.environ["RUNNER_TEMP"]) / "phantom-endpoint-fixture"
+    assert (fixture / "dns.pid").is_file(), "This runner's endpoint fixture is not active"
+    loopback = json.loads(subprocess.check_output(["ip", "-j", "address", "show", "dev", "lo"]))
+    assert {"192.0.2.200", "192.0.2.201"}.issubset({address["local"] for link in loopback
+           for address in link["addr_info"]}), "Reserved peer addresses are not owned by runner loopback"
+    initial = unchanged_session(anchor, expected_profile)
+    assert initial["status"] == "connected" and initial.get("singbox")
+    network = physical_network_identity(ui, "late-ip-before")
+    dns = endpoint_dns_answers()
+    evidence = {"status": "fixture_preparing", "initial": initial, "physical_network": network,
+                "dns_answers": dns, "traffic_attempt_offsets_seconds": LATE_ENDPOINT_ATTEMPT_SECONDS,
+                "traffic_attempts": [], "session_observations": []}
+    receipt["late_endpoint_change"] = evidence
+    marker = "phantom-late-ip-" + secrets.token_hex(8)
+    # Match original destination in conntrack: the .201 -> .200 DNAT flow must
+    # remain allowed while the app's old numerical .200 pin is really dropped.
+    rules = [("nat", ["-o", "lo", "-p", "udp", "-d", "192.0.2.201", "--dport", "34204",
+                       "-m", "comment", "--comment", marker + "-alternate", "-j", "DNAT",
+                       "--to-destination", "192.0.2.200:34204"]),
+             ("filter", ["-o", "lo", "-p", "udp", "-d", "192.0.2.200", "--dport", "34204",
+                         "-m", "conntrack", "--ctdir", "ORIGINAL", "--ctorigdst", "192.0.2.200",
+                         "-m", "comment", "--comment", marker + "-old-pin", "-j", "DROP"])]
+    installed, workers = [], {initial["singbox"]}
+
+    def observe(label=None):
+        state = unchanged_session(anchor, expected_profile)
+        if state.get("singbox") is not None:
+            workers.add(state["singbox"])
+        assert len(workers) <= 2, "Late endpoint recovery repeatedly restarted the native worker"
+        if label:
+            assert physical_network_identity(ui, label) == network, "Late endpoint recovery changed the physical network"
+            assert endpoint_dns_answers() == dns, "Late endpoint recovery changed the DNS answer set"
+        return state
+
+    try:
+        evidence["original_positive_control"] = linux_endpoint_control(raw, "192.0.2.200", ui, "late-ip-original")
+        for table, rule in rules:
+            command = ["sudo", "-n", "iptables", "-w", "5", "-t", table]
+            absent = subprocess.run([*command, "-C", "OUTPUT", *rule], capture_output=True, timeout=10)
+            assert absent.returncode == 1, "Could not prove the endpoint rule is new and owned"
+            subprocess.run([*command, "-I", "OUTPUT", "1", *rule], check=True, capture_output=True, timeout=10)
+            installed.append((table, rule))
+        evidence["alternate_positive_control"] = linux_endpoint_control(raw, "192.0.2.201", ui, "late-ip-alternate")
+        evidence["status"] = "app_observing"
+        began = time.monotonic()
+        print("PHANTOM_LATE_ENDPOINT fixture verified: same DNS, healthy alternate .201, old pin .200 blocked", flush=True)
+        for offset in LATE_ENDPOINT_ATTEMPT_SECONDS:
+            while time.monotonic() < began + offset:
+                state = observe()
+                evidence["session_observations"].append({"elapsed_seconds": time.monotonic() - began,
+                    "status": state["status"], "singbox_pid": state.get("singbox")})
+                time.sleep(min(1, max(0, began + offset - time.monotonic())))
+            observe("late-ip-attempt-" + str(offset))
+            tcp, udp = tcp_probe(), udp_dns_probe()
+            state = observe()
+            evidence["traffic_attempts"].append({"elapsed_seconds": time.monotonic() - began,
+                "tcp_204": tcp, "udp_dns_a": udp, "status": state["status"], "singbox_pid": state.get("singbox")})
+            if tcp and udp and state["status"] == "connected":
+                assert state.get("singbox") != initial["singbox"], "Traffic recovered without replacing the blocked numeric pin"
+                evidence["status"] = "recovered"
+                evidence["recovery_seconds"] = time.monotonic() - began
+                evidence["final"] = observe("late-ip-recovered")
+                ui.capture("late-ip-recovered")
+                break
+        if evidence["status"] != "recovered":
+            evidence["status"] = "app_recovery_failed"
+            evidence["final"] = observe("late-ip-no-recovery")
+            ui.capture("late-ip-no-recovery")
+            raise AssertionError("A proven healthy alternate A did not restore TCP/UDP after a Connected numeric pin failed on the unchanged network")
+    except BaseException as error:
+        if evidence["status"] == "fixture_preparing":
+            evidence["status"] = "fixture_error"
+        elif evidence["status"] == "app_observing":
+            evidence["status"] = "app_recovery_failed"
+        evidence["error"] = type(error).__name__ + ": " + str(error)
+        raise
+    finally:
+        counters = {}
+        cleanup_errors = []
+        for table, rule in reversed(installed):
+            command = ["sudo", "-n", "iptables", "-w", "5", "-t", table]
+            try:
+                listing = subprocess.check_output([*command, "-L", "OUTPUT", "-n", "-v", "-x"], text=True, timeout=10)
+                counters[table] = [line for line in listing.splitlines() if marker in line]
+            except Exception as error:
+                cleanup_errors.append("counter: " + str(error))
+            try:
+                subprocess.run([*command, "-D", "OUTPUT", *rule], check=True, capture_output=True, timeout=10)
+            except Exception as error:
+                cleanup_errors.append("remove: " + str(error))
+        evidence["owned_rule_counters"] = counters
+        evidence["owned_rules_removed"] = not any(value.startswith("remove:") for value in cleanup_errors)
+        if installed:
+            try:
+                evidence["original_restored_positive_control"] = linux_endpoint_control(raw, "192.0.2.200", ui, "late-ip-restored")
+            except Exception as error:
+                cleanup_errors.append("restored control: " + type(error).__name__ + ": " + str(error))
+        if cleanup_errors:
+            evidence["cleanup_errors"] = cleanup_errors
+            evidence["status"] = "fixture_error"
+            raise AssertionError("Late endpoint fixture cleanup or restored positive control failed: " + repr(cleanup_errors))
+        if installed and any(not counters.get(table) or sum(int(line.split()[0]) for line in counters[table]) <= 0
+                             for table in ("nat", "filter")):
+            evidence["status"] = "fixture_error"
+            raise AssertionError("The owned alternate DNAT and old-pin DROP rules did not both carry actual packets")
+        print("PHANTOM_LATE_ENDPOINT " + json.dumps(evidence), flush=True)
 
 
 def peer_outage_scenario(ui, anchor, expected_profile, receipt):
@@ -444,8 +677,8 @@ def run(args, ui, receipt):
     receipt["device"] = {"sdk": adb("shell", "getprop", "ro.build.version.sdk"),
                          "fingerprint": adb("shell", "getprop", "ro.build.fingerprint"),
                          "page_size": adb("shell", "getconf", "PAGE_SIZE")}
-    if args.healthy_recovery_scenario:
-        assert receipt["device"]["sdk"] == "37", "The long recovery scenario is reserved for the signed phone37 gate"
+    if args.healthy_recovery_scenario or args.late_endpoint_change_scenario:
+        assert receipt["device"]["sdk"] == "37", "The outage/recovery scenarios are reserved for the signed phone37 gate"
     peers = json.loads(args.peers.read_text())
     assert args.fixture in peers, "Requested endpoint fixture was not provisioned; this is not a pass/skip"
     # Both fixtures can run sequentially without a duplicate-name selector
@@ -457,6 +690,9 @@ def run(args, ui, receipt):
     receipt["server_name"] = profile_name
     for medium in ("wifi", "data"):
         adb("shell", "svc", medium, "enable")
+    # An independent shade proof may have failed with Quick Settings still open.
+    # Enter this scenario through the normal app UI regardless of that earlier rc.
+    adb("shell", "cmd", "statusbar", "collapse")
     adb("shell", "am", "start", "-W", "-n", ACTIVITY)
     ui.tap("Главная")
     if ui.named(ui.tree(), "Отключить VPN") is not None:
@@ -540,6 +776,8 @@ def run(args, ui, receipt):
     if args.healthy_recovery_scenario:
         peer_outage_scenario(ui, initial, expected_profile, receipt)
         healthy_recovery_scenario(ui, initial, expected_profile, profile_name, receipt)
+    if args.late_endpoint_change_scenario:
+        late_endpoint_change_scenario(ui, initial, expected_profile, raw, receipt)
     ui.tap("Отключить VPN")
     wait_stopped(ui)
     receipt["requested_start"] = False
@@ -556,12 +794,17 @@ def main():
     parser.add_argument("--fixture", choices=("tuic-fallback-v4", "tuic-fallback-v6"), default="tuic-fallback-v4")
     parser.add_argument("--healthy-recovery-scenario", action="store_true",
                         help="Phone37 only: finite peer outage, real 16-minute screen-off and crash-budget proof")
+    parser.add_argument("--late-endpoint-change-scenario", action="store_true",
+                        help="Phone37 only: change the reachable A after Connected without changing Android's network")
     parser.add_argument("--evidence", type=Path, default=Path("modern-device-diagnostics/endpoint-fallback"))
     args = parser.parse_args()
     if args.expected_apk_sha256 is not None:
         assert re.fullmatch(r"[a-f0-9]{64}", args.expected_apk_sha256)
     if args.healthy_recovery_scenario and (args.fixture != "tuic-fallback-v4" or args.expected_apk_sha256 is None):
         parser.error("--healthy-recovery-scenario requires --fixture tuic-fallback-v4 and --expected-apk-sha256")
+    if args.late_endpoint_change_scenario and (args.fixture != "tuic-fallback-v4" or
+            args.expected_apk_sha256 is None or args.healthy_recovery_scenario):
+        parser.error("--late-endpoint-change-scenario requires v4, exact APK SHA, and excludes the healthy 16-minute scenario")
     ui = Ui(args.evidence / args.fixture)
     receipt = {"schema": 1, "fixture": args.fixture, "success": False}
     try:
