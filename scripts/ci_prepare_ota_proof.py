@@ -84,6 +84,25 @@ def download(url, output, length, expected):
     return elapsed
 
 
+def release_metadata():
+    """Use the read-only Actions token for the fixed metadata API only.
+
+    Never forward it on HTTP redirects or attach it to public APK downloads.
+    A metadata error remains a failed gate; all baseline checks are unchanged.
+    """
+    request = urllib.request.Request(
+        f"https://api.github.com/repos/{REPO}/releases?per_page=20",
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "Phantom-CI-OTA-proof"},
+    )
+    token = os.environ.get("PHANTOM_OTA_METADATA_TOKEN")
+    if token:
+        request.add_unredirected_header("Authorization", "Bearer " + token)
+    with urllib.request.urlopen(request, timeout=30) as response:
+        body = response.read(2 * 1024 * 1024 + 1)
+    assert len(body) <= 2 * 1024 * 1024, "Release metadata exceeds the size limit"
+    return json.loads(body)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("target", type=Path)
@@ -97,14 +116,7 @@ def main():
     assert 1024 < target_bytes < LIMIT, "Unsupported candidate APK size"
     if args.require_official_target:
         assert target_cert == OFFICIAL_CERT, "Candidate is not officially signed"
-    request = urllib.request.Request(
-        f"https://api.github.com/repos/{REPO}/releases?per_page=20",
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "Phantom-CI-OTA-proof"},
-    )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        body = response.read(2 * 1024 * 1024 + 1)
-    assert len(body) <= 2 * 1024 * 1024
-    releases = sorted((r for r in json.loads(body) if not r["draft"] and not r["prerelease"]
+    releases = sorted((r for r in release_metadata() if not r["draft"] and not r["prerelease"]
                        and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", r["tag_name"])
                        and version(r["tag_name"]) < version(target_version)
                        and not any(a.get("digest") == "sha256:" + target_sha256 for a in r["assets"])),

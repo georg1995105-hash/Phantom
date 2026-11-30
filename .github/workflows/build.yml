@@ -101,6 +101,7 @@ jobs:
       - name: Verify byte-exact delta generation and corruption fallback
         run: |
           python3 -m unittest discover -s scripts -p 'test_apk_delta.py' -v
+          python3 -m unittest discover -s scripts -p 'test_ci_prepare_ota_proof.py' -v
 
       - name: Build and test single universal APK
         run: |
@@ -264,6 +265,10 @@ jobs:
         if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))
         continue-on-error: true
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        env:
+          # The build job is contents/actions read-only. Use the repository
+          # token for the release metadata GET, never for public APK downloads.
+          PHANTOM_OTA_METADATA_TOKEN: ${{ github.token }}
         with:
           api-level: 35
           # Pixel Launcher from google_apis displayed its ANR over the clipboard test.
