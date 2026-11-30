@@ -336,6 +336,9 @@ def tile_bounds(item):
     return bounds
 
 
+_resized_phantom_tile_bounds = None
+
+
 def matching_quick_tiles(root, full_name, connected):
     state = "Подключено" if connected else "Отключено"
     found = []
@@ -346,9 +349,23 @@ def matching_quick_tiles(root, full_name, connected):
         children = list(item.iter("node")) if compose else [item]
         if not compose and not item.get("text", ""):
             continue
-        if any("Phantom" in child.get("content-desc", "") and
-               (not full_name or full_name in child.get("content-desc", "")) and
-               state in child.get("content-desc", "") for child in children):
+        described = any("Phantom" in child.get("content-desc", "") and
+                        (not full_name or full_name in child.get("content-desc", "")) and
+                        state in child.get("content-desc", "") for child in children)
+        # API 37's resized Compose tile exposes only its visible TextViews,
+        # omitting the compact tile's aggregate content-description. Retain
+        # identity from that observed Phantom tile and require the same slot,
+        # full visible name/state and checked state after the user resize.
+        resized = False
+        if (item.get("resource-id", "").endswith("/qs_tile_large") and
+                _resized_phantom_tile_bounds is not None and
+                not any(child.get("content-desc", "") for child in children)):
+            left, top, right, bottom = tile_bounds(item)
+            old_left, old_top, old_right, old_bottom = _resized_phantom_tile_bounds
+            resized = (left == old_left and top == old_top and bottom == old_bottom and right > old_right and
+                       item.get("checkable") == "true" and item.get("checked") == str(connected).lower() and
+                       has_visible_tile_label(item, full_name or "Phantom") and has_visible_tile_label(item, state))
+        if described or resized:
             tile_bounds(item)
             found.append(item)
     return found
@@ -467,6 +484,7 @@ def enlarge_quick_tile(expected_label, evidence_name):
 
 
 def assert_visible_quick_tile(expected_label, full_name, connected, evidence_name):
+    global _resized_phantom_tile_bounds
     resized = False
     try:
         open_system_shade("settings", evidence_name)
@@ -485,6 +503,7 @@ def assert_visible_quick_tile(expected_label, full_name, connected, evidence_nam
                         return
                     if not resized:
                         screenshot(evidence_name + "-compact-before-resize")
+                        _resized_phantom_tile_bounds = tile_bounds(item)
                         enlarge_quick_tile(expected_label, evidence_name)
                         resized = True
                         break
