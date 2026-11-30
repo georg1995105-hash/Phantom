@@ -188,9 +188,15 @@ jobs:
           echo '699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968  singbox.tgz' | sha256sum -c -
           unzip -q xray.zip xray
           tar -xf singbox.tgz --strip-components=1 sing-box-1.14.4-linux-amd64/sing-box
+          export PHANTOM_ENDPOINT_FIXTURE=1
+          export PHANTOM_ENDPOINT_FIXTURE_IPV6=1
+          bash "$GITHUB_WORKSPACE/scripts/ci_endpoint_fixture.sh" start
           python3 "$GITHUB_WORKSPACE/scripts/ci_protocol_peers.py" "$PWD/xray" "$PWD/sing-box" "$GITHUB_WORKSPACE/app/src/androidTest/assets/peers.json" > peers.log 2>&1 &
           for attempt in {1..15}; do
-            if curl -fsS http://127.0.0.1:34301/ready; then exit 0; fi
+            if curl -fsS http://127.0.0.1:34301/ready; then
+              python3 -c 'import json,sys; peers=json.load(open(sys.argv[1])); assert all(name in peers for name in ("tuic-fallback-v4", "tuic-fallback-v6"))' "$GITHUB_WORKSPACE/app/src/androidTest/assets/peers.json"
+              exit 0
+            fi
             sleep 1
           done
           cat peers.log
@@ -236,7 +242,7 @@ jobs:
           profile: pixel_6
           avd-name: phantom-native-focus
           disk-size: 6144M
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
           disable-animations: true
           script: bash scripts/ci_native_focus.sh
 
@@ -249,6 +255,7 @@ jobs:
             app/build/reports/androidTests/
             app/build/outputs/androidTest-results/
             native-focus-evidence/
+            ${{ runner.temp }}/phantom-endpoint-fixture/dns.log
           retention-days: 7
           if-no-files-found: warn
 
@@ -266,7 +273,7 @@ jobs:
           # Real signed baseline/delta fixtures share the disposable data disk
           # with the native instrumentation app and in-place upgrade scenario.
           disk-size: 6144M
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back imagefile:${{ runner.temp }}/phantom-subscription.png
+          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back imagefile:${{ runner.temp }}/phantom-subscription.png
           pre-emulator-launch-script: bash scripts/ci_qr_camera.sh
           disable-animations: true
           script: |
@@ -283,7 +290,7 @@ jobs:
           arch: x86_64
           profile: pixel_c
           avd-name: phantom-landscape-tablet
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back imagefile:${{ runner.temp }}/phantom-subscription.png
+          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back imagefile:${{ runner.temp }}/phantom-subscription.png
           pre-emulator-launch-script: bash scripts/ci_qr_camera.sh
           disable-animations: true
           script: python3 scripts/ci_tablet.py
@@ -316,7 +323,7 @@ jobs:
           profile: tv_1080p
           avd-name: phantom-tv
           disk-size: 3072M
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
           disable-animations: true
           script: python3 scripts/ci_tv.py
 
@@ -334,9 +341,13 @@ jobs:
           avd-name: phantom-16k
           disk-size: 3072M
           # The 16 KiB Google APIs image had LMK deaths with the default guest RAM.
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -memory 4096
+          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -memory 4096
           disable-animations: true
           script: python3 scripts/ci_tv.py --16k
+
+      - name: Stop disposable endpoint DNS fixture
+        if: always()
+        run: bash scripts/ci_endpoint_fixture.sh stop
 
       - name: Enforce successful device tests
         if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))

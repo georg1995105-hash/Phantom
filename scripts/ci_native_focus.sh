@@ -9,6 +9,8 @@ collect() {
     trap - EXIT
     adb logcat -b crash -d > "$evidence/crash.txt" || true
     adb logcat -d -s PhantomNativeSmoke:I PhantomVPN:D PhantomOtaProof:I > "$evidence/runtime.txt" || true
+    adb shell ip -6 addr > "$evidence/ipv6-addresses.txt" || true
+    adb shell ip -6 route > "$evidence/ipv6-routes.txt" || true
     adb shell dumpsys activity exit-info xyz.wraithnet.phantom > "$evidence/exit-info.txt" || true
     exit "$code"
 }
@@ -22,6 +24,7 @@ cases=xyz.wraithnet.phantom.service.DualCoreNativeSmokeTest
 cases+=,xyz.wraithnet.phantom.service.LocalBridgeAuthenticationTest
 cases+=,xyz.wraithnet.phantom.service.XrayCancellationAndroidTest
 cases+=,xyz.wraithnet.phantom.service.TuicUdpBridgeIntegrationTest
+cases+=,xyz.wraithnet.phantom.service.TuicEndpointFallbackAndroidTest
 cases+=,xyz.wraithnet.phantom.service.VpnProfileSnapshotAndroidTest
 cases+=,xyz.wraithnet.phantom.service.ProfileProbeCancellationTest
 cases+=,xyz.wraithnet.phantom.data.OtaDownloadResponseTest

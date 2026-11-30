@@ -155,6 +155,7 @@ internal class SingBoxNativeBackend(
         pinned: android.net.Network? = null,
         requestedBridgePort: Int? = null,
         bridgePassword: String? = null,
+        resolvedServerIp: String? = null,
     ): Int {
         check(server == null) { "sing-box уже запущен" }
         initialize(context, dataDirectory)
@@ -176,7 +177,8 @@ internal class SingBoxNativeBackend(
         }
         pinnedDnsNetwork = pinned
         val config = SingBoxBridgeConfig.fromShareLink(raw, port, probePassword = probePassword,
-            autoDetectInterface = protectSocket != null, bridgePassword = bridgePassword)
+            autoDetectInterface = protectSocket != null, bridgePassword = bridgePassword,
+            resolvedServerIp = resolvedServerIp)
         val current = CommandServer(callbacks(), platform())
         try {
             current.start()

@@ -22,8 +22,9 @@ internal fun rememberProtocolLabel(server: ServerProfile?): String {
     if (!server.scheme.equals("xray", true) && !server.scheme.equals("json", true)) {
         return remember(server.scheme) { protocolLabel(server) }
     }
-    val label by produceState("Xray", server.raw, server.scheme) {
-        value = withContext(Dispatchers.Default) { protocolLabel(server) }
+    var label by remember(server.raw, server.scheme) { mutableStateOf("Xray") }
+    LaunchedEffect(server.raw, server.scheme) {
+        label = withContext(Dispatchers.Default) { protocolLabel(server) }
     }
     return label
 }

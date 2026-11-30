@@ -109,6 +109,7 @@ class SingBoxWorkerService : VpnService() {
                     val id = message.data.getString(KEY_SESSION).orEmpty()
                     val requestedBridgePort = message.data.getInt(KEY_BRIDGE_PORT, 0).takeIf { it != 0 }
                     val bridgePassword = message.data.getString(KEY_BRIDGE_PASSWORD).orEmpty()
+                    val resolvedServerIp = message.data.getString(KEY_RESOLVED_SERVER_IP)
                     val recipient = message.replyTo
                     if (!submit {
                         try {
@@ -124,7 +125,7 @@ class SingBoxWorkerService : VpnService() {
                             activeSessionId = id
                             val raw = VpnProfileSnapshotStore.read(this@SingBoxWorkerService, profileRef)
                             val port = backend.start(raw, requestedBridgePort = requestedBridgePort,
-                                bridgePassword = bridgePassword)
+                                bridgePassword = bridgePassword, resolvedServerIp = resolvedServerIp)
                             lastStopReason = "запущен"
                             if (destroyed) {
                                 fail(recipient, "Android закрывает процесс sing-box")
@@ -243,6 +244,7 @@ class SingBoxWorkerService : VpnService() {
         const val KEY_PROFILE_REF = "profile_ref"
         const val KEY_BRIDGE_PORT = "bridge_port"
         const val KEY_BRIDGE_PASSWORD = "bridge_password"
+        const val KEY_RESOLVED_SERVER_IP = "resolved_server_ip"
         const val KEY_SESSION = "session"
         const val KEY_ERROR = "error"
         const val KEY_STOP_REASON = "stop_reason"

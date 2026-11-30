@@ -1,6 +1,7 @@
 package xyz.wraithnet.phantom.service
 
 import android.app.Service
+import android.app.ActivityManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -17,6 +18,8 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -34,6 +37,9 @@ import xyz.wraithnet.phantom.data.TcpEndpoint
 import xyz.wraithnet.phantom.data.XrayConfigBuilder
 import xyz.wraithnet.phantom.data.readCancellable
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.channels.FileLock
+import java.nio.channels.OverlappingFileLockException
 import java.io.IOException
 import org.json.JSONObject
 import java.net.InetAddress
@@ -57,6 +63,8 @@ private const val LOG_TAG = "PhantomLatency"
 
 private const val TCP_HOST = "tcpHost"
 private const val TCP_PORT = "tcpPort"
+private const val RESOLVED_SERVER_IP = "resolvedServerIp"
+private const val EXPECTED_STATUS = "expectedStatus"
 
 private fun reading(delay: Long, peer: TcpEndpoint? = null): Bundle = Bundle().apply {
     putLong(RESULT, delay)
@@ -82,12 +90,15 @@ abstract class ProfileLatencyService(parallelism: Int) : Service() {
         val target = data.getString(TARGET).orEmpty()
         val deadline = data.getLong(SETUP_DEADLINE)
         val networkTimeout = data.getInt(NETWORK_TIMEOUT)
+        val resolvedServerIp = data.getString(RESOLVED_SERVER_IP)
+        val expectedStatus = data.getInt(EXPECTED_STATUS, 204)
         val reply = message.replyTo
         if (!postToWorker {
             val result = runCatching {
                 ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { reader ->
                     if (SystemClock.elapsedRealtime() >= deadline) return@runCatching null
-                    measure(reader.readText(), target, deadline, networkTimeout)
+                    measure(reader.readText(), target, deadline, networkTimeout,
+                        resolvedServerIp, expectedStatus)
                 }
             }.getOrElse {
                 Log.d(LOG_TAG, "${javaClass.simpleName}: ${it.javaClass.simpleName}")
@@ -107,15 +118,17 @@ abstract class ProfileLatencyService(parallelism: Int) : Service() {
         false
     }
 
-    protected abstract fun measure(config: String, target: String, deadline: Long, networkTimeout: Int): Bundle?
+    protected abstract fun measure(config: String, target: String, deadline: Long,
+        networkTimeout: Int, resolvedServerIp: String?, expectedStatus: Int): Bundle?
 
-    protected fun measureOwnedHttp(port: Int, password: String, target: String, timeout: Int): Long {
+    protected fun measureOwnedHttp(port: Int, password: String, target: String, timeout: Int,
+        expectedStatus: Int = 204): Long {
         check(!closed) { "Измерение отменено" }
         val call = httpProbeCall(port, password, target, timeout)
         activeHttp.add(call)
         if (closed) call.cancel()
         val started = System.nanoTime()
-        return try { call.execute().use { responseTime(it, 204, started) } }
+        return try { call.execute().use { responseTime(it, expectedStatus, started) } }
         finally { activeHttp.remove(call) }
     }
 
@@ -137,7 +150,8 @@ class XrayLatencyService : ProfileLatencyService(3) {
         android.os.Process.killProcess(android.os.Process.myPid())
     }
 
-    override fun measure(config: String, target: String, deadline: Long, networkTimeout: Int): Bundle? {
+    override fun measure(config: String, target: String, deadline: Long, networkTimeout: Int,
+        resolvedServerIp: String?, expectedStatus: Int): Bundle? {
         val manager = getSystemService(ConnectivityManager::class.java)
         val underlay = manager.activeNetwork ?: return null
         // Phantom excludes its UID from its TUN. The pinned Xray wrapper has no fd binding
@@ -163,7 +177,8 @@ class XrayLatencyService : ProfileLatencyService(3) {
                 val remaining = (until - SystemClock.elapsedRealtime()).toInt()
                 if (remaining <= 0) return null
                 core.queryAllOutboundTrafficStats()
-                val delay = try { measureOwnedHttp(port, password, target, remaining) } catch (_: IOException) { -1L }
+                val delay = try { measureOwnedHttp(port, password, target, remaining, expectedStatus) }
+                    catch (_: IOException) { -1L }
                 if (delay > 0) {
                     if (manager.activeNetwork != underlay) return null
                     val peer = TcpEndpoint.observed(json, core.queryAllOutboundTrafficStats())
@@ -197,7 +212,8 @@ class SingBoxLatencyService : ProfileLatencyService(1) {
         android.os.Process.killProcess(android.os.Process.myPid())
     }
 
-    override fun measure(config: String, target: String, deadline: Long, networkTimeout: Int): Bundle? = synchronized(nativeSession) {
+    override fun measure(config: String, target: String, deadline: Long, networkTimeout: Int,
+        resolvedServerIp: String?, expectedStatus: Int): Bundle? = synchronized(nativeSession) {
         if (SystemClock.elapsedRealtime() >= deadline) return@synchronized null
         val manager = getSystemService(ConnectivityManager::class.java)
         val network = manager.physicalNetwork() ?: return@synchronized null
@@ -208,9 +224,9 @@ class SingBoxLatencyService : ProfileLatencyService(1) {
         }, dataDirectory = "singbox-latency")
         val password = UUID.randomUUID().toString()
         try {
-            val port = core.start(config, password, network)
+            val port = core.start(config, password, network, resolvedServerIp = resolvedServerIp)
             if (SystemClock.elapsedRealtime() >= deadline) return@synchronized null
-            reading(measureOwnedHttp(port, password, target, networkTimeout))
+            reading(measureOwnedHttp(port, password, target, networkTimeout, expectedStatus))
         } finally {
             core.stop()
         }
@@ -260,12 +276,53 @@ internal object ProfileLatencyClient {
 
     suspend fun measure(
         context: Context, config: String, singBox: Boolean, target: String, timeout: Int,
+        resolvedServerIp: String? = null, expectedStatus: Int = 204,
     ): ProfileTiming? = if (singBox) singBoxSlot.withPermit {
-        measureBound(context, config, true, target, timeout)
-    } else measureBound(context, config, false, target, timeout)
+        withSingBoxLease(context) {
+            measureBound(context, config, true, target, timeout, resolvedServerIp, expectedStatus)
+        }
+    } else measureBound(context, config, false, target, timeout, null, expectedStatus)
+
+    /** UI latency and VPN endpoint recovery run in different Android processes. */
+    private suspend fun <T> withSingBoxLease(context: Context, action: suspend () -> T): T =
+        withContext(Dispatchers.IO) {
+            FileOutputStream(File(context.noBackupFilesDir, "singbox-probe.lock"), true).channel.use { channel ->
+                var lease: FileLock? = null
+                while (lease == null) {
+                    lease = try { channel.tryLock() } catch (_: OverlappingFileLockException) { null }
+                    if (lease == null) delay(50)
+                }
+                try {
+                    retireProbeProcess(context)
+                    action()
+                } finally {
+                    try {
+                        // unbind has already run in measureBound's finally. Do
+                        // not release ownership until native JNI really exited.
+                        withContext(NonCancellable) { retireProbeProcess(context) }
+                    } finally { checkNotNull(lease).release() }
+                }
+            }
+        }
+
+    private suspend fun retireProbeProcess(context: Context) {
+        val name = "${context.packageName}:singbox_latency"
+        val manager = context.getSystemService(ActivityManager::class.java)
+        fun owned() = manager.runningAppProcesses.orEmpty().filter {
+            it.processName == name && it.uid == android.os.Process.myUid() &&
+                it.pid != android.os.Process.myPid()
+        }
+        val gracefulUntil = SystemClock.elapsedRealtime() + 300L
+        while (owned().isNotEmpty() && SystemClock.elapsedRealtime() < gracefulUntil) delay(30)
+        owned().forEach { android.os.Process.killProcess(it.pid) }
+        val until = SystemClock.elapsedRealtime() + 1_200L
+        while (owned().isNotEmpty() && SystemClock.elapsedRealtime() < until) delay(30)
+        check(owned().isEmpty()) { "Предыдущая проверка sing-box ещё завершается" }
+    }
 
     private suspend fun measureBound(
         context: Context, config: String, singBox: Boolean, target: String, timeout: Int,
+        resolvedServerIp: String?, expectedStatus: Int,
     ): ProfileTiming? = withContext(Dispatchers.IO) {
         // Large provider configs can exceed the Binder transaction limit.
         // Send a read-only descriptor to an unlinked app-private file instead.
@@ -302,6 +359,8 @@ internal object ProfileLatencyClient {
                                             putString(TARGET, target)
                                             putLong(SETUP_DEADLINE, deadline)
                                             putInt(NETWORK_TIMEOUT, timeout)
+                                            putString(RESOLVED_SERVER_IP, resolvedServerIp)
+                                            putInt(EXPECTED_STATUS, expectedStatus)
                                         }
                                     }
                                     if (runCatching { Messenger(binder).send(message) }.isFailure && task.isActive) {

@@ -60,7 +60,7 @@ internal class SingBoxBridge(
 
     private fun requireCurrent() { check(!cancelled && !stopping) { "Запуск sing-box отменён" } }
 
-    fun start(raw: String, requestedBridgePort: Int? = null): Int {
+    fun start(raw: String, requestedBridgePort: Int? = null, resolvedServerIp: String? = null): Int {
         check(Looper.myLooper() != Looper.getMainLooper()) {
             "Нельзя запускать sing-box с главного потока Android"
         }
@@ -145,6 +145,7 @@ internal class SingBoxBridge(
                 putString(SingBoxWorkerService.KEY_SESSION, sessionId)
                 putString(SingBoxWorkerService.KEY_BRIDGE_PASSWORD, bridgePassword)
                 requestedBridgePort?.let { putInt(SingBoxWorkerService.KEY_BRIDGE_PORT, it) }
+                putString(SingBoxWorkerService.KEY_RESOLVED_SERVER_IP, resolvedServerIp)
             }
             command.replyTo = receiver
             binder.send(command)

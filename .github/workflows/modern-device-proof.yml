@@ -20,10 +20,10 @@ on:
         type: choice
         default: none
         options: [none, resume-fixture, published, fresh-full]
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/modern-device-proof.yml'
+
+# Acceptance is explicitly dispatched with a signed candidate (or published
+# stable). A PR trigger has no candidate identity and would repeatedly retest
+# the old release with old scripts, rather than the changed application.
 
 permissions:
   contents: read
@@ -204,9 +204,15 @@ jobs:
           echo '699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968  singbox.tgz' | sha256sum -c -
           unzip -q xray.zip xray
           tar -xf singbox.tgz --strip-components=1 sing-box-1.14.4-linux-amd64/sing-box
+          export PHANTOM_ENDPOINT_FIXTURE=1
+          export PHANTOM_ENDPOINT_FIXTURE_IPV6=1
+          bash "$GITHUB_WORKSPACE/scripts/ci_endpoint_fixture.sh" start
           python3 "$GITHUB_WORKSPACE/scripts/ci_protocol_peers.py" "$PWD/xray" "$PWD/sing-box" "$GITHUB_WORKSPACE/app/src/androidTest/assets/peers.json" > peers.log 2>&1 &
           for attempt in {1..15}; do
-            if curl -fsS http://127.0.0.1:34301/ready; then exit 0; fi
+            if curl -fsS http://127.0.0.1:34301/ready; then
+              python3 -c 'import json,sys; peers=json.load(open(sys.argv[1])); assert all(name in peers for name in ("tuic-fallback-v4", "tuic-fallback-v6"))' "$GITHUB_WORKSPACE/app/src/androidTest/assets/peers.json"
+              exit 0
+            fi
             sleep 1
           done
           exit 1
@@ -298,7 +304,7 @@ jobs:
           # Android 17's larger system-data footprint exhausted the default
           # partition before PackageInstaller could stage even the old APK.
           disk-size: 6144M
-          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -memory 4096 -camera-back imagefile:${{ runner.temp }}/phantom-subscription.png
+          emulator-options: ${{ matrix.device != 'tablet-api37' && '-dns-server 127.0.0.1' || '' }} -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -memory 4096 -camera-back imagefile:${{ runner.temp }}/phantom-subscription.png
           pre-emulator-launch-script: bash scripts/ci_qr_camera.sh
           disable-animations: true
           script: bash "$RUNNER_TEMP/modern-device-check.sh" "${{ matrix.device }}"
@@ -314,7 +320,7 @@ jobs:
           ram-size: ${{ matrix.ram }}
           avd-name: phantom-${{ matrix.device }}
           disk-size: 3072M
-          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -memory 2048
+          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -memory 2048
           disable-animations: true
           script: bash "$RUNNER_TEMP/modern-device-check.sh" "${{ matrix.device }}"
 
@@ -329,9 +335,13 @@ jobs:
           ram-size: ${{ matrix.ram }}
           avd-name: phantom-${{ matrix.device }}
           disk-size: 3072M
-          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim
+          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim
           disable-animations: true
           script: bash "$RUNNER_TEMP/modern-device-check.sh" "${{ matrix.device }}"
+
+      - name: Stop disposable endpoint DNS fixture
+        if: always()
+        run: bash scripts/ci_endpoint_fixture.sh stop
 
       - name: Retain actual screens and device diagnostics
         if: always()
@@ -345,6 +355,8 @@ jobs:
             tv-screens/*.png
             theme-screens/*.png
             modern-device-diagnostics/
+            ${{ runner.temp }}/phantom-endpoint-fixture/dns.log
+            endpoint-screens/
           retention-days: 7
           if-no-files-found: warn
 

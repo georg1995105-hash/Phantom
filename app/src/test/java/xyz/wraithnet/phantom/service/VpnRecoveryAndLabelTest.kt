@@ -26,4 +26,19 @@ class VpnRecoveryAndLabelTest {
         assertEquals(24, shortened.codePointCount(0, shortened.length))
         assertTrue(shortened.endsWith("…"))
     }
+
+    @Test fun longSameNetworkOutageOnlyProbesLiveCoreWithBoundedFrequency() {
+        for (attempt in listOf(4, 5, 100, Int.MAX_VALUE)) {
+            assertNull("A stopped/crashing core must require manual retry after its finite budget",
+                VpnReconnectPolicy.delayMs(attempt, 42L, liveCore = false))
+            for (epoch in listOf(0L, 511L, Long.MAX_VALUE)) {
+                val delay = requireNotNull(VpnReconnectPolicy.delayMs(attempt, epoch, liveCore = true))
+                assertTrue(delay in 900_000L..900_511L)
+            }
+        }
+        val probes = xyz.wraithnet.phantom.data.ConnectivityProbePlan.forConfig("{\"outbounds\":[]}")
+        assertTrue("Sparse reconnect must not turn into a long polling burst",
+            probes.sumOf { it.timeoutMs.toLong() + it.pauseBeforeMs } <= 13_000L)
+        assertEquals(4, probes.size)
+    }
 }
