@@ -11,6 +11,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import xyz.wraithnet.phantom.ui.home.tvFocusRing
 import xyz.wraithnet.phantom.ui.home.isTelevision
@@ -31,6 +35,8 @@ fun DnsSettingsScreen(onBack: () -> Unit) {
     var fallback by remember {
         mutableStateOf(prefs.getBoolean(PhantomHttp.DNS_FALLBACK_KEY, true))
     }
+    val scope = rememberCoroutineScope()
+    var saving by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     BackHandler(onBack = onBack)
 
@@ -61,18 +67,27 @@ fun DnsSettingsScreen(onBack: () -> Unit) {
                         val validation = settings.validate()
                         if (validation != null) {
                             message = validation
-                        } else if (VpnDnsSettings.save(context, settings) &&
-                            prefs.edit().putBoolean(PhantomHttp.DNS_FALLBACK_KEY, fallback).commit()
-                        ) {
-                            onBack()
-                        } else {
-                            message = "Не удалось сохранить DNS"
+                        } else if (!saving) {
+                            saving = true
+                            val savedSettings = settings
+                            val savedFallback = fallback
+                            scope.launch {
+                                try {
+                                    check(withContext(Dispatchers.IO) { VpnDnsSettings.save(context, savedSettings, savedFallback) }) {
+                                        "Не удалось сохранить DNS"
+                                    }
+                                    android.widget.Toast.makeText(context, "DNS сохранён. Применится при следующем подключении.", android.widget.Toast.LENGTH_SHORT).show()
+                                    onBack()
+                                } catch (cancel: CancellationException) { throw cancel }
+                                catch (error: Exception) { message = error.message ?: "Не удалось сохранить DNS" }
+                                finally { saving = false }
+                            }
                         }
                     },
-                    enabled = settings.validate() == null,
+                    enabled = !saving,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp).tvFocusRing(),
                     shape = RoundedCornerShape(14.dp)
-                ) { Text("Сохранить") }
+                ) { Text(if (saving) "Сохранение…" else "Сохранить") }
             }
         }
     ) { insets ->

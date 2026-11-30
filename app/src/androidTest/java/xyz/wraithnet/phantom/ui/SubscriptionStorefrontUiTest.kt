@@ -57,7 +57,7 @@ class SubscriptionStorefrontUiTest {
             compose.onNodeWithText(text).assertExists()
         }
         compose.onNodeWithContentDescription("Управление подключёнными устройствами").performScrollTo().performClick()
-        compose.onNodeWithText("Подключённые устройства: 0 из 3").assertIsDisplayed()
+        compose.onNodeWithText("Зарегистрированные устройства: 0 из 3").assertIsDisplayed()
         compose.onNodeWithContentDescription("Назад").performClick()
         compose.onNodeWithText("Продлить подписку").performScrollTo().performClick()
         compose.onNodeWithText("В магазине нет тарифа для продления этой подписки.").assertExists()

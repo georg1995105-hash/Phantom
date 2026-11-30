@@ -1,0 +1,45 @@
+package xyz.wraithnet.phantom.ui.home
+
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.TextUnit
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.findViewTreeLifecycleOwner
+import android.os.SystemClock
+import kotlinx.coroutines.delay
+import java.util.Locale
+
+/** Visibility only gates passive presentation work, never a VPN or a user transaction. */
+@Composable
+internal fun rememberUiVisible(): Boolean {
+    val view = LocalView.current
+    var visible by remember(view) { mutableStateOf(false) }
+    DisposableEffect(view) {
+        val lifecycle = view.findViewTreeLifecycleOwner()?.lifecycle
+        fun update() { visible = lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) == true }
+        val observer = LifecycleEventObserver { _, _ -> update() }
+        lifecycle?.addObserver(observer)
+        update()
+        onDispose { lifecycle?.removeObserver(observer) }
+    }
+    return visible
+}
+
+/** The ticking state is read only here; the entire server list need not recompose each second. */
+@Composable
+internal fun ConnectionTimer(connectedSinceElapsed: Long, fallbackSeconds: Long, fontSize: TextUnit, color: Color) {
+    val visible = rememberUiVisible()
+    var seconds by remember(connectedSinceElapsed, fallbackSeconds) { mutableLongStateOf(fallbackSeconds) }
+    LaunchedEffect(visible, connectedSinceElapsed) {
+        if (!visible || connectedSinceElapsed <= 0L) return@LaunchedEffect
+        while (true) {
+            seconds = (SystemClock.elapsedRealtime() - connectedSinceElapsed).coerceAtLeast(0L) / 1000L
+            delay(1000L)
+        }
+    }
+    Text(String.format(Locale.ROOT, "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60),
+        fontSize = fontSize, color = color, maxLines = 1)
+}

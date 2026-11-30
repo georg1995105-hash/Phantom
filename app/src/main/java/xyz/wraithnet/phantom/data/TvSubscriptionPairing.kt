@@ -6,6 +6,10 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.Closeable
@@ -115,15 +119,37 @@ object TvSubscriptionPairing {
         private val expiresAt: Long,
         private val socket: ServerSocket,
     ) : Closeable {
+        private val lock = Any()
+        private var accepted: java.net.Socket? = null
+        private var closed = false
+        private var receiving = false
+
         override fun close() {
+            val active = synchronized(lock) {
+                closed = true
+                accepted.also { accepted = null }
+            }
             runCatching { socket.close() }
+            runCatching { active?.close() }
         }
 
         /** Returns success only after the caller has persisted the subscription. */
         suspend fun receive(import: suspend (String, String?) -> Boolean): Boolean =
             withContext(Dispatchers.IO) {
+                closeOnCancel(::close) {
+                synchronized(lock) {
+                    check(!closed && !receiving) { "Сессия сопряжения уже закрыта или используется" }
+                    receiving = true
+                }
                 try {
                     val client = socket.accept()
+                    synchronized(lock) {
+                        if (closed) {
+                            client.close()
+                            error("Сессия сопряжения закрыта")
+                        }
+                        accepted = client
+                    }
                     client.use { connection ->
                         connection.soTimeout = IO_TIMEOUT_MS
                         val data = DataInputStream(connection.getInputStream())
@@ -134,7 +160,9 @@ object TvSubscriptionPairing {
                         require(System.currentTimeMillis() <= expiresAt) {
                             "QR-код устарел"
                         }
-                        val incoming = JSONObject(bytes.toString(Charsets.UTF_8))
+                        val packet = bytes.toString(Charsets.UTF_8)
+                        JsonInputBudget.validate(packet, MAX_PACKET, MAX_PACKET)
+                        val incoming = JSONObject(packet)
                         require(incoming.optString("token") == b64(token)) {
                             "Неверная сессия сопряжения"
                         }
@@ -152,7 +180,9 @@ object TvSubscriptionPairing {
                         aes.updateAAD(token)
                         val plaintext = aes.doFinal(un64(incoming.getString("ciphertext")))
                         require(plaintext.size in 1..MAX_SOURCE) { "Конфигурация слишком большая" }
-                        val payload = JSONObject(plaintext.toString(Charsets.UTF_8))
+                        val cleartext = plaintext.toString(Charsets.UTF_8)
+                        JsonInputBudget.validate(cleartext, MAX_SOURCE, MAX_SOURCE)
+                        val payload = JSONObject(cleartext)
                         val source = payload.getString("source").trim()
                         val title = payload.optString("title").takeIf { it.isNotBlank() }?.take(120)
                         require(source.isNotBlank() && source.length <= MAX_SOURCE) {
@@ -168,10 +198,22 @@ object TvSubscriptionPairing {
                 } finally {
                     close()
                 }
+                }
             }
     }
 
-    suspend fun listen(context: Context): Listener = withContext(Dispatchers.IO) {
+    /** Closing a socket interrupts both accept and a body read, unlike Job.cancel alone. */
+    private suspend fun <T> closeOnCancel(close: () -> Unit, operation: suspend () -> T): T =
+        coroutineScope {
+            val cancellation = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+                try { awaitCancellation() } finally { close() }
+            }
+            try { operation() } finally { cancellation.cancel(); close() }
+        }
+
+    suspend fun listen(context: Context): Listener {
+        var allocated: Listener? = null
+        try { return withContext(Dispatchers.IO) {
         val (_, ip) = physicalLan(context)
         val keys = KeyPairGenerator.getInstance("RSA").apply { initialize(2048, random) }.generateKeyPair()
         val token = ByteArray(24).also(random::nextBytes)
@@ -188,10 +230,16 @@ object TvSubscriptionPairing {
                 .appendQueryParameter("key", b64(keys.public.encoded))
                 .appendQueryParameter("exp", expiresAt.toString())
                 .build().toString()
-            Listener(code, token, keys, expiresAt, server)
+            Listener(code, token, keys, expiresAt, server).also { allocated = it }
         } catch (error: Exception) {
             server.close()
             throw error
+        }
+        } } catch (failure: Exception) {
+            // withContext has a prompt cancellation boundary on return; the
+            // allocated listener must not be lost if its caller is cancelled.
+            allocated?.close()
+            throw failure
         }
     }
 
@@ -224,6 +272,7 @@ object TvSubscriptionPairing {
             require(System.currentTimeMillis() <= target.expiresAt) { "QR-код устарел" }
             val (network, _) = physicalLan(context)
             network.socketFactory.createSocket().use { socket ->
+                closeOnCancel({ socket.close() }) {
                 socket.connect(InetSocketAddress(target.host, target.port), 7_000)
                 socket.soTimeout = IO_TIMEOUT_MS
                 val output = DataOutputStream(socket.getOutputStream())
@@ -231,6 +280,7 @@ object TvSubscriptionPairing {
                 output.write(bytes)
                 output.flush()
                 DataInputStream(socket.getInputStream()).readUnsignedByte() == 1
+                }
             }
         }
 }

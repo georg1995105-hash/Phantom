@@ -14,6 +14,7 @@ object SingBoxBridgeConfig {
     fun fromShareLink(
         raw: String, localPort: Int, resolvedServerIp: String? = null, probePassword: String? = null,
         autoDetectInterface: Boolean = true,
+        socksPassword: String? = null,
     ): String {
         require(localPort in 1024..65535) { "Неверный локальный порт" }
         val uri = ShareLinkCodec.endpointUri(raw)
@@ -40,6 +41,13 @@ object SingBoxBridgeConfig {
             .put("server", resolvedServerIp?.takeIf { it.isNotBlank() } ?: host)
             .put("server_port", uri.port)
             .put("tls", tls)
+        if (resolvedServerIp == null && !host.contains(':') && !host.all { it.isDigit() || it == '.' }) {
+            // Let the native dialer consider every A/AAAA answer on each reconnect.
+            // Android's LocalDNSTransport below is always bound to the physical network.
+            outbound.put("domain_resolver", JSONObject().put("server", "physical")
+                .put("strategy", "prefer_ipv4"))
+                .put("fallback_delay", "300ms")
+        }
         when (protocol) {
             "tuic" -> {
                 val separator = decodedUser.indexOf(':')
@@ -80,14 +88,18 @@ object SingBoxBridgeConfig {
             .put("tag", if (probePassword == null) "local-socks" else "latency")
             .put("listen", "127.0.0.1")
             .put("listen_port", localPort)
-        if (probePassword != null) {
+        val inboundPassword = probePassword ?: socksPassword
+        if (inboundPassword != null) {
+            require(inboundPassword.isNotBlank()) { "Нет ключа локального моста" }
             inbound.put("users", JSONArray().put(JSONObject()
-                .put("username", "phantom").put("password", probePassword)))
+                .put("username", "phantom").put("password", inboundPassword)))
         }
         return JSONObject()
             .put("log", JSONObject().put("level", "warn"))
             .put("inbounds", JSONArray().put(inbound))
             .put("outbounds", JSONArray().put(outbound))
+            .put("dns", JSONObject().put("servers", JSONArray().put(JSONObject()
+                .put("type", "local").put("tag", "physical"))).put("disable_cache", true))
             .put("route", JSONObject()
                 .put("auto_detect_interface", autoDetectInterface)
                 .put("final", "proxy"))

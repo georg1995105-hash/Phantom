@@ -10,7 +10,9 @@ import org.json.JSONObject
  * No network transfer. Runtime VPN status and diagnostics are never restored.
  */
 object PhantomBackup {
-    const val MAX_SIZE = 5_000_000
+    // A supported 32 MiB collection must round-trip with its settings and JSON
+    // escaping. Archive export also partitions older, larger collections.
+    const val MAX_SIZE = 64 * 1024 * 1024
     private const val FORMAT = "phantom-backup"
     private const val VERSION = 2
     private const val EXPANSION_PREFIX = "subscription_server_expanded_v1:"
@@ -39,9 +41,7 @@ object PhantomBackup {
         }
     }
 
-    private fun verifySubscriptions(array: JSONArray) {
-        require(array.length() <= 200) { "Слишком много подписок в архиве" }
-        var count = 0
+    internal fun verifySubscriptions(array: JSONArray) {
         for (i in 0 until array.length()) {
             val item = array.optJSONObject(i)
                 ?: throw IllegalArgumentException("Повреждённая подписка в архиве")
@@ -53,8 +53,6 @@ object PhantomBackup {
             val servers = item.optJSONArray("servers")
                 ?: throw IllegalArgumentException("У подписки нет списка серверов")
             require(servers.length() > 0) { "В архиве есть подписка без серверов" }
-            count += servers.length()
-            require(count <= 5000) { "Слишком много серверов в архиве" }
             for (j in 0 until servers.length()) {
                 val server = servers.optJSONObject(j)
                     ?: throw IllegalArgumentException("Повреждённая запись сервера")
@@ -65,7 +63,7 @@ object PhantomBackup {
         }
     }
 
-    private fun verifySettings(settings: JSONObject) {
+    internal fun verifySettings(settings: JSONObject) {
         for (key in textKeys) {
             if (settings.has(key)) {
                 require(settings.opt(key) is String) { "Некорректная настройка: $key" }
@@ -87,7 +85,7 @@ object PhantomBackup {
         for (key in setKeys.filter(settings::has)) {
             val array = settings.optJSONArray(key)
                 ?: throw IllegalArgumentException("Неверный список в настройках")
-            require(array.length() <= 5000 && (0 until array.length()).all {
+            require(array.length() <= CollectionBudget.MAX_SERVERS && (0 until array.length()).all {
                 array.opt(it) is String
             }) { "Повреждённый список в настройках" }
         }
@@ -121,13 +119,15 @@ object PhantomBackup {
             .put("subscriptions", subscriptions)
             .put("settings", settings)
             .apply { if (!deviceId.isNullOrBlank()) put("deviceId", deviceId) }
-            .toString(2).also { require(it.length <= MAX_SIZE) { "Архив слишком большой" } }
+            .toString().also { require(Utf8Size.of(it) <= MAX_SIZE) { "Архив слишком большой; используйте экспорт ZIP" } }
     }
 
     fun parse(text: String): Snapshot {
-        require(text.isNotBlank() && text.length <= MAX_SIZE) {
+        require(text.isNotBlank() && text.length <= MAX_SIZE && Utf8Size.of(text) <= MAX_SIZE) {
             "Пустой или слишком большой файл резервной копии"
         }
+        JsonInputBudget.validate(text, maxChars = MAX_SIZE, maxStringChars = MAX_SIZE,
+            maxValues = 4_000_000)
         val root = JSONObject(text.trim().removePrefix("\uFEFF"))
         require(root.optString("format") == FORMAT &&
                 root.optInt("version") in 1..VERSION) {
@@ -163,7 +163,7 @@ object PhantomBackup {
         return JSONArray(result).also { verifySubscriptions(it) }
     }
 
-    fun capture(context: Context): String {
+    internal fun captureSettings(context: Context): JSONObject {
         val settingsPrefs = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
         val settings = JSONObject()
         val all = settingsPrefs.all
@@ -182,15 +182,23 @@ object PhantomBackup {
         all.forEach { (key, value) ->
             if (key.startsWith(EXPANSION_PREFIX) && value is Boolean) settings.put(key, value)
         }
-        val (subscriptions, deviceId) = SubscriptionStore(context).backupSnapshot()
-        return encode(subscriptions, settings, deviceId)
+        return settings
     }
+
+    fun capture(context: Context): String {
+        val (subscriptions, deviceId) = SubscriptionStore(context).backupSnapshot()
+        return encode(subscriptions, captureSettings(context), deviceId)
+    }
+
+    fun write(context: Context, output: java.io.OutputStream) = PhantomBackupArchive.write(context, output)
+
+    fun read(input: java.io.InputStream): Snapshot = PhantomBackupArchive.read(input)
 
     /**
      * Explicit user-approved restore. Does not reconnect a VPN or delete unrelated subscriptions.
      * If a preferences commit fails, the previous subscription state is put back.
      */
-    fun restore(context: Context, snapshot: Snapshot): Int {
+    fun restore(context: Context, snapshot: Snapshot, recoverUnreadableStore: Boolean = false): Int {
         val settings = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
         val runtime = VpnRuntimeBridge.snapshot(context)
         require(runtime.available && !runtime.running) {
@@ -215,7 +223,8 @@ object PhantomBackup {
             }
             check(rollback.commit()) { "Не удалось откатить настройки" }
         }
-        val restored = SubscriptionStore(context).restoreBackup(snapshot.subscriptions, snapshot.deviceId) {
+        val restored = SubscriptionStore(context).restoreBackup(snapshot.subscriptions, snapshot.deviceId,
+            recoverUnreadableStore = recoverUnreadableStore) {
             val edit = settings.edit()
             // v2 captures all supported preferences; missing values mean defaults.
             // v1 lacked some keys: preserve current values for backward compatibility.

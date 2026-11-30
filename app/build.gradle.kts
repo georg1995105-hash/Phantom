@@ -4,6 +4,18 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Build in the unsigned cloud job. The signer never executes this task and no
+// signing key is available to the native compiler. Provenance ships in assets.
+val prepareLibbox by tasks.registering(Exec::class) {
+    workingDir(rootProject.projectDir)
+    commandLine("bash", "scripts/build_libbox_minimal.sh")
+    inputs.files(rootProject.file("scripts/build_libbox_minimal.sh"),
+        rootProject.file("scripts/isolate_libbox_aar.py"))
+    outputs.file(layout.projectDirectory.file("libs/libbox-minimal.aar"))
+    outputs.file(layout.buildDirectory.file("generated/nativeAssets/native-provenance.json"))
+}
+tasks.named("preBuild").configure { dependsOn(prepareLibbox) }
+
 android {
     namespace = "xyz.wraithnet.phantom"
     compileSdk = 35
@@ -12,8 +24,8 @@ android {
         applicationId = "xyz.wraithnet.phantom"
         minSdk = 26
         targetSdk = 35
-        versionCode = 74
-        versionName = "0.3.47"
+        versionCode = 75
+        versionName = "0.3.48"
         // Must track the pinned AndroidLibXrayLite release in build.yml.
         buildConfigField("String", "XRAY_CORE_VERSION", "\"26.11.9\"")
 
@@ -54,6 +66,7 @@ android {
         compose = true
         buildConfig = true
     }
+    sourceSets.getByName("main").assets.srcDir(layout.buildDirectory.dir("generated/nativeAssets"))
     packaging {
         // Universal download APK: preserve identical ELF bytes; Android extracts
         // compressed JNI libraries during install. Acceptance is gated by
@@ -70,7 +83,8 @@ android {
 
 dependencies {
     // Xray core (libv2ray.aar downloaded by CI)
-    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
+    implementation(files("libs/libv2ray.aar"))
+    implementation(files("libs/libbox-minimal.aar").builtBy(prepareLibbox))
 
     implementation("com.squareup.okhttp3:okhttp:4.12.1")
     implementation("com.squareup.okhttp3:okhttp-dnsoverhttps:4.12.1")

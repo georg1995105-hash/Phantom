@@ -52,8 +52,12 @@ class PhantomAutoUpdateWorker(context: Context, params: WorkerParameters) :
                 Result.success() else Result.retry()
         } catch (cancel: CancellationException) {
             throw cancel
-        } catch (_: Exception) {
-            Result.retry()
+        } catch (error: Exception) {
+            // Disk capacity, invalid signatures and incompatible archives do
+            // not improve by repeatedly downloading. Retry only transient IO,
+            // with a bounded budget; the normal periodic check remains intact.
+            if (PhantomUpdates.transientUpdateFailure(error) && runAttemptCount < 3)
+                Result.retry() else Result.success()
         }
     }
 

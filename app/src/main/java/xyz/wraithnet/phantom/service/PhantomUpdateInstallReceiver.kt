@@ -13,6 +13,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import xyz.wraithnet.phantom.R
 import kotlinx.coroutines.flow.MutableStateFlow
+import xyz.wraithnet.phantom.data.VpnEventLog
 
 /** OS callback for an already verified self-update. */
 class PhantomUpdateInstallReceiver : BroadcastReceiver() {
@@ -50,6 +51,12 @@ class PhantomUpdateInstallReceiver : BroadcastReceiver() {
                 pendingConfirmation = null
                 confirmationDispatched = false
                 installError.value = null
+                val prefs = context.getSharedPreferences("phantom_ota_install", Context.MODE_PRIVATE)
+                val started = prefs.getLong("installer_started", 0L)
+                if (started > 0) VpnEventLog.record(context, "update",
+                    "Установка завершена; ${System.currentTimeMillis() - started} мс с передачей Android и подтверждением пользователя")
+                prefs.edit().remove("installer_record").remove("installer_started")
+                    .remove("permission_request").apply()
                 context.getSystemService(NotificationManager::class.java).cancel(827)
             }
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
@@ -68,7 +75,11 @@ class PhantomUpdateInstallReceiver : BroadcastReceiver() {
             else -> {
                 pendingConfirmation = null
                 confirmationDispatched = false
-                installError.value = "Android не завершил установку (код $status). Можно повторить установку."
+                installError.value = if (status == PackageInstaller.STATUS_FAILURE_STORAGE)
+                    "Android не хватило места для установки. Освободите место и повторите установку; APK сохранён."
+                else if (status == PackageInstaller.STATUS_FAILURE_ABORTED)
+                    "Установка отменена. Проверенный APK сохранён, можно установить позже."
+                else "Android не завершил установку (код $status). Можно повторить установку без новой загрузки."
                 notifyUser(context, "Не удалось установить обновление Phantom", null)
             }
         }

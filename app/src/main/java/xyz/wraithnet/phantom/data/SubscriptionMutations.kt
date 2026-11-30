@@ -8,6 +8,29 @@ import java.util.UUID
  * subscription, overwrite a replaced URL or reset user title/interval edits.
  */
 object SubscriptionMutations {
+    /** Shared metadata policy for initial import, manual refresh and WorkManager. */
+    fun downloaded(parsed: Subscription, response: DownloadedSubscription,
+        source: String, previous: Subscription? = null): Subscription {
+        val sameOwner = previous?.takeIf { it.source == source }
+        return parsed.copy(
+            id = sameOwner?.id ?: parsed.id,
+            source = source,
+            title = sameOwner?.customTitle ?: response.title ?: sameOwner?.title ?: parsed.title,
+            updatedAt = System.currentTimeMillis(),
+            updateIntervalSeconds = sameOwner?.customIntervalSeconds ?: response.updateIntervalSeconds
+                ?: sameOwner?.updateIntervalSeconds ?: parsed.updateIntervalSeconds,
+            customTitle = sameOwner?.customTitle,
+            customIntervalSeconds = sameOwner?.customIntervalSeconds,
+            uploadBytes = response.uploadBytes ?: sameOwner?.uploadBytes,
+            downloadBytes = response.downloadBytes ?: sameOwner?.downloadBytes,
+            totalBytes = response.totalBytes ?: sameOwner?.totalBytes,
+            expiresAt = response.expiresAt ?: sameOwner?.expiresAt,
+            announcement = response.announcement,
+            supportUrl = response.supportUrl,
+            webPageUrl = response.webPageUrl,
+            accountTitle = response.accountTitle ?: sameOwner?.accountTitle,
+        )
+    }
     fun replaceDownloaded(
         current: List<Subscription>,
         original: Subscription,

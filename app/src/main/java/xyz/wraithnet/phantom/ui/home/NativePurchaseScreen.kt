@@ -25,6 +25,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -72,6 +74,7 @@ internal fun NativePurchaseScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val tv = isTelevision()
+    val uiVisible = rememberUiVisible()
     val refreshing = remember { Mutex() }
     var catalog by remember { mutableStateOf<JSONObject?>(null) }
     var recovering by rememberSaveable { mutableStateOf(startRecovery) }
@@ -85,7 +88,9 @@ internal fun NativePurchaseScreen(
     var selectedDays by rememberSaveable { mutableIntStateOf(0) }
     var access by rememberSaveable { mutableStateOf<String?>(null) }
     var renewalPlan by remember(renewSource) { mutableStateOf<Int?>(null) }
-    var pending by remember { mutableStateOf(client.pending()) }
+    var pending by remember { mutableStateOf<JSONObject?>(null) }
+    val recoveryCodes = remember(client) { mutableStateMapOf<String, String>() }
+    var polling by remember { mutableStateOf(false) }
     var payment by remember { mutableStateOf<JSONObject?>(null) }
     var paymentUrl by remember { mutableStateOf<String?>(null) }
     var paying by remember { mutableStateOf<String?>(null) }
@@ -97,25 +102,40 @@ internal fun NativePurchaseScreen(
         checking++
     }
     val exportCode = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
-        if (uri != null) runCatching {
-            context.contentResolver.openOutputStream(uri)?.use {
-                it.write(("Phantom — код восстановления\n\n" + displayedCode +
-                    "\n\nВ Phantom откройте Подписка → Восстановить покупку.\nХраните в тайне.\n").toByteArray())
-            } ?: error("Не удалось сохранить файл")
-        }.onFailure { failure = "Не удалось сохранить код. Повторите сохранение." }
+        if (uri != null) {
+            val savedCode = displayedCode
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use {
+                            it.write(("Phantom — код восстановления\n\n" + savedCode +
+                                "\n\nВ Phantom откройте Подписка → Восстановить покупку.\nХраните в тайне.\n").toByteArray())
+                        } ?: error("Не удалось сохранить файл")
+                    }
+                    info = "Код сохранён"
+                } catch (cancel: CancellationException) { throw cancel }
+                catch (_: Exception) { failure = "Не удалось сохранить код. Повторите сохранение." }
+            }
+        }
     }
     DisposableEffect(displayedCode.isNotBlank(), recovering) {
         val window = (context as? Activity)?.window
         if (displayedCode.isNotBlank() || recovering) window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
     }
+    suspend fun readPending(): JSONObject? = withContext(Dispatchers.IO) { client.pending() }
     suspend fun refresh() = refreshing.withLock {
-        val savedOrder = pending ?: client.pending()
+        val savedOrder = pending ?: readPending()
         val fresh = client.sync()
         catalog = fresh
-        pending = client.pending()
+        pending = readPending()
         payment = fresh.optJSONObject("payment")
         paymentUrl = payment?.optString("payment_url")?.let(NativeStore::paymentUrl)
+        val ids = fresh.optJSONArray("cards")?.objects().orEmpty().map { it.optString("access_id") } + listOfNotNull(access)
+        val codes = withContext(Dispatchers.IO) {
+            ids.filter { it.isNotBlank() }.distinct().associateWith { client.recoveryCode(it) }
+        }
+        recoveryCodes.putAll(codes)
         val status = payment?.optString("status")
         if (pending == null && savedOrder != null && status in setOf("COMPLETED", "CANCELED")) {
             selectedDays = 0
@@ -128,7 +148,7 @@ internal fun NativePurchaseScreen(
         if (status == "CANCELED") info = "Оплата отменена. Можно оформить новый счёт."
     }
     suspend fun loadOffers() {
-        if (client.pending() != null) {
+        if (readPending() != null) {
             refresh()
             if (pending != null || renewSource == null || renewalPlan != null) return
         }
@@ -164,13 +184,15 @@ internal fun NativePurchaseScreen(
                 }
             }
             finally {
-                pending = client.pending()
-                busy = false
+                try { pending = readPending() }
+                catch (cancel: CancellationException) { throw cancel }
+                catch (error: Exception) { failure = error.message ?: "Не удалось прочитать сохранённый счёт" }
+                finally { busy = false }
             }
         }
     }
     suspend fun showPayment(result: JSONObject) {
-        displayedCode = client.recoveryCode(result.getString("access_id"))
+        displayedCode = withContext(Dispatchers.IO) { client.recoveryCode(result.getString("access_id")) }
         val url = result.optString("payment_url").let(NativeStore::paymentUrl)
         if (!tv && url != null && result.optString("status") == "PENDING") {
             // Let Android's browser handle bank-app links in the provider's checkout.
@@ -191,19 +213,29 @@ internal fun NativePurchaseScreen(
         refresh()
         if (tv && paymentUrl == null && pending != null) paymentUrl = url
     }
-    LaunchedEffect(refreshVersion, checking) {
+    LaunchedEffect(refreshVersion, checking, uiVisible) {
+        if (!uiVisible) return@LaunchedEffect
         snapshotFlow { busy }.first { !it }
         action { loadOffers() }
     }
-    LaunchedEffect(client, refreshVersion) {
+    LaunchedEffect(client, refreshVersion, uiVisible, pending != null, recovering, confirmDismiss, paying, legalPage) {
+        if (!uiVisible || pending == null || recovering || confirmDismiss || paying != null || legalPage != null) return@LaunchedEffect
+        var interval = 5_000L
         while (true) {
-            delay(5_000)
-            if (busy || pending == null || recovering || confirmDismiss) continue
-            try {
-                refresh()
-                if (pending == null && renewSource != null && renewalPlan == null) action { loadOffers() }
-            } catch (cancel: CancellationException) { throw cancel }
-            catch (e: Exception) { failure = e.message ?: "Подтверждение задерживается. Повторите проверку." }
+            delay(interval)
+            if (busy || polling) continue
+            polling = true
+            // A started reconciliation can confirm/save a purchase. Hiding the
+            // Activity stops scheduling new polls, but never cancels this write.
+            scope.launch {
+                try {
+                    refresh()
+                    if (pending == null && renewSource != null && renewalPlan == null) action { loadOffers() }
+                } catch (cancel: CancellationException) { throw cancel }
+                catch (e: Exception) { failure = e.message ?: "Подтверждение задерживается. Повторите проверку." }
+                finally { polling = false }
+            }
+            interval = (interval * 2).coerceAtMost(60_000L)
         }
     }
     if (paying != null) {
@@ -278,8 +310,8 @@ internal fun NativePurchaseScreen(
                             enabled = !busy && pending == null, modifier = Modifier.fillMaxWidth().tvFocusRing(),
                         ) { Text("Продлить · до " + sub.optString("expire_at").take(10)) }
                     }
-                    if (client.recoveryCode(id).isNotBlank()) TextButton(
-                        onClick = { displayedCode = client.recoveryCode(id) }, modifier = Modifier.tvFocusRing(),
+                    if (recoveryCodes[id].orEmpty().isNotBlank()) TextButton(
+                        onClick = { displayedCode = recoveryCodes[id].orEmpty() }, modifier = Modifier.tvFocusRing(),
                     ) { Text("Код восстановления · " + card.optString("client_id", "Покупка")) }
                 }
             } else {
@@ -313,7 +345,7 @@ internal fun NativePurchaseScreen(
                                     confirmDismiss = false
                                     action {
                                         client.dismissCheckout(order.getString("request_id"))
-                                        pending = client.pending()
+                                        pending = readPending()
                                         selectedDays = 0
                                         accepted = false
                                         displayedCode = ""
@@ -335,8 +367,8 @@ internal fun NativePurchaseScreen(
                         TextButton(onClick = { access = null; selectedDays = 0; accepted = false }, enabled = !busy,
                             modifier = Modifier.tvFocusRing()) { Text("Купить новую") }
                     }
-                    if (renewSource != null && access != null && client.recoveryCode(access).isNotBlank()) {
-                        TextButton(onClick = { displayedCode = client.recoveryCode(access) },
+                    if (renewSource != null && access != null && recoveryCodes[access].orEmpty().isNotBlank()) {
+                        TextButton(onClick = { displayedCode = recoveryCodes[access].orEmpty() },
                             modifier = Modifier.tvFocusRing()) { Text("Код восстановления") }
                     }
                     if (duration == null && plans.isNotEmpty()) {

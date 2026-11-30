@@ -6,16 +6,20 @@ import java.util.UUID
 
 object SubscriptionParser {
     fun parse(input: String, title: String? = null): Subscription {
+        require(input.length <= JsonInputBudget.PROFILE_BYTES &&
+            Utf8Size.of(input) <= JsonInputBudget.PROFILE_BYTES) { "Подписка слишком большая" }
         val normalized = input.trim().removePrefix("\uFEFF")
         require(normalized.isNotEmpty()) { "Вставьте ссылку или конфигурацию" }
 
         val decoded = decodeIfBase64(normalized)
+        JsonInputBudget.validate(decoded)
         val servers = when {
             decoded.startsWith("[") -> parseJsonArray(JSONArray(decoded))
             decoded.startsWith("{") -> parseJsonObject(JSONObject(decoded))
             else -> parseLinks(decoded)
         }
         require(servers.isNotEmpty()) { "Не найдено ни одного поддерживаемого сервера" }
+        require(servers.size <= 5000) { "В одной подписке поддерживается не более 5000 серверов" }
 
         return Subscription(
             id = UUID.randomUUID().toString(),
@@ -36,6 +40,7 @@ object SubscriptionParser {
         val scheme = line.substringBefore(":", "").lowercase()
         val supported = setOf("vless", "vmess", "trojan", "ss", "hysteria", "hysteria2", "hy2", "tuic", "anytls")
         if (scheme !in supported) return null
+        require(line.length <= 128 * 1024) { "Ссылка сервера слишком большая" }
         // Do not display broken TUIC/AnyTLS links as usable servers.
         // Import succeeds only when credentials and address can become a real outbound.
         if (scheme in SingBoxBridgeConfig.schemes &&

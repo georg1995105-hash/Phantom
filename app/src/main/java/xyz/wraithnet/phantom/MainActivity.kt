@@ -14,6 +14,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import xyz.wraithnet.phantom.service.VpnRuntimeBridge
+import xyz.wraithnet.phantom.service.VpnProfileSnapshotStore
+import kotlinx.coroutines.CancellationException
 import androidx.compose.ui.graphics.toArgb
 import xyz.wraithnet.phantom.ui.theme.themeScheme
 import xyz.wraithnet.phantom.ui.theme.phantomSystemNavigationColor
@@ -47,6 +49,9 @@ import xyz.wraithnet.phantom.ui.theme.PhantomThemeMode
 class MainActivity : ComponentActivity() {
     private var pendingProfile: String? = null
     private var statusGeneration = 0L
+    private var commandGeneration = 0L
+    private val activeProfileDigest = mutableStateOf<String?>(null)
+    private val activeServerName = mutableStateOf("")
     private val vpnStatus = mutableStateOf(PhantomVpnService.STATUS_DISCONNECTED)
     private val vpnError = mutableStateOf("")
     private val downloadBytes = mutableLongStateOf(-1L)
@@ -74,7 +79,7 @@ class MainActivity : ComponentActivity() {
                 uploadBytes.longValue = intent.getLongExtra(PhantomVpnService.EXTRA_UPLOAD_BYTES, -1L)
                 return
             }
-            statusGeneration++
+            val generation = ++statusGeneration
             vpnStatus.value = intent?.getStringExtra(PhantomVpnService.EXTRA_STATUS)
                 ?: PhantomVpnService.STATUS_ERROR
             vpnError.value = intent?.getStringExtra(PhantomVpnService.EXTRA_ERROR).orEmpty()
@@ -83,6 +88,13 @@ class MainActivity : ComponentActivity() {
             if (!PhantomVpnService.isTunnelActive(vpnStatus.value)) {
                 downloadBytes.longValue = -1L
                 uploadBytes.longValue = -1L
+            }
+            lifecycleScope.launch {
+                val snapshot = withContext(Dispatchers.IO) { VpnRuntimeBridge.snapshot(applicationContext) }
+                if (snapshot.available && generation == statusGeneration) {
+                    activeProfileDigest.value = snapshot.profileDigest
+                    activeServerName.value = snapshot.serverName
+                }
             }
         }
     }
@@ -139,6 +151,8 @@ class MainActivity : ComponentActivity() {
                     downloadBytes = downloadBytes.longValue,
                     uploadBytes = uploadBytes.longValue,
                     connectedSinceElapsed = connectedSinceElapsed.longValue,
+                    activeProfileDigest = activeProfileDigest.value,
+                    activeServerName = activeServerName.value,
                     onStartVpn = ::requestVpn,
                     onStopVpn = ::stopVpnService,
                     onThemeChange = { next ->
@@ -164,8 +178,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun connectFromQuickTile() {
-        val profile = PhantomQuickTileService.selectedProfile(this)
-        if (!profile.isNullOrBlank()) requestVpn(profile)
+        lifecycleScope.launch {
+            try {
+                val profile = withContext(Dispatchers.IO) { PhantomQuickTileService.selectedProfile(applicationContext) }
+                if (!profile.isNullOrBlank()) requestVpn(profile)
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (error: Exception) { showCommandError(error) }
+        }
     }
 
     private fun extractImportedText(intent: Intent?): String? {
@@ -201,6 +220,8 @@ class MainActivity : ComponentActivity() {
                 vpnStatus.value = snapshot.status
                 connectedSinceElapsed.longValue = snapshot.connectedSince
                 vpnError.value = snapshot.error
+                activeProfileDigest.value = snapshot.profileDigest
+                activeServerName.value = snapshot.serverName
                 if (!snapshot.running) {
                     downloadBytes.longValue = -1L
                     uploadBytes.longValue = -1L
@@ -242,14 +263,40 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startVpnService(profile: String) {
-        val intent = Intent(this, PhantomVpnService::class.java)
-            .setAction(PhantomVpnService.ACTION_START)
-            .putExtra(PhantomVpnService.EXTRA_PROFILE, profile)
-        ContextCompat.startForegroundService(this, intent)
+        val generation = ++commandGeneration
+        val previousStatus = vpnStatus.value
+        vpnStatus.value = PhantomVpnService.STATUS_STARTING
+        lifecycleScope.launch {
+            try {
+                val command = withContext(Dispatchers.IO) {
+                    VpnProfileSnapshotStore.startIntent(applicationContext, profile)
+                }
+                // STOP or a newer selection wins even if encrypting a large profile was slow.
+                if (generation != commandGeneration) return@launch
+                ContextCompat.startForegroundService(this@MainActivity, command)
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (error: Exception) {
+                if (generation == commandGeneration) {
+                    vpnStatus.value = previousStatus
+                    showCommandError(error)
+                }
+            }
+        }
+    }
+
+    private fun showCommandError(error: Exception) {
+        val message = error.message ?: "Не удалось выполнить команду VPN"
+        vpnError.value = message
+        if (!PhantomVpnService.isTunnelActive(vpnStatus.value)) vpnStatus.value = PhantomVpnService.STATUS_ERROR
+        android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show()
     }
 
     private fun stopVpnService() {
-        startService(Intent(this, PhantomVpnService::class.java).setAction(PhantomVpnService.ACTION_STOP))
+        commandGeneration++
+        pendingProfile = null
+        try {
+            startService(Intent(this, PhantomVpnService::class.java).setAction(PhantomVpnService.ACTION_STOP))
+        } catch (error: Exception) { showCommandError(error) }
     }
 
     override fun onDestroy() {

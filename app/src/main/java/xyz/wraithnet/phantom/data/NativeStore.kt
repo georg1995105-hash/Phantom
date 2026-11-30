@@ -78,7 +78,7 @@ internal class NativeStore(context: Context,
         if (body == null) builder.get() else builder
             .header("Origin", "https://go.veor.pro").header("X-Phantom-CSRF", csrf)
             .post(body.toString().toRequestBody("application/json".toMediaType()))
-        http.newCall(builder.build()).execute().use { response ->
+        http.newCall(builder.build()).readCancellable { response ->
             val text = response.body?.let { PhantomHttp.readUtf8Limited(it.byteStream(), 512 * 1024) }.orEmpty()
             val result = runCatching { JSONObject(text) }.getOrNull()
             if (!response.isSuccessful) {
@@ -306,11 +306,7 @@ internal class NativeStore(context: Context,
         val downloaded = SubscriptionFetcher.download(app, existing?.source ?: source, store.deviceId())
         val parsed = SubscriptionParser.parse(downloaded.body, downloaded.title)
         require(parsed.servers.isNotEmpty())
-        val saved = parsed.copy(source = source, updateIntervalSeconds = downloaded.updateIntervalSeconds ?: 3600L,
-            uploadBytes = downloaded.uploadBytes, downloadBytes = downloaded.downloadBytes,
-            totalBytes = downloaded.totalBytes, expiresAt = downloaded.expiresAt,
-            announcement = downloaded.announcement, supportUrl = downloaded.supportUrl,
-            webPageUrl = downloaded.webPageUrl, accountTitle = downloaded.accountTitle)
+        val saved = SubscriptionMutations.downloaded(parsed, downloaded, source, existing)
         val result = store.update { current ->
             if (existing != null) SubscriptionMutations.replaceDownloaded(current, existing, saved, strict = true)
             else {

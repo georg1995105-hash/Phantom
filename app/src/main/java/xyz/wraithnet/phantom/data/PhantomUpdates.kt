@@ -19,6 +19,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import android.os.SystemClock
+import android.util.AtomicFile
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -65,7 +66,7 @@ object PhantomUpdates {
     internal fun channelAllows(release: PhantomRelease, channel: UpdateChannel): Boolean =
         !release.isBeta || channel == UpdateChannel.BETA
 
-    private const val API = "https://api.github.com/repos/georg1995105-hash/Phantom/releases?per_page=50"
+    private const val RELEASES_API = "https://api.github.com/repos/georg1995105-hash/Phantom/releases"
     private val supportedAbis = setOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
 
     // Official production signing certificate. Android package updates are
@@ -147,6 +148,7 @@ object PhantomUpdates {
 
     private val downloadMutex = Mutex()
     private val installMutex = Mutex()
+    private val metadataMutex = Mutex()
 
     internal fun automaticInstallSafe(status: String, available: Boolean): Boolean =
         available && status == PhantomVpnService.STATUS_DISCONNECTED
@@ -160,9 +162,54 @@ object PhantomUpdates {
 
     private class AutomaticInstallDeferred : Exception()
 
-    internal fun retryDeltaAfter(error: Exception): Boolean = when (error) {
+    internal fun retryDeltaAfter(error: Exception): Boolean = when {
+        isStorageFailure(error) -> false
+        error is PhantomHttp.HttpStatusException -> error.status == 408 || error.status == 429 || error.status in 500..599
+        else -> error is IOException
+    }
+
+    private fun isStorageFailure(error: Throwable): Boolean = generateSequence(error) { it.cause }
+        .any { it is OtaStorageBudget.InsufficientSpace ||
+            (it is android.system.ErrnoException && it.errno == android.system.OsConstants.ENOSPC) ||
+            it.message.orEmpty().contains("ENOSPC") ||
+            it.message.orEmpty().contains("No space left on device", ignoreCase = true) }
+
+    private fun storageError(context: Context, error: Exception, required: Long): Exception =
+        if (isStorageFailure(error)) OtaStorageBudget.InsufficientSpace(required,
+            context.cacheDir.usableSpace) else error
+
+    private fun protectedCacheNames(context: Context, release: PhantomRelease): Set<String> = buildSet {
+        add(cacheName(release))
+        add("phantom-${release.version}-${release.sha256.take(12)}.part")
+        release.delta?.let {
+            add("delta-${release.version}-${it.sha256.take(16)}.apkdelta")
+            add("delta-${release.version}-${it.sha256.take(16)}.apkdelta.part")
+        }
+        for (key in listOf("permission_request", "installer_record")) {
+            runCatching {
+                val record = JSONObject(installPrefs(context).getString(key, null) ?: return@runCatching)
+                val pending = PhantomRelease(record.getString("version"), "", record.getString("sha256"),
+                    record.getLong("size"), "")
+                add(cacheName(pending))
+            }
+        }
+    }
+
+    private fun storageRequired(context: Context, release: PhantomRelease,
+        remainingDownload: Long, reconstruct: Boolean, apk: File? = null): Long {
+        val (native, dex) = OtaStorageBudget.extractedBytes(
+            apk ?: File(context.applicationInfo.sourceDir), Build.SUPPORTED_ABIS.toList())
+        // Until the new APK is verified, account conservatively for growth from
+        // the current archive. Recompute exact ABI sizes before installation.
+        val baseLength = File(context.applicationInfo.sourceDir).length().coerceAtLeast(1)
+        val factor = if (apk != null) 1L else ((release.sizeBytes + baseLength - 1) / baseLength).coerceAtLeast(1)
+        return OtaStorageBudget.requiredBytes(release.sizeBytes, remainingDownload,
+            reconstruct, native * factor, dex * factor)
+    }
+
+    internal fun transientUpdateFailure(error: Exception): Boolean = when (error) {
         is PhantomHttp.HttpStatusException -> error.status == 408 || error.status == 429 || error.status in 500..599
-        is IOException -> true
+        is IOException -> !isStorageFailure(error)
         else -> false
     }
 
@@ -269,22 +316,52 @@ object PhantomUpdates {
     }
 
     suspend fun check(context: Context, channel: UpdateChannel = selectedChannel(context)):
-        PhantomRelease? = PhantomHttp.get(
-        context = context,
-        url = API,
-        headers = mapOf(
-            "Accept" to "application/vnd.github+json",
-            "User-Agent" to "PhantomVPN-Android",
-        ),
-    ) { response ->
-        val installed = context.packageManager
-            .getPackageInfo(context.packageName, 0).versionName ?: "0.0.0"
-        val stream = response.body?.byteStream() ?: error("GitHub не вернул данные обновлений")
-        val releases = JSONArray(stream.use {
-            PhantomHttp.readUtf8Limited(it, 2 * 1024 * 1024)
-        })
-        findAvailableRelease(releases, installed, channel,
-            assetCandidates(Build.SUPPORTED_ABIS.toList()))
+        PhantomRelease? = withContext(Dispatchers.IO) {
+        metadataMutex.lock()
+        try {
+            val url = if (channel == UpdateChannel.STABLE) "$RELEASES_API/latest"
+                else "$RELEASES_API?per_page=20"
+            val cache = AtomicFile(File(context.cacheDir, "ota-metadata-${channel.name.lowercase()}.json"))
+            val previous = runCatching {
+                val stored = cache.openRead().use { JSONObject(PhantomHttp.readUtf8Limited(it, 2 * 1024 * 1024)) }
+                require(stored.getString("url") == url)
+                // Never send an ETag for a body we cannot use after a 304.
+                if (channel == UpdateChannel.STABLE) JSONObject(stored.getString("body"))
+                else JSONArray(stored.getString("body"))
+                stored
+            }.getOrNull()
+            val installed = context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0.0.0"
+            PhantomHttp.get(context, url, headers = buildMap {
+                put("Accept", "application/vnd.github+json")
+                put("User-Agent", "PhantomVPN-Android")
+                previous?.optString("etag")?.takeIf { it.isNotBlank() }?.let { put("If-None-Match", it) }
+            }, acceptedStatusCodes = setOf(304)) { response ->
+                val raw = if (response.code == 304) previous?.getString("body")
+                    ?: error("Нет сохранённых данных обновления")
+                else response.body?.byteStream()?.use { PhantomHttp.readUtf8Limited(it, 2 * 1024 * 1024) }
+                    ?: error("GitHub не вернул данные обновлений")
+                val releases = if (channel == UpdateChannel.STABLE) {
+                    val item = JSONObject(raw)
+                    require(item.optString("tag_name").isNotBlank() && item.optJSONArray("assets") != null) {
+                        "GitHub вернул неполные сведения обновления"
+                    }
+                    JSONArray().put(item)
+                } else JSONArray(raw)
+                val selected = findAvailableRelease(releases, installed, channel,
+                    assetCandidates(Build.SUPPORTED_ABIS.toList()))
+                if (response.code != 304) {
+                    val record = JSONObject().put("url", url).put("body", raw)
+                        .put("etag", response.header("ETag").orEmpty()).toString()
+                    var output: FileOutputStream? = null
+                    try {
+                        output = cache.startWrite()
+                        output.write(record.toByteArray(Charsets.UTF_8))
+                        cache.finishWrite(output)
+                    } catch (_: IOException) { if (output != null) cache.failWrite(output) }
+                }
+                selected
+            }
+        } finally { metadataMutex.unlock() }
     }
 
     suspend fun download(
@@ -304,9 +381,15 @@ object PhantomUpdates {
         downloadMutex.lock()
         try {
             val cached = cachedApk(context, release)
+            val directory = cached.parentFile!!
+            OtaStorageBudget.prune(directory, protectedCacheNames(context, release))
             if (cached.isFile) {
                 try {
+                    val started = SystemClock.elapsedRealtime()
+                    onStatus?.invoke("Проверяем ранее скачанный APK")
                     verifyReleaseFile(context, cached, release)
+                    VpnEventLog.record(context, "update", "APK из кэша: получено 0 байт; " +
+                        "проверка ${SystemClock.elapsedRealtime() - started} мс")
                     onProgress(100)
                     return cached
                 } catch (cancel: CancellationException) { throw cancel }
@@ -317,18 +400,16 @@ object PhantomUpdates {
                 try {
                     onStatus?.invoke("Загружаем только изменения")
                     return downloadAndApplyDelta(context, release, patch,
-                        onProgress, onSpeed)
+                        onProgress, onSpeed, onStatus)
                 } catch (cancel: CancellationException) {
                     throw cancel
                 } catch (network: DeltaNetworkFailure) {
-                    // Retry budget exhausted: never trap the user in a broken delta
-                    // download when the official full APK is still available.
-                    // The partial delta remains on disk for the next update.
-                    VpnEventLog.record(context, "update",
-                        "Delta недоступна: сеть; полный APK")
-                    onStatus?.invoke("Delta недоступна — загружаем полный APK")
-                    onProgress(0)
+                    // A temporary outage is not a bad patch. Keep the partial
+                    // download and resume it, without silently transferring 170 MB.
+                    throw network
                 } catch (error: Exception) {
+                    if (isStorageFailure(error)) throw storageError(context, error,
+                        storageRequired(context, release, 0L, true))
                     // Never install an unverified patch or require the user to
                     // manually recover; download the signed full APK instead.
                     VpnEventLog.record(context, "update",
@@ -345,12 +426,13 @@ object PhantomUpdates {
             require(size in 1025L..(250L * 1024 * 1024)) {
                 "Размер APK в данных релиза недостоверен"
             }
-            val directory = File(context.cacheDir, "updates").apply { mkdirs() }
             val target = cached
             // Hash-qualified cache avoids mixing different version or asset content.
             val temp = File(directory, "phantom-" + release.version + "-" +
                 release.sha256.take(12) + ".part")
             if (temp.length() > size) temp.delete()
+            val required = storageRequired(context, release, (size - temp.length()).coerceAtLeast(0), false)
+            OtaStorageBudget.requireAvailable(directory, required)
             val startedAt = SystemClock.elapsedRealtime()
             var attempts = 0
             var lastProgress = -1
@@ -424,6 +506,7 @@ object PhantomUpdates {
                     } catch (cancel: kotlinx.coroutines.CancellationException) {
                         throw cancel
                     } catch (error: IOException) {
+                        if (isStorageFailure(error)) throw storageError(context, error, required)
                         attempts++
                         if (attempt == 3) throw error
                     }
@@ -431,6 +514,8 @@ object PhantomUpdates {
                 }
                 if (temp.length() != size) throw IOException(
                     "Загрузка прервана: сохранено " + temp.length() + " из " + size + " байт")
+                val downloadedAt = SystemClock.elapsedRealtime()
+                onStatus?.invoke("Проверяем APK и официальную подпись")
                 // Hash the complete file, including the recovered prefix;
                 // a partial/CDN corruption can never reach PackageInstaller.
                 val actual = MessageDigest.getInstance("SHA-256")
@@ -453,10 +538,9 @@ object PhantomUpdates {
                 if (target.exists()) target.delete()
                 require(temp.renameTo(target)) { "Не удалось сохранить проверенный APK" }
                 onProgress(100)
-                val elapsed = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(1L)
                 VpnEventLog.record(context, "update",
-                    "APK ${size / 1048576} МиБ; средняя скорость " +
-                        "${(transferred * 1000L / elapsed) / 1024L} КиБ/с; повторы: ${attempts}")
+                    "APK: получено $transferred байт; загрузка ${downloadedAt - startedAt} мс; " +
+                        "проверка ${SystemClock.elapsedRealtime() - downloadedAt} мс; повторы: $attempts")
                 return target
             } catch (error: Exception) {
                 // On a transport error keep the hash-qualified partial asset
@@ -483,7 +567,8 @@ object PhantomUpdates {
         release: PhantomRelease,
         delta: PhantomDeltaAsset,
         onProgress: (Int) -> Unit,
-        onSpeed: ((Long) -> Unit)?
+        onSpeed: ((Long) -> Unit)?,
+        onStatus: ((String) -> Unit)?
     ): File {
         require(delta.fromVersion == context.packageManager
             .getPackageInfo(context.packageName, 0).versionName) {
@@ -499,12 +584,21 @@ object PhantomUpdates {
             "delta-${release.version}-${delta.sha256.take(16)}.apkdelta")
         val patchPart = File(directory, patchFile.name + ".part")
         val job = currentCoroutineContext()
+        val operationStarted = SystemClock.elapsedRealtime()
+        var transferredBytes = 0L
 
         fun verifiedPatch(file: File): Boolean = file.length() == delta.sizeBytes &&
             PhantomDelta.sha256(file).joinToString("") {
                 "%02x".format(it.toInt() and 0xff)
             } == delta.sha256
 
+        // A complete part can survive process death just before rename.
+        if (!patchFile.isFile && verifiedPatch(patchPart)) {
+            check(patchPart.renameTo(patchFile)) { "Не удалось сохранить проверенный патч" }
+        }
+        val required = storageRequired(context, release,
+            if (verifiedPatch(patchFile)) 0L else (delta.sizeBytes - patchPart.length()).coerceAtLeast(0), true)
+        OtaStorageBudget.requireAvailable(directory, required)
         if (!verifiedPatch(patchFile)) {
             patchFile.delete()
             var lastError: Exception? = null
@@ -541,6 +635,7 @@ object PhantomUpdates {
                                     if (read == 0) continue
                                     received += read
                                     transferred += read
+                                    transferredBytes += read
                                     require(received <= delta.sizeBytes) {
                                         "Размер патча превышает ожидаемый"
                                     }
@@ -571,8 +666,10 @@ object PhantomUpdates {
                 } catch (cancel: CancellationException) {
                     throw cancel
                 } catch (error: Exception) {
+                    if (isStorageFailure(error)) throw storageError(context, error, required)
                     lastError = error
                     if (error !is IOException || patchPart.length() >= delta.sizeBytes) patchPart.delete()
+                    if (!retryDeltaAfter(error)) break
                     if (attempt < 2) delay((attempt + 1) * 650L)
                 }
             }
@@ -584,8 +681,11 @@ object PhantomUpdates {
 
         val reconstructed = File(directory, "delta-rebuilt-${release.version}.apk")
         val target = cachedApk(context, release)
+        val downloadedAt = SystemClock.elapsedRealtime()
+        var reconstructedAt = downloadedAt
         try {
             withContext(Dispatchers.IO) {
+                onStatus?.invoke("Восстанавливаем APK из изменений")
                 PhantomDelta.reconstruct(
                     installedApk = File(context.applicationInfo.sourceDir),
                     patchFile = patchFile,
@@ -595,6 +695,8 @@ object PhantomUpdates {
                     onProgress = onProgress,
                     ensureActive = { job.ensureActive() }
                 )
+                reconstructedAt = SystemClock.elapsedRealtime()
+                onStatus?.invoke("Проверяем APK и официальную подпись")
                 verifyApk(context, reconstructed, release.version)
                 if (target.exists() && !target.delete()) {
                     throw IOException("Не удалось заменить предыдущий APK")
@@ -605,8 +707,10 @@ object PhantomUpdates {
             }
             onProgress(100)
             VpnEventLog.record(context, "update",
-                "Delta OTA: ${delta.sizeBytes / 1048576} МиБ вместо " +
-                    "${release.sizeBytes / 1048576} МиБ; подпись и SHA-256 проверены")
+                "Delta OTA: получено $transferredBytes байт; загрузка ${downloadedAt - operationStarted} мс; " +
+                    "восстановление ${reconstructedAt - downloadedAt} мс; " +
+                    "проверка ${SystemClock.elapsedRealtime() - reconstructedAt} мс; SHA-256 и подпись верны")
+            patchFile.delete()
             return target
         } finally {
             reconstructed.delete()
@@ -663,6 +767,15 @@ object PhantomUpdates {
             .put("sha256", release.sha256).put("size", release.sizeBytes)
             .put("beta", release.isBeta).toString()
         check(installPrefs(context).edit().putString("permission_request", record).commit()) {
+            "Не удалось сохранить состояние установки"
+        }
+    }
+
+    private fun recordInstallerStart(context: Context, release: PhantomRelease) {
+        val record = JSONObject().put("version", release.version).put("sha256", release.sha256)
+            .put("size", release.sizeBytes).toString()
+        check(installPrefs(context).edit().putString("installer_record", record)
+            .putLong("installer_started", System.currentTimeMillis()).commit()) {
             "Не удалось сохранить состояние установки"
         }
     }
@@ -724,6 +837,8 @@ object PhantomUpdates {
                 }
                 return@withContext false
             }
+            OtaStorageBudget.requireAvailable(context.cacheDir,
+                storageRequired(context, release, 0L, false, apk))
             if (Build.VERSION.SDK_INT >= 31) {
                 val installer = context.packageManager.packageInstaller
                 var sessionId = -1
@@ -815,6 +930,7 @@ object PhantomUpdates {
                         job.ensureActive()
                         require(channelAllows(release, selectedChannel(context))) { "Канал обновлений изменён" }
                         if (requireIdleVpn && !automaticInstallAllowed(context)) throw AutomaticInstallDeferred()
+                        recordInstallerStart(context, release)
                         val callback = Intent(context, PhantomUpdateInstallReceiver::class.java)
                             .setAction(PhantomUpdateInstallReceiver.ACTION_RESULT)
                         val pending = PendingIntent.getBroadcast(context, sessionId, callback,
@@ -829,8 +945,10 @@ object PhantomUpdates {
                 } catch (cancel: CancellationException) {
                     if (sessionId >= 0) runCatching { installer.abandonSession(sessionId) }
                     throw cancel
-                } catch (_: Exception) {
+                } catch (error: Exception) {
                     if (sessionId >= 0) runCatching { installer.abandonSession(sessionId) }
+                    if (isStorageFailure(error)) throw storageError(context, error,
+                        storageRequired(context, release, 0L, false, apk))
                 }
             }
             if (requireIdleVpn) return@withContext false
@@ -841,6 +959,7 @@ object PhantomUpdates {
                 return@withContext false
             }
             val uri = FileProvider.getUriForFile(context, context.packageName + ".updates", apk)
+            recordInstallerStart(context, release)
             withContext(Dispatchers.Main) {
                 context.startActivity(Intent(Intent.ACTION_VIEW)
                     .setDataAndType(uri, "application/vnd.android.package-archive")

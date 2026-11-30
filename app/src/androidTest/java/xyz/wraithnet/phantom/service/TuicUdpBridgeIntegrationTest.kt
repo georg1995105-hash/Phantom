@@ -131,7 +131,7 @@ class TuicUdpBridgeIntegrationTest {
         XrayEnvironment.initialize(context)
         val bridge = SingBoxBridge(context)
         try {
-            val config = JSONObject(XrayConfigBuilder.buildSocksBridge(bridge.start(profile.raw)))
+            val config = JSONObject(XrayConfigBuilder.buildSocksBridge(bridge.start(profile.raw), bridge.socksPassword))
             val inbound = config.getJSONArray("inbounds").getJSONObject(0)
             inbound.put("protocol", "socks").put("listen", "127.0.0.1").put("port", port)
                 .put("settings", JSONObject().put("auth", "noauth").put("udp", true))
@@ -178,7 +178,7 @@ class TuicUdpBridgeIntegrationTest {
         var core: libv2ray.CoreController? = null
         try {
             val pinnedPort = first.start(profile.raw)
-            val cfg = JSONObject(XrayConfigBuilder.buildSocksBridge(pinnedPort))
+            val cfg = JSONObject(XrayConfigBuilder.buildSocksBridge(pinnedPort, first.socksPassword))
             cfg.getJSONArray("inbounds").getJSONObject(0)
                 .put("protocol", "socks")
                 .put("listen", "127.0.0.1")
@@ -198,7 +198,7 @@ class TuicUdpBridgeIntegrationTest {
             assertTrue("Invalid worker PID", deadPid > 0)
             android.os.Process.killProcess(deadPid)
             first.stop() // Must retire old Go runtime before replacement.
-            val restored = SingBoxBridge(context)
+            val restored = SingBoxBridge(context, socksPassword = first.socksPassword)
             second = restored
             assertEquals("Xray's original SOCKS destination changed",
                 pinnedPort, restored.start(profile.raw, requestedSocksPort = pinnedPort))

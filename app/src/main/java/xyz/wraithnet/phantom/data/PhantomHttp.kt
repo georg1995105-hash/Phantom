@@ -189,6 +189,7 @@ object PhantomHttp {
         callTimeoutMs: Long = 45_000L,
         vpnRoute: ActiveVpnSubscriptionProxy.Route? = null,
         manual: Boolean = false,
+        acceptedStatusCodes: Set<Int> = emptySet(),
         read: (Response) -> T,
     ): T = withContext(Dispatchers.IO) {
         val request = Request.Builder().url(url).get().apply {
@@ -209,31 +210,36 @@ object PhantomHttp {
                 .build() else baseClient
             val call = requestClient.newCall(request)
             if (callTimeoutMs > 0L) call.timeout().timeout(callTimeoutMs, TimeUnit.MILLISECONDS)
-            val response = try {
-                call.execute()
+            val responseReceived = java.util.concurrent.atomic.AtomicBoolean(false)
+            try {
+                return@withContext call.readCancellable { response ->
+                    responseReceived.set(true)
+                    if (vpnRoute != null && !ActiveVpnSubscriptionProxy.isActive(context, vpnRoute)) {
+                        throw IOException("Выбранная нода VPN отключена или изменена")
+                    }
+                    if (!response.isSuccessful && response.code !in acceptedStatusCodes) {
+                        throw HttpStatusException(response.code)
+                    }
+                    if (request.url.isHttps && !response.request.url.isHttps) {
+                        throw IOException("Небезопасная переадресация HTTPS отклонена")
+                    }
+                    val result = read(response)
+                    if (vpnRoute != null && !ActiveVpnSubscriptionProxy.isActive(context, vpnRoute)) {
+                        throw IOException("Выбранная нода VPN отключена или изменена")
+                    }
+                    result
+                }
             } catch (e: IOException) {
+                // Body readers may already have written a partial APK or may
+                // report ENOSPC. Preserve that outcome for the owning operation;
+                // never replay it here as a fresh, full download.
+                if (responseReceived.get()) throw e
                 if (attempt + 1 < maxAttempts && retryable(e)) {
-                    // The network/DNS may not yet be ready after a VPN switch.
                     delay(if (attempt == 0) 450L else 1200L)
                     continue
                 }
+                if (e is HttpStatusException) throw e
                 throw Failure(explainFailure(e, networkState(context)), e)
-            }
-            response.use {
-                if (vpnRoute != null && !ActiveVpnSubscriptionProxy.isActive(context, vpnRoute)) {
-                    throw IOException("Выбранная нода VPN отключена или изменена")
-                }
-                if (!it.isSuccessful) throw HttpStatusException(it.code)
-                if (request.url.isHttps && !it.request.url.isHttps) {
-                    throw IOException("Небезопасная переадресация HTTPS отклонена")
-                }
-                val result = read(it)
-                // Headers may have arrived before STOP or a profile switch;
-                // do not accept a stale subscription after its body is read.
-                if (vpnRoute != null && !ActiveVpnSubscriptionProxy.isActive(context, vpnRoute)) {
-                    throw IOException("Выбранная нода VPN отключена или изменена")
-                }
-                return@withContext result
             }
         }
         error("Повторные попытки соединения исчерпаны")

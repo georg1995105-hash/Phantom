@@ -50,6 +50,11 @@ class SingBoxWorkerService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val id = intent?.getStringExtra(KEY_SESSION)
+        if (intent?.action == ACTION_RELEASE && !id.isNullOrBlank()) {
+            releaseSession(id)
+            if (leaseStartIds.isEmpty() && activeSessionId == null) stopSelfResult(startId)
+            return START_NOT_STICKY
+        }
         if (intent?.action != ACTION_LEASE || id.isNullOrBlank()) {
             stopSelfResult(startId)
             return START_NOT_STICKY
@@ -89,6 +94,13 @@ class SingBoxWorkerService : VpnService() {
         Process.killProcess(Process.myPid())
     }
 
+    /** Main-thread lease cancellation must not queue behind blocked native startup. */
+    private fun releaseSession(id: String) {
+        val owned = activeSessionId == id || (activeSessionId == null && leaseStartIds.containsKey(id))
+        leaseStartIds.remove(id)
+        if (owned) retireProcess("сеанс завершён")
+    }
+
     private val messenger = Messenger(object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(message: Message) {
             when (message.what) {
@@ -96,6 +108,7 @@ class SingBoxWorkerService : VpnService() {
                     val raw = message.data.getString(KEY_PROFILE).orEmpty()
                     val id = message.data.getString(KEY_SESSION).orEmpty()
                     val requestedSocksPort = message.data.getInt(KEY_SOCKS_PORT, 0).takeIf { it != 0 }
+                    val socksPassword = message.data.getString(KEY_SOCKS_PASSWORD).orEmpty()
                     val recipient = message.replyTo
                     if (!submit {
                         try {
@@ -106,8 +119,11 @@ class SingBoxWorkerService : VpnService() {
                             check(activeSessionId == null) {
                                 "Предыдущий сеанс sing-box ещё завершается"
                             }
-                            val port = backend.start(raw, requestedSocksPort = requestedSocksPort)
+                            require(socksPassword.isNotBlank()) { "Нет ключа локального моста" }
+                            // Publish ownership BEFORE JNI; STOP remains able to end a stuck start.
                             activeSessionId = id
+                            val port = backend.start(raw, requestedSocksPort = requestedSocksPort,
+                                socksPassword = socksPassword)
                             lastStopReason = "запущен"
                             if (destroyed) {
                                 fail(recipient, "Android закрывает процесс sing-box")
@@ -153,16 +169,8 @@ class SingBoxWorkerService : VpnService() {
                     val id = message.data.getString(KEY_SESSION)
                     val recipient = message.replyTo
                     if (!id.isNullOrBlank()) {
-                        if (!submit {
-                            // A late STOP for an older session must not kill a
-                            // newer one; only the owner may retire this worker.
-                            if (id == activeSessionId || leaseStartIds.containsKey(id)) {
-                                runCatching { recipient?.send(Message.obtain(null, MSG_STOPPED)) }
-                                retireProcess("сеанс завершён")
-                            } else {
-                                runCatching { recipient?.send(Message.obtain(null, MSG_STOPPED)) }
-                            }
-                        }) fail(recipient, "Процесс sing-box уже закрывается")
+                        runCatching { recipient?.send(Message.obtain(null, MSG_STOPPED)) }
+                        releaseSession(id)
                     }
                 }
                 MSG_PING -> {
@@ -223,6 +231,7 @@ class SingBoxWorkerService : VpnService() {
 
     companion object {
         const val ACTION_LEASE = "xyz.wraithnet.phantom.SINGBOX_LEASE"
+        const val ACTION_RELEASE = "xyz.wraithnet.phantom.SINGBOX_RELEASE"
         const val MSG_START = 1
         const val MSG_STOP = 2
         const val MSG_STARTED = 3
@@ -232,6 +241,7 @@ class SingBoxWorkerService : VpnService() {
         const val MSG_STOPPED = 7
         const val KEY_PROFILE = "profile"
         const val KEY_SOCKS_PORT = "socks_port"
+        const val KEY_SOCKS_PASSWORD = "socks_password"
         const val KEY_SESSION = "session"
         const val KEY_ERROR = "error"
         const val KEY_STOP_REASON = "stop_reason"

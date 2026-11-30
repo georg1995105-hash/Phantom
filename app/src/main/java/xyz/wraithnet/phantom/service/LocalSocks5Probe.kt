@@ -15,7 +15,7 @@ import java.io.EOFException
 internal object LocalSocks5Probe {
     data class Result(val ready: Boolean, val reason: String)
 
-    fun check(port: Int): Result {
+    fun check(port: Int, password: String? = null): Result {
         if (port !in 1024..65535) return Result(false, "неверный локальный порт")
         var stage = "TCP"
         return try {
@@ -24,14 +24,25 @@ internal object LocalSocks5Probe {
                 socket.connect(InetSocketAddress("127.0.0.1", port), 1000)
                 stage = "SOCKS5"
                 val out = socket.getOutputStream()
-                out.write(byteArrayOf(5, 1, 0))
+                out.write(byteArrayOf(5, 1, if (password == null) 0 else 2))
                 out.flush()
                 val input = socket.getInputStream()
                 val version = input.read()
                 val method = input.read()
-                check(version == 5 && method == 0) {
+                check(version == 5 && method == (if (password == null) 0 else 2)) {
                     if (version < 0 || method < 0) "SOCKS5 закрыл соединение"
                     else "SOCKS5 отклонил согласование"
+                }
+                if (password != null) {
+                    val username = "phantom".toByteArray(Charsets.UTF_8)
+                    val secret = password.toByteArray(Charsets.UTF_8)
+                    require(secret.size in 1..255)
+                    out.write(byteArrayOf(1, username.size.toByte()))
+                    out.write(username)
+                    out.write(secret.size)
+                    out.write(secret)
+                    out.flush()
+                    check(input.read() == 1 && input.read() == 0) { "SOCKS5 отклонил ключ моста" }
                 }
             }
             Result(true, "")

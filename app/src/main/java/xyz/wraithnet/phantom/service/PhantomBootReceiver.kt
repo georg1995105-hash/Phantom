@@ -11,7 +11,7 @@ class PhantomBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
         val prefs = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
-        val profile = prefs.getString("vpn_last_profile", null)
+        val profile = prefs.getString("vpn_last_profile_ref", null) ?: prefs.getString("vpn_last_profile", null)
         if (!VpnBootPolicy.mayStart(
                 enabled = prefs.getBoolean(VpnBootPolicy.PREF_KEY, false),
                 hasSavedProfile = !profile.isNullOrBlank(),

@@ -1,0 +1,100 @@
+package xyz.wraithnet.phantom.data
+
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.SharedPreferences
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class SubscriptionFailureRecoveryTest {
+    private class IsolatedContext(base: Context) : ContextWrapper(base) {
+        private val prefix = "storage-fault-${UUID.randomUUID()}-"
+        val failNext = AtomicBoolean(false)
+        override fun getNoBackupFilesDir(): File = File(super.getNoBackupFilesDir(), prefix).apply { mkdirs() }
+        override fun getSharedPreferences(name: String, mode: Int): SharedPreferences {
+            val prefs = super.getSharedPreferences(prefix + name, mode)
+            return object : SharedPreferences by prefs {
+                override fun edit(): SharedPreferences.Editor {
+                    val editor = prefs.edit()
+                    return object : SharedPreferences.Editor by editor {
+                        override fun commit(): Boolean {
+                            val result = editor.commit()
+                            // Model the dangerous case where the memory map was
+                            // changed before disk persistence reports failure.
+                            return if (failNext.compareAndSet(true, false)) false else result
+                        }
+                    }
+                }
+            }
+        }
+    }
+    private fun context() = IsolatedContext(InstrumentationRegistry.getInstrumentation().targetContext)
+    private fun sample() = SubscriptionParser.parse(
+        "vless://00000000-0000-0000-0000-000000000001@example.org:443#Saved")
+
+    @Test fun commitFailureDoesNotPublishAnUnconfirmedStoreSnapshot() {
+        val context = context()
+        val store = SubscriptionStore(context)
+        val original = listOf(sample())
+        store.write(original)
+        context.failNext.set(true)
+        assertThrows(IllegalStateException::class.java) {
+            store.update { it + sample().copy(title = "Unconfirmed") }
+        }
+        assertEquals(original, store.read())
+        assertEquals(original, SubscriptionStore(context).read())
+    }
+
+    @Test fun externalRecoveryQuarantinesBothUnreadableCopiesAndCanRollback() {
+        val context = context()
+        val prefs = context.getSharedPreferences("phantom_data", Context.MODE_PRIVATE)
+        prefs.edit().putString("subscriptions", "{broken current")
+            .putString("subscriptions_previous", "{broken previous").commit()
+        val store = SubscriptionStore(context)
+        val incoming = JSONArray().put(store.backupJson(sample()))
+        assertThrows(IllegalStateException::class.java) { store.restoreBackup(incoming, null) {} }
+        val restored = store.restoreBackup(incoming, "restored-device", recoverUnreadableStore = true) {}
+        assertEquals(1, restored.size)
+        assertEquals(restored, SubscriptionStore(context).read())
+        assertEquals("restored-device", store.deviceId())
+        val quarantined = File(context.noBackupFilesDir, "subscription-recovery").listFiles()!!.single()
+        val raw = JSONObject(quarantined.readText())
+        assertEquals("{broken current", raw.getString("subscriptions"))
+        assertEquals("{broken previous", raw.getString("subscriptions_previous"))
+        assertThrows(IllegalStateException::class.java) {
+            store.restoreBackup(JSONArray().put(store.backupJson(sample())), null) { error("settings failed") }
+        }
+        assertEquals(restored, store.read())
+    }
+
+    @Test fun archiveStreamsRoundTripAndLegacyJsonIsStillReadable() {
+        val context = context()
+        val store = SubscriptionStore(context)
+        store.write(listOf(sample()))
+        val archive = ByteArrayOutputStream().also { PhantomBackup.write(context, it) }.toByteArray()
+        assertEquals(0x50, archive[0].toInt())
+        val snapshot = PhantomBackup.read(ByteArrayInputStream(archive))
+        assertEquals(1, snapshot.count)
+        assertEquals(sample().servers.single().raw,
+            snapshot.subscriptions.getJSONObject(0).getJSONArray("servers").getJSONObject(0).getString("raw"))
+        val legacy = PhantomBackup.capture(context).toByteArray()
+        assertEquals(1, PhantomBackup.read(ByteArrayInputStream(legacy)).count)
+    }
+
+    @Test fun androidJsonRejectsDeepInputsBeforeStackOverflow() {
+        val nested = "[".repeat(1000) + "0" + "]".repeat(1000)
+        assertThrows(IllegalArgumentException::class.java) { SubscriptionParser.parse(nested) }
+        assertThrows(IllegalArgumentException::class.java) { PhantomBackup.parse(nested) }
+    }
+}

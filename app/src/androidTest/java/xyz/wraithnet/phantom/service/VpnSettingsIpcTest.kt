@@ -13,7 +13,7 @@ class VpnSettingsIpcTest {
     @Test fun runtimeWritesPreserveUnrelatedSettingsAndRoundTrip() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val prefs = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
-        val names = listOf("vpn_requested", "vpn_last_profile", "vpn_running",
+        val names = listOf("vpn_requested", "vpn_last_profile", "vpn_last_profile_ref", "vpn_running",
             "vpn_status", "vpn_connected_since_elapsed")
         val original = names.associateWith { key -> prefs.all[key] }
         val existed = names.associateWith(prefs::contains)
@@ -28,8 +28,9 @@ class VpnSettingsIpcTest {
             assertEquals(1234L, prefs.getLong("vpn_connected_since_elapsed", -1))
             // A partial runtime event must not overwrite a profile or UI setting.
             assertTrue(VpnSettingsBridge.persist(context, running = false, since = 0L))
-            assertEquals("vless://test@vpn.example:443",
-                prefs.getString("vpn_last_profile", null))
+            assertNull("Legacy plaintext must be removed after encrypted commit", prefs.getString("vpn_last_profile", null))
+            assertEquals("vless://test@vpn.example:443", VpnSettingsBridge.persisted(context).lastProfile)
+            assertNotNull(prefs.getString("vpn_last_profile_ref", null))
             assertFalse(prefs.getBoolean("vpn_running", true))
             assertEquals(0L, prefs.getLong("vpn_connected_since_elapsed", -1L))
         } finally {

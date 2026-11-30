@@ -151,26 +151,29 @@ fun HomeScreen(
     downloadBytes: Long = -1L,
     uploadBytes: Long = -1L,
     connectedSinceElapsed: Long = 0L,
+    activeProfileDigest: String? = null,
+    activeServerName: String = "",
     onStartVpn: (String) -> Unit = {},
     onStopVpn: () -> Unit = {},
     onThemeChange: (PhantomThemeMode) -> Unit = {},
 ) {
     val context = LocalContext.current
     val appContext = context.applicationContext
+    val uiVisible = rememberUiVisible()
     val store = remember { SubscriptionStore(appContext) }
     val purchaseStore = remember { xyz.wraithnet.phantom.data.NativeStore(appContext) }
     var showPurchase by rememberSaveable { mutableStateOf(false) }
     var restorePurchase by rememberSaveable { mutableStateOf(false) }
-    var hasSavedInvoice by remember { mutableStateOf(purchaseStore.pending() != null) }
+    var hasSavedInvoice by remember { mutableStateOf(false) }
     var renewPurchaseId by rememberSaveable { mutableStateOf<String?>(null) }
     val renewalRestrictions = remember { mutableStateMapOf<String, String>() }
     LaunchedEffect(refreshVersion, showPurchase) {
         if (showPurchase) return@LaunchedEffect
-        hasSavedInvoice = purchaseStore.pending() != null
         try {
+            hasSavedInvoice = withContext(Dispatchers.IO) { purchaseStore.pending() != null }
             if (hasSavedInvoice) {
                 purchaseStore.sync()
-                hasSavedInvoice = purchaseStore.pending() != null
+                hasSavedInvoice = withContext(Dispatchers.IO) { purchaseStore.pending() != null }
             }
             purchaseStore.syncDismissedCheckouts()
         } catch (cancel: CancellationException) { throw cancel }
@@ -179,6 +182,7 @@ fun HomeScreen(
     var initialSubscriptions by remember { mutableStateOf<List<Subscription>?>(null) }
     var startupError by remember { mutableStateOf<String?>(null) }
     var startupRetry by remember { mutableIntStateOf(0) }
+    var startupRecovery by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(store, startupRetry) {
         startupError = null
         try {
@@ -190,6 +194,13 @@ fun HomeScreen(
     }
     val initial = initialSubscriptions
     if (initial == null) {
+        if (startupRecovery) {
+            BackupScreen(onBack = { startupRecovery = false }, onRestored = {
+                startupRecovery = false
+                startupRetry++
+            }, allowUnreadableRecovery = true)
+            return
+        }
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Column(Modifier.fillMaxSize().padding(24.dp),
                 verticalArrangement = Arrangement.Center,
@@ -199,6 +210,9 @@ fun HomeScreen(
                     Text(startupError.orEmpty(), color = MaterialTheme.colorScheme.error)
                     TextButton(onClick = { startupRetry++ }, modifier = Modifier.tvFocusRing()) {
                         Text("Повторить")
+                    }
+                    TextButton(onClick = { startupRecovery = true }, modifier = Modifier.tvFocusRing()) {
+                        Text("Восстановить из резервной копии")
                     }
                 }
             }
@@ -224,6 +238,18 @@ fun HomeScreen(
     var pinnedSubId by remember { mutableStateOf(prefs.getString("pinned_sub_id", null)) }
     val selectedMatch = ProfileSelection.resolve(subscriptions, selectedSubId, selectedId, pinnedSubId)
     val selected = selectedMatch?.second
+    var activeMatch by remember { mutableStateOf<Pair<Subscription, ServerProfile>?>(null) }
+    LaunchedEffect(subscriptions, activeProfileDigest) {
+        activeMatch = withContext(Dispatchers.Default) {
+            activeProfileDigest?.let { digest ->
+                subscriptions.firstNotNullOfOrNull { owner ->
+                    owner.servers.firstOrNull {
+                        ActiveVpnSubscriptionProxy.digestForProfile(it.raw) == digest
+                    }?.let { owner to it }
+                }
+            }
+        }
+    }
     var refreshing by remember { mutableStateOf(setOf<String>()) }
     var probing by remember { mutableStateOf(emptySet<String>()) }
     val measuring = remember { mutableStateMapOf<String, String>() }
@@ -252,7 +278,12 @@ fun HomeScreen(
     val deviceSnapshotTimes = remember { mutableMapOf<String, Long>() }
     val deviceRequests = remember { Mutex() }
     var deviceMutationBusy by remember { mutableStateOf(false) }
-    val localHwid = remember(store) { store.deviceId() }
+    var localHwid by remember(store) { mutableStateOf("") }
+    LaunchedEffect(store) {
+        try { localHwid = withContext(Dispatchers.IO) { store.deviceId() } }
+        catch (cancel: CancellationException) { throw cancel }
+        catch (error: Exception) { snackbar.showSnackbar(error.message ?: "Не удалось прочитать ID устройства") }
+    }
     fun cacheDevices(source: String, snapshot: SubscriptionDevicesApi.Snapshot) {
         deviceSnapshots[source] = snapshot
         deviceSnapshotTimes[source] = SystemClock.elapsedRealtime()
@@ -268,12 +299,12 @@ fun HomeScreen(
         ?: selectedMatch?.first?.takeIf { isSubscriptionLink(it.source) }
         ?: subscriptions.firstOrNull { isSubscriptionLink(it.source) }
     val accessSource = subscriptionForAccess?.source?.takeIf(SubscriptionDevicesApi::supports)
-    LaunchedEffect(tab, accessSource) {
+    LaunchedEffect(tab, accessSource, uiVisible, localHwid) {
         if (tab != Destination.SUBSCRIPTIONS) {
             managingDevicesFor = null
             showPurchase = false
             renewPurchaseId = null
-        } else if (accessSource != null) {
+        } else if (accessSource != null && uiVisible && localHwid.isNotBlank()) {
             try {
                 loadDevices(accessSource, localHwid, force = false)
             } catch (cancel: CancellationException) {
@@ -297,13 +328,13 @@ fun HomeScreen(
     var checkedExitAt by remember { mutableLongStateOf(0L) }
     // The app UID is outside Android TUN. Never request network identity without
     // the active authenticated proxy: it would show the mobile/Wi-Fi provider.
-    LaunchedEffect(tab, vpnStatus, selected?.raw, connectedSinceElapsed) {
-        val profile = selected?.raw
+    LaunchedEffect(tab, vpnStatus, activeMatch?.second?.raw, connectedSinceElapsed, uiVisible) {
+        val profile = activeMatch?.second?.raw
         if (vpnStatus != "connected" || profile.isNullOrBlank() || connectedSinceElapsed <= 0L) {
             exitNetwork = null
             exitLoading = false
             checkedExitKey = null
-        } else if (tab == Destination.HOME) {
+        } else if (tab == Destination.HOME && uiVisible) {
             val key = profile + ":" + connectedSinceElapsed
             val now = SystemClock.elapsedRealtime()
             if (key != checkedExitKey || now - checkedExitAt > 10 * 60_000L) {
@@ -320,21 +351,48 @@ fun HomeScreen(
         }
     }
     var favorites by remember { mutableStateOf(prefs.getStringSet("favorite_servers", emptySet()).orEmpty().toSet()) }
+    val preferenceChanges = remember { Mutex() }
+    fun toggleFavorite(id: String) {
+        scope.launch {
+            try {
+                preferenceChanges.withLock {
+                    val before = favorites
+                    val next = if (id in before) before - id else before + id
+                    withContext(Dispatchers.IO) {
+                        if (!prefs.edit().putStringSet("favorite_servers", next).commit()) {
+                            prefs.edit().putStringSet("favorite_servers", before).commit()
+                            error("Не удалось сохранить избранное")
+                        }
+                    }
+                    favorites = next
+                }
+                softTap()
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (error: Exception) { snackbar.showSnackbar(error.message ?: "Не удалось сохранить избранное") }
+        }
+    }
+    fun togglePinned(id: String) {
+        scope.launch {
+            try {
+                preferenceChanges.withLock {
+                    val before = pinnedSubId
+                    val next = if (before == id) null else id
+                    withContext(Dispatchers.IO) {
+                        if (!prefs.edit().putString("pinned_sub_id", next).commit()) {
+                            prefs.edit().putString("pinned_sub_id", before).commit()
+                            error("Не удалось сохранить закрепление")
+                        }
+                    }
+                    pinnedSubId = next
+                }
+                snackbar.showSnackbar(if (pinnedSubId == id) "Закреплено сверху" else "Откреплено")
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (error: Exception) { snackbar.showSnackbar(error.message ?: "Не удалось сохранить закрепление") }
+        }
+    }
     var refreshFailed by remember { mutableStateOf(emptySet<String>()) }
     var deleteId by remember { mutableStateOf<String?>(null) }
     val lastAttempt = remember { mutableMapOf<String, Long>() }
-    var connectedSeconds by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(vpnStatus, connectedSinceElapsed) {
-        if (vpnStatus != "connected" || connectedSinceElapsed <= 0L) {
-            connectedSeconds = 0L
-        } else {
-            while (true) {
-                connectedSeconds =
-                    ((SystemClock.elapsedRealtime() - connectedSinceElapsed).coerceAtLeast(0L)) / 1000L
-                delay(1000L)
-            }
-        }
-    }
     fun pingKey(owner: Subscription, server: ServerProfile): String = "${owner.id}:${server.id}"
     fun profileRaws(list: List<Subscription>) = list.flatMap { owner ->
         owner.servers.map { server -> pingKey(owner, server) to server.raw }
@@ -365,9 +423,14 @@ fun HomeScreen(
     }
 
     suspend fun reloadSubscriptions() {
-        subscriptionChanges.withLock {
-            val stored = withContext(Dispatchers.IO) { store.read() }
-            if (stored != subscriptions) applySubscriptions(stored)
+        try {
+            subscriptionChanges.withLock {
+                val stored = withContext(Dispatchers.IO) { store.read() }
+                if (stored != subscriptions) applySubscriptions(stored)
+            }
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (error: Exception) {
+            snackbar.showSnackbar(error.message ?: "Не удалось прочитать подписки. Сохранённый список оставлен.")
         }
     }
 
@@ -433,21 +496,17 @@ fun HomeScreen(
             var added = false
             val message = try {
                 val remote = source.startsWith("https://") || source.startsWith("http://")
-                val downloaded = if (remote) SubscriptionFetcher.download(context, source, store.deviceId()) else null
-                val parsed = SubscriptionParser.parse(downloaded?.body ?: source, customTitle ?: downloaded?.title)
-                val subscription = parsed.copy(
-                    source = if (remote) source else parsed.source,
-                    customTitle = customTitle?.takeIf { it.isNotBlank() },
-                    updateIntervalSeconds = downloaded?.updateIntervalSeconds ?: 3600L,
-                    uploadBytes = downloaded?.uploadBytes,
-                    downloadBytes = downloaded?.downloadBytes,
-                    totalBytes = downloaded?.totalBytes,
-                    expiresAt = downloaded?.expiresAt,
-                    announcement = downloaded?.announcement,
-                    supportUrl = downloaded?.supportUrl,
-                    webPageUrl = downloaded?.webPageUrl,
-                    accountTitle = downloaded?.accountTitle
-                )
+                val downloaded = if (remote) SubscriptionFetcher.download(context, source,
+                    withContext(Dispatchers.IO) { store.deviceId() }) else null
+                val parsed = withContext(Dispatchers.Default) {
+                    SubscriptionParser.parse(downloaded?.body ?: source, customTitle ?: downloaded?.title)
+                }
+                val subscription = (if (downloaded != null)
+                    SubscriptionMutations.downloaded(parsed, downloaded, source)
+                    else parsed).let { imported -> imported.copy(
+                        customTitle = customTitle?.takeIf { it.isNotBlank() },
+                        title = customTitle?.takeIf { it.isNotBlank() } ?: imported.title)
+                    }
                 persist { current ->
                     require(current.none { it.source.trim() == source }) {
                         "Эта подписка уже добавлена"
@@ -559,8 +618,10 @@ fun HomeScreen(
         if (!showTvPairing) return@LaunchedEffect
         tvPairCode = null
         tvPairError = null
+        var ownedListener: TvSubscriptionPairing.Listener? = null
         try {
             val listener = TvSubscriptionPairing.listen(context)
+            ownedListener = listener
             tvPairListener = listener
             tvPairCode = listener.qrCode
             val saved = listener.receive { source, name ->
@@ -584,12 +645,14 @@ fun HomeScreen(
                 "Время ожидания истекло. Откройте QR ещё раз."
                 else error.message ?: "Не удалось принять подписку. Повторите попытку."
         } finally {
-            tvPairListener?.close()
-            tvPairListener = null
+            // Each QR generation owns only its listener. A delayed old receive
+            // must never close a listener installed by a newer generation.
+            ownedListener?.close()
+            if (tvPairListener === ownedListener) tvPairListener = null
         }
     }
 
-    DisposableEffect(showTvPairing) {
+    DisposableEffect(Unit) {
         onDispose { tvPairListener?.close() }
     }
 
@@ -603,7 +666,7 @@ fun HomeScreen(
         refreshing = refreshing + item.id
         // The subscription can belong to ANY provider. The country being tested
         // is the selected, actually running VPN profile, not the subscription owner.
-        val activeNode = selected
+        val activeNode = activeMatch?.second
         val checkingNode = !quiet && PhantomVpnService.isTunnelActive(vpnStatus)
         val message = try {
             if (!quiet && vpnStatus == PhantomVpnService.STATUS_STARTING) {
@@ -616,30 +679,15 @@ fun HomeScreen(
             // Never silently use the physical network when an active-node
             // refresh fails. Background refreshes intentionally stay direct.
             val remote = SubscriptionFetcher.download(
-                context, item.source, store.deviceId(), item, vpnRoute = vpnRoute,
+                context, item.source, withContext(Dispatchers.IO) { store.deviceId() }, item, vpnRoute = vpnRoute,
                 manual = !quiet)
-            val parsed = SubscriptionParser.parse(remote.body,
-                item.customTitle ?: remote.title ?: item.title)
+            val parsed = withContext(Dispatchers.Default) {
+                SubscriptionParser.parse(remote.body, item.customTitle ?: remote.title ?: item.title)
+            }
             if (vpnRoute != null && !ActiveVpnSubscriptionProxy.isActive(context, vpnRoute)) {
                 error("VPN сменился во время обновления")
             }
-            val updated = parsed.copy(
-                id = item.id,
-                source = item.source,
-                updatedAt = System.currentTimeMillis(),
-                title = item.customTitle ?: remote.title ?: item.title,
-                updateIntervalSeconds = item.customIntervalSeconds ?: remote.updateIntervalSeconds ?: item.updateIntervalSeconds,
-                customTitle = item.customTitle,
-                customIntervalSeconds = item.customIntervalSeconds,
-                uploadBytes = remote.uploadBytes ?: item.uploadBytes,
-                downloadBytes = remote.downloadBytes ?: item.downloadBytes,
-                totalBytes = remote.totalBytes ?: item.totalBytes,
-                expiresAt = remote.expiresAt,
-                announcement = remote.announcement,
-                supportUrl = remote.supportUrl,
-                webPageUrl = remote.webPageUrl,
-                accountTitle = remote.accountTitle ?: item.accountTitle
-            )
+            val updated = SubscriptionMutations.downloaded(parsed, remote, item.source, item)
             persist { current ->
                 // Fail the manual action if its owner was deleted or its URL
                 // changed while downloading. Never report a false success.
@@ -670,6 +718,7 @@ fun HomeScreen(
     }
 
     fun probeSubscription(item: Subscription, notify: Boolean = true, tuicOnly: Boolean = false) {
+        if (!notify && !uiVisible) return
         val autoTuic = LatencyProbe.autoTuicEnabled(context)
         if (item.id in probing || (!notify && scanned[item.id] == item.servers &&
                     scannedWithAutoTuic[item.id] == autoTuic)) return
@@ -775,8 +824,10 @@ fun HomeScreen(
         reloadSubscriptions()
     }
 
-    // Refresh stale subscriptions while the UI exists; manual refresh is always available.
-    LaunchedEffect(Unit) {
+    // Only the visible Home starts passive checks. WorkManager owns background refresh.
+    // In-flight saves remain children of the screen scope, not of the visibility loop.
+    LaunchedEffect(uiVisible, tab) {
+        if (!uiVisible || tab !in setOf(Destination.HOME, Destination.SERVERS)) return@LaunchedEffect
         delay(3000)
         while (true) {
             val now = System.currentTimeMillis()
@@ -785,7 +836,7 @@ fun HomeScreen(
                     now - item.updatedAt >= item.updateIntervalSeconds.coerceAtLeast(900) * 1000L &&
                     now - (lastAttempt[item.id] ?: 0L) >= 15 * 60_000L &&
                     item.id !in refreshing
-            }.forEach { refresh(it, quiet = true) }
+            }.forEach { item -> scope.launch { refresh(item, quiet = true) } }
             delay(60_000)
         }
     }
@@ -821,7 +872,7 @@ fun HomeScreen(
                 if (PhantomUpdates.resumePendingInstall(appContext)) otaError = null
             } catch (cancel: CancellationException) { throw cancel }
             catch (error: Exception) {
-                PhantomUpdates.clearPendingInstall(appContext)
+                // A temporary installer/storage failure must retain the verified operation.
                 otaError = error.message ?: "Не удалось продолжить установку"
             }
         }
@@ -952,34 +1003,44 @@ fun HomeScreen(
     val tv = isTelevision()
     val wideTablet = !tv &&
         LocalConfiguration.current.smallestScreenWidthDp >= 600
+    var selectionGeneration by remember { mutableLongStateOf(0L) }
     val onServerPicked: (Subscription, ServerProfile) -> Unit = { owner, server ->
-                            if (ProtocolSupport.isSupported(server.scheme)) {
-                                val changed = selectedMatch?.first?.id != owner.id || selected?.id != server.id ||
-                                    PhantomVpnService.isTunnelActive(vpnStatus) &&
-                                        VpnRuntimeBridge.snapshot(context).profileDigest !=
-                                            ActiveVpnSubscriptionProxy.digestForProfile(server.raw)
-                                val ownerChanged = selectedMatch?.first?.id != owner.id
-                                softTap()
-                                selectedId = server.id
-                                selectedSubId = owner.id
-                                prefs.edit().putString("selected_server_id", server.id)
-                                    .putString("selected_subscription_id", owner.id).apply()
-                                if (ownerChanged && !tv && !wideTablet) {
-                                    scope.launch { unifiedHomeListState.scrollToItem(0) }
-                                }
-                                scope.launch {
-                                    persist { current ->
-                                        current.map { item ->
-                                            if (item.id == owner.id && item.source == owner.source &&
-                                                item.servers.any { it.id == server.id })
-                                                item.copy(selectedServerId = server.id)
-                                            else item
-                                        }
-                                    }
-                                }
-                                if (changed && vpnStatus in setOf("connected", "degraded", "starting")) onStartVpn(server.raw)
-                            } else scope.launch { snackbar.showSnackbar("Этот протокол пока не поддерживается") }
+        if (!ProtocolSupport.isSupported(server.scheme)) {
+            scope.launch { snackbar.showSnackbar("Этот протокол пока не поддерживается") }
+        } else {
+            val generation = ++selectionGeneration
+            val ownerChanged = selectedMatch?.first?.id != owner.id
+            scope.launch {
+                try {
+                    // Confirm encrypted storage before changing selection or reconnecting.
+                    persist { current ->
+                        require(current.any { it.id == owner.id && it.source == owner.source &&
+                            it.servers.any { profile -> profile.id == server.id && profile.raw == server.raw } }) {
+                            "Список серверов изменился. Выберите сервер ещё раз."
                         }
+                        current.map { if (it.id == owner.id) it.copy(selectedServerId = server.id) else it }
+                    }
+                    if (generation != selectionGeneration) return@launch
+                    val saved = withContext(Dispatchers.IO) {
+                        prefs.edit().putString("selected_server_id", server.id)
+                            .putString("selected_subscription_id", owner.id).commit()
+                    }
+                    check(saved) { "Не удалось сохранить выбранный сервер" }
+                    if (generation != selectionGeneration) return@launch
+                    val changed = selectedMatch?.first?.id != owner.id || selected?.id != server.id ||
+                        activeProfileDigest != ActiveVpnSubscriptionProxy.digestForProfile(server.raw)
+                    selectedId = server.id
+                    selectedSubId = owner.id
+                    softTap()
+                    if (ownerChanged && !tv && !wideTablet) unifiedHomeListState.scrollToItem(0)
+                    if (changed && vpnStatus in setOf("connected", "degraded", "starting")) onStartVpn(server.raw)
+                } catch (cancel: CancellationException) { throw cancel }
+                catch (error: Exception) {
+                    snackbar.showSnackbar(error.message ?: "Не удалось сохранить выбранный сервер")
+                }
+            }
+        }
+    }
     BackHandler(enabled = tab != Destination.HOME) { if (!deviceMutationBusy) tab = Destination.HOME }
     var showErrorDetails by remember { mutableStateOf(false) }
     LaunchedEffect(tv, tab) {
@@ -1053,7 +1114,10 @@ fun HomeScreen(
                             selected = selectedMatch,
                             download = downloadBytes,
                             upload = uploadBytes,
-                            seconds = connectedSeconds,
+                            seconds = 0L,
+                            connectedSinceElapsed = connectedSinceElapsed,
+                            activeServerName = activeServerName,
+                            activeSelected = activeMatch,
                             subscriptions = subscriptions,
                             pinnedId = pinnedSubId,
                             favorites = favorites,
@@ -1070,7 +1134,7 @@ fun HomeScreen(
                             onToggle = {
                                 softTap()
                                 when {
-                                    PhantomVpnService.isTunnelActive(vpnStatus) -> onStopVpn()
+                                    (PhantomVpnService.isTunnelActive(vpnStatus) || vpnStatus == PhantomVpnService.STATUS_STARTING) -> onStopVpn()
                                     selected == null -> showImportMenu = true
                                     else -> onStartVpn(selected.raw)
                                 }
@@ -1080,10 +1144,7 @@ fun HomeScreen(
                             onManage = { activeSubMenu = it.id },
                             onProbe = { sub -> probeSubscription(sub, notify = false) },
                             onManualPing = { sub -> probeSubscription(sub, notify = true) },
-                            onFavorite = { id ->
-                                favorites = if (id in favorites) favorites - id else favorites + id
-                                prefs.edit().putStringSet("favorite_servers", favorites).apply()
-                            },
+                            onFavorite = ::toggleFavorite,
                             onImport = { showImportMenu = true },
                             onPairQr = if (tv) ({ showTvPairing = true }) else null,
                             onScanQr = if (!tv && qrCameraAvailable) ::scanQr else null,
@@ -1096,30 +1157,25 @@ fun HomeScreen(
                         )
                     } else {
                         serverPageState.SaveableStateProvider("servers") {
-                            DisposableEffect(Unit) {
-                                onDispose { scanned.clear(); scannedWithAutoTuic.clear() }
-                            }
                     ServersPage(subscriptions, selectedMatch, pinnedSubId, favorites, latencies,
                         probing = probing, measuring = measuring, refreshing = refreshing, failed = refreshFailed,
                         onRefresh = { sub -> scope.launch { refresh(sub) } },
                         manage = { activeSubMenu = it.id },
                         onAutoProbe = { sub -> probeSubscription(sub, notify = false) },
                         onManualPing = { sub -> probeSubscription(sub, notify = true) },
-                        favorite = { id ->
-                            favorites = if (id in favorites) favorites - id else favorites + id
-                            prefs.edit().putStringSet("favorite_servers", favorites).apply()
-                        }, choose = onServerPicked, openUrl = ::openUrl,
+                        favorite = ::toggleFavorite, choose = onServerPicked, openUrl = ::openUrl,
                         header = if (tv) null else ({
                             Column {
                                 PageTitle(Destination.HOME,
                                     exit = if (vpnStatus == "connected") exitNetwork else null,
                                     checkingExit = vpnStatus == "connected" && exitLoading,
                                     openExit = { exitDetails = true })
-                                ConnectionPage(vpnStatus, connectedSeconds,
+                                ConnectionPage(vpnStatus, 0L,
+                                    connectedSinceElapsed = connectedSinceElapsed,
                                                     toggle = {
                                                         softTap()
                                                         when {
-                                                            PhantomVpnService.isTunnelActive(vpnStatus) -> onStopVpn()
+                                                            (PhantomVpnService.isTunnelActive(vpnStatus) || vpnStatus == PhantomVpnService.STATUS_STARTING) -> onStopVpn()
                                                             selected == null -> { showImportMenu = true }
                                                             else -> onStartVpn(selected.raw)
                                                         }
@@ -1576,13 +1632,8 @@ fun HomeScreen(
                         if (pinnedSubId == sub.id) "Открепить" else "Закрепить",
                         Icons.Default.PushPin
                     ) {
-                        pinnedSubId = if (pinnedSubId == sub.id) null else sub.id
-                        prefs.edit().putString("pinned_sub_id", pinnedSubId).apply()
                         activeSubMenu = null
-                        scope.launch {
-                            snackbar.showSnackbar(if (pinnedSubId == sub.id)
-                                "Закреплено сверху" else "Откреплено")
-                        }
+                        togglePinned(sub.id)
                     }
                     if (payloadBytes <= 100_000) funActionRow("Поделиться", Icons.Default.Share) {
                         activeSubMenu = null
@@ -1764,12 +1815,12 @@ internal fun protocolLabel(server: ServerProfile): String {
 }
 
 internal fun sizeLabel(bytes: Long): String {
-    if (bytes <= 0) return "0 Б"
+    if (bytes <= 0) return "0\u00a0Б"
     val units = listOf("Б", "КБ", "МБ", "ГБ", "ТБ")
     var value = bytes.toDouble()
     var i = 0
     while (value >= 1024 && i < units.lastIndex) { value /= 1024; i++ }
-    return String.format(Locale.getDefault(), "%.1f %s", value, units[i])
+    return String.format(Locale.getDefault(), "%.1f\u00a0%s", value, units[i])
 }
 
 internal fun dateLabel(seconds: Long): String =

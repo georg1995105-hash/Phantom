@@ -142,7 +142,7 @@ internal fun NativeDevicesScreen(
             Spacer(Modifier.height(5.dp))
             val capacity = state.limit?.let { state.count.toString() + " из " + it }
                 ?: (state.count.toString() + " · без ограничения")
-            Text("Подключённые устройства: " + capacity,
+            Text("Зарегистрированные устройства: " + capacity,
                 style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
             if (state.canDelete && state.canDeleteAll && state.devices.isNotEmpty()) {
                 Spacer(Modifier.height(6.dp))

@@ -203,7 +203,7 @@ internal fun ConnectionPage(status: String,
     seconds: Long, toggle: () -> Unit, error: (() -> Unit)?,
     hasSubscriptions: Boolean,
     tvFocusEpoch: Int = 0, tvModalVisible: Boolean = false,
-    embedded: Boolean = false) {
+    embedded: Boolean = false, connectedSinceElapsed: Long = 0L) {
     val c = MaterialTheme.colorScheme
     val tv = isTelevision()
     val initialFocus = remember { FocusRequester() }
@@ -231,7 +231,8 @@ internal fun ConnectionPage(status: String,
                 .border(if (connected) 2.dp else 1.dp, rim, CircleShape).focusRequester(initialFocus)
                 .onFocusChanged { powerFocused = it.isFocused }.tvFocusRing(CircleShape)
                 // Disabling the focused TV control during the handshake moves D-pad focus elsewhere.
-                .clickable(enabled = tv || !starting) { if (!starting) toggle() },
+                .clickable { toggle() }
+                .semantics { contentDescription = if (starting) "Отменить подключение" else if (active) "Отключить VPN" else "Подключить VPN" },
                 contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center) {
@@ -247,9 +248,8 @@ internal fun ConnectionPage(status: String,
                     // Only the power control shows the connection timer.
                     if (active) {
                         Spacer(Modifier.height(3.dp))
-                        Text(String.format(Locale.ROOT, "%02d:%02d:%02d",
-                            seconds / 3600, seconds / 60 % 60, seconds % 60),
-                            fontSize = if (tv) 11.sp else 13.sp, color = c.onSurface, maxLines = 1)
+                        ConnectionTimer(connectedSinceElapsed, seconds,
+                            fontSize = if (tv) 11.sp else 13.sp, color = c.onSurface)
                     }
                 }
             }
@@ -412,6 +412,7 @@ internal fun ServersPage(
     footer: (@Composable () -> Unit)? = null,
     listState: LazyListState? = null,
 ) {
+    val uiVisible = rememberUiVisible()
     val expansion = rememberSubscriptionExpansionStore()
     var details by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     var inspectedServer by remember { mutableStateOf<ServerProfile?>(null) }
@@ -507,7 +508,7 @@ internal fun ServersPage(
                             details = ArrayList(if (owner.id in details) details - owner.id else details + owner.id)
                         }, openUrl)
                     }
-                    if (show && owner.id !in probing) LaunchedEffect(owner.id, owner.servers) { onAutoProbe(owner) }
+                    if (show && owner.id !in probing) LaunchedEffect(owner.id, owner.servers, uiVisible) { if (uiVisible) onAutoProbe(owner) }
                 }
             }
             if (single || show) items(servers.size, key = { "server:${owner.id}:${servers[it].id}" }) { index ->
@@ -538,10 +539,10 @@ internal fun ServersPage(
                             Text(CountryFlags.flag(server), fontSize = 19.sp)
                             Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
                                 Text(if (single) owner.customTitle ?: displayServerName(server) else displayServerName(server),
-                                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Caption(protocolLabel(server))
+                                Caption(SubscriptionPingText.display(latency[id], measuring[id] == server.raw))
                             }
-                            Caption(SubscriptionPingText.display(latency[id], measuring[id] == server.raw))
                         }
                         IconButton(onClick = { favorite(id) }, modifier = Modifier.tvFocusRing()) {
                             Icon(if (id in favorites) Icons.Default.Star else Icons.Default.StarBorder,
@@ -572,7 +573,7 @@ internal fun ServersPage(
                             "Ключ закреплён", Modifier.size(14.dp), tint = c.primary)
                         if (single) OwnerMenu(name) { manage(owner) }
                     }
-                    if (single && owner.id !in probing) LaunchedEffect(owner.id, server.raw) { onAutoProbe(owner) }
+                    if (single && owner.id !in probing) LaunchedEffect(owner.id, server.raw, uiVisible) { if (uiVisible) onAutoProbe(owner) }
                 }
             }
             item(key = "gap:${owner.id}") { Spacer(Modifier.height(6.dp)) }

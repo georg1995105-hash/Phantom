@@ -23,8 +23,14 @@ object AppRouting {
 
     fun save(context: Context, mode: String, packages: Set<String>) {
         require(mode in setOf(ALL, ONLY, EXCLUDE)) { "Недопустимый режим маршрутизации" }
-        context.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
-            .putString(KEY_MODE, mode).putStringSet(KEY_PACKAGES, packages.toSet()).apply()
+        val preferences = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+        val previousMode = AppRouting.mode(context)
+        val previousPackages = AppRouting.packages(context)
+        if (!preferences.edit().putString(KEY_MODE, mode).putStringSet(KEY_PACKAGES, packages.toSet()).commit()) {
+            // SharedPreferences updates memory even when disk commit fails.
+            preferences.edit().putString(KEY_MODE, previousMode).putStringSet(KEY_PACKAGES, previousPackages).commit()
+            error("Не удалось сохранить выбор приложений")
+        }
     }
 
     fun apply(context: Context, builder: VpnService.Builder) =

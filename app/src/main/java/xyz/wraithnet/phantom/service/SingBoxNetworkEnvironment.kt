@@ -6,14 +6,22 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.DnsResolver
 import android.os.Build
+import android.os.CancellationSignal
 import io.nekohasekai.libbox.InterfaceUpdateListener
 import java.lang.reflect.Proxy
 import java.net.NetworkInterface
 import java.net.InetAddress
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Android network adapter for the sing-box process.
@@ -32,29 +40,74 @@ internal class SingBoxNetworkEnvironment(
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val callbacks = ConcurrentHashMap<InterfaceUpdateListener, ConnectivityManager.NetworkCallback>()
 
-    /**
-     * Resolve the TUIC/AnyTLS server using Android's physical network, bypassing
-     * any already active VPN. The original domain remains the TLS SNI.
-     * sing-box 1.14 requires a resolver when dialing outbound hostnames; an IP
-     * literal avoids using the incomplete app-provided DNS transport.
-     */
-    fun resolveOutboundAddress(raw: String, pinned: Network? = null): String {
-        val host = xyz.wraithnet.phantom.data.ShareLinkCodec.endpointUri(raw).host?.removeSurrounding("[", "]")?.takeIf { it.isNotBlank() }
-            ?: error("Не указан адрес TUIC/AnyTLS")
-        if (host.contains(':') || host.all { it.isDigit() || it == '.' }) {
-            return host.substringBefore('%')
+    /** libbox v1.14.4 LocalDNSTransport: return all answers, never a startup-pinned IP. */
+    fun localDnsTransport(pinned: Network? = null): Any {
+        val type = Class.forName("io.nekohasekai.libbox.LocalDNSTransport")
+        return Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { _, method, args ->
+            when (method.name) {
+                "raw" -> false
+                "lookup" -> {
+                    val exchange = requireNotNull(args?.get(0))
+                    val family = args[1] as String
+                    val domain = args[2] as String
+                    val network = pinned ?: connectivity.physicalNetwork()
+                    if (network == null) {
+                        exchange.javaClass.getMethod("errnoCode", Int::class.javaPrimitiveType)
+                            .invoke(exchange, 101) // ENETUNREACH
+                    } else {
+                        val signal = CancellationSignal()
+                        val done = CountDownLatch(1)
+                        val cancelled = AtomicBoolean(false)
+                        val values = AtomicReference<List<InetAddress>?>(null)
+                        val callbackType = Class.forName("io.nekohasekai.libbox.Func")
+                        val cancel = Proxy.newProxyInstance(callbackType.classLoader, arrayOf(callbackType)) { _, callback, _ ->
+                            if (callback.name == "invoke") {
+                                cancelled.set(true)
+                                signal.cancel()
+                                done.countDown()
+                            }
+                            null
+                        }
+                        exchange.javaClass.getMethod("onCancel", callbackType).invoke(exchange, cancel)
+                        try {
+                            if (Build.VERSION.SDK_INT >= 29) {
+                                DnsResolver.getInstance().query(network, domain.removeSuffix("."),
+                                    if (family == "ip6") DnsResolver.TYPE_AAAA else DnsResolver.TYPE_A,
+                                    DnsResolver.FLAG_EMPTY, Executor { it.run() }, signal,
+                                    object : DnsResolver.Callback<List<InetAddress>> {
+                                        override fun onAnswer(answer: List<InetAddress>, rcode: Int) {
+                                            if (rcode == 0) values.set(answer)
+                                            done.countDown()
+                                        }
+                                        override fun onError(error: DnsResolver.DnsException) { done.countDown() }
+                                    })
+                                if (!done.await(8, TimeUnit.SECONDS)) signal.cancel()
+                            } else if (!cancelled.get()) {
+                                // API 26–28 has no cancellable platform DNS API. Its blocking call
+                                // runs on the native DNS worker, never Android's main/service thread.
+                                values.set(network.getAllByName(domain.removeSuffix(".")).toList())
+                            }
+                        } catch (_: Exception) {
+                            signal.cancel()
+                        }
+                        val addresses = values.get().orEmpty().filter {
+                            if (family == "ip6") it is Inet6Address else it is Inet4Address
+                        }
+                        when {
+                            cancelled.get() -> exchange.javaClass.getMethod("errnoCode", Int::class.javaPrimitiveType)
+                                .invoke(exchange, 125) // ECANCELED
+                            addresses.isEmpty() -> exchange.javaClass.getMethod("errorCode", Int::class.javaPrimitiveType)
+                                .invoke(exchange, 2) // SERVFAIL: transient DNS failure must remain retryable.
+                            else -> exchange.javaClass.getMethod("success", String::class.java)
+                                .invoke(exchange, addresses.joinToString("\n") { it.hostAddress.orEmpty().substringBefore('%') })
+                        }
+                    }
+                    null
+                }
+                "exchange" -> error("Android DNS transport supports address lookup")
+                else -> null
+            }
         }
-        val network = pinned ?: connectivity.physicalNetwork()
-            ?: error("Нет доступной физической сети для DNS TUIC/AnyTLS")
-        val addresses = try {
-            network.getAllByName(host).toList()
-        } catch (e: Exception) {
-            throw IllegalStateException("DNS физической сети не определил сервер TUIC/AnyTLS")
-        }
-        val resolved = addresses.filterIsInstance<Inet4Address>().firstOrNull()
-            ?: addresses.firstOrNull()
-            ?: error("DNS вернул пустой список IP сервера")
-        return resolved.hostAddress.substringBefore('%')
     }
 
     private fun notifyDefault(listener: InterfaceUpdateListener) {

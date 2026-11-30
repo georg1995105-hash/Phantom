@@ -38,6 +38,7 @@ internal class SingBoxNativeBackend(
     @Volatile private var server: CommandServer? = null
     val isRunning: Boolean get() = server != null
     private val networkEnvironment = SingBoxNetworkEnvironment(context, postToWorker)
+    private var pinnedDnsNetwork: android.net.Network? = null
 
     companion object {
         private val setupLock = Any()
@@ -112,7 +113,7 @@ internal class SingBoxNativeBackend(
                 "usePlatformBridge" -> false
                 "usePlatformShell" -> false
                 "usePlatformAutoRedirect" -> false
-                "localDNSTransport" -> null
+                "localDNSTransport" -> networkEnvironment.localDnsTransport(pinnedDnsNetwork)
                 "readWIFIState" -> null
                 else -> when (method.returnType) {
                     java.lang.Boolean.TYPE -> false
@@ -153,6 +154,7 @@ internal class SingBoxNativeBackend(
         probePassword: String? = null,
         pinned: android.net.Network? = null,
         requestedSocksPort: Int? = null,
+        socksPassword: String? = null,
     ): Int {
         check(server == null) { "sing-box уже запущен" }
         initialize(context, dataDirectory)
@@ -172,9 +174,9 @@ internal class SingBoxNativeBackend(
                 it.localPort
             }
         }
-        val resolvedIp = networkEnvironment.resolveOutboundAddress(raw, pinned)
-        val config = SingBoxBridgeConfig.fromShareLink(raw, port, resolvedIp, probePassword,
-            autoDetectInterface = protectSocket != null)
+        pinnedDnsNetwork = pinned
+        val config = SingBoxBridgeConfig.fromShareLink(raw, port, probePassword = probePassword,
+            autoDetectInterface = protectSocket != null, socksPassword = socksPassword)
         val current = CommandServer(callbacks(), platform())
         try {
             current.start()

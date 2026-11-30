@@ -21,6 +21,9 @@ import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.Alignment
 import xyz.wraithnet.phantom.ui.home.tvFocusRing
 import xyz.wraithnet.phantom.ui.home.isTelevision
@@ -35,6 +38,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -54,14 +58,16 @@ fun AppRoutingScreen(onBack: () -> Unit) {
     val tv = isTelevision()
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-    var mode by remember { mutableStateOf(AppRouting.mode(context)) }
-    var selected by remember { mutableStateOf(AppRouting.packages(context)) }
-    var search by remember { mutableStateOf("") }
+    var mode by rememberSaveable { mutableStateOf(AppRouting.mode(context)) }
+    var selected by rememberSaveable(stateSaver = listSaver<Set<String>, String>(
+        save = { it.toList() }, restore = { it.toSet() })) { mutableStateOf(AppRouting.packages(context)) }
+    var search by rememberSaveable { mutableStateOf("") }
     var message by remember { mutableStateOf<String?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
+    var saving by remember { mutableStateOf(false) }
     var apps by remember { mutableStateOf(emptyList<SelectableApp>()) }
-    var showSystem by remember { mutableStateOf(false) }
+    var showSystem by rememberSaveable { mutableStateOf(false) }
     val grouped = remember(apps, search, selected, showSystem) {
         AppSelectionGroups.group(
             apps.map { AppSelectionGroups.App(it.packageName, it.title, it.system) },
@@ -144,7 +150,7 @@ fun AppRoutingScreen(onBack: () -> Unit) {
         loading = false
     }
 
-    BackHandler { onBack() }
+    BackHandler(enabled = !saving) { onBack() }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -220,17 +226,27 @@ fun AppRoutingScreen(onBack: () -> Unit) {
                             message = "Выберите хотя бы одно приложение"
                             return@Button
                         }
-                        AppRouting.save(context, mode, selected)
-                        if (VpnRuntimeBridge.snapshot(context).running) {
-                            runCatching {
-                                context.startService(Intent(context, PhantomVpnService::class.java)
+                        if (saving) return@Button
+                        saving = true
+                        val savedMode = mode
+                        val savedPackages = selected
+                        scope.launch {
+                            try {
+                                val running = withContext(Dispatchers.IO) {
+                                    AppRouting.save(context, savedMode, savedPackages)
+                                    VpnRuntimeBridge.snapshot(context).running
+                                }
+                                if (running) context.startService(Intent(context, PhantomVpnService::class.java)
                                     .setAction(PhantomVpnService.ACTION_RELOAD))
-                            }
+                                gentleTap()
+                                android.widget.Toast.makeText(context, "Выбор приложений сохранён", android.widget.Toast.LENGTH_SHORT).show()
+                                onBack()
+                            } catch (cancel: CancellationException) { throw cancel }
+                            catch (error: Exception) { message = error.message ?: "Не удалось применить выбор приложений" }
+                            finally { saving = false }
                         }
-                        gentleTap()
-                        onBack()
-                    }, modifier = Modifier.fillMaxWidth()
-                ) { Text("Применить") }
+                    }, enabled = !saving, modifier = Modifier.fillMaxWidth().tvFocusRing()
+                ) { Text(if (saving) "Сохранение…" else "Применить") }
             }
         }
     ) { inset ->
@@ -367,10 +383,10 @@ private fun RoutingAppRow(
         }
         Spacer(Modifier.width(11.dp))
         Column(Modifier.weight(1f)) {
-            Text(app.title, maxLines = if (tv) 5 else 1)
+            Text(app.title, maxLines = if (tv) 5 else 2, overflow = TextOverflow.Ellipsis)
             Text(
                 app.packageName + if (app.system) " · Система" else "",
-                maxLines = if (tv) 4 else 1, style = MaterialTheme.typography.labelSmall,
+                maxLines = if (tv) 4 else 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }

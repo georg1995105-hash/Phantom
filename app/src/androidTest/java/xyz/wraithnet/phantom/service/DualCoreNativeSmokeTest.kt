@@ -23,6 +23,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import java.net.InetSocketAddress
 import java.net.Socket
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -53,6 +54,8 @@ class DualCoreNativeSmokeTest {
             Log.i("PhantomNativeSmoke", "BEFORE_SINGBOX_START")
             val port = bridge.start(link)
             Log.i("PhantomNativeSmoke", "AFTER_SINGBOX_START pid=" + bridge.workerPid)
+            assertFalse("An unauthenticated local app must not use the SOCKS bridge", LocalSocks5Probe.check(port).ready)
+            assertFalse("A wrong session key must be refused", LocalSocks5Probe.check(port, "wrong-session-key").ready)
             assertTrue("sing-box must have a distinct Android PID",
                 bridge.workerPid != android.os.Process.myPid())
             var ready = false
@@ -73,11 +76,11 @@ class DualCoreNativeSmokeTest {
             // process does other work; this models the TUN/Xray warm-up period.
             Thread.sleep(2200)
             assertTrue("SOCKS5 must survive a TUN warm-up interval",
-                LocalSocks5Probe.check(port).ready)
+                LocalSocks5Probe.check(port, bridge.socksPassword).ready)
             assertTrue("Worker must still be live during VPN warm-up",
                 bridge.workerStatus().contains("движок запущен"))
             repeat(4) { iteration ->
-                val result = LocalSocks5Probe.check(port)
+                val result = LocalSocks5Probe.check(port, bridge.socksPassword)
                 Log.i("PhantomNativeSmoke", "SOCKS_HANDSHAKE_${iteration}=${result.ready}")
                 assertTrue("Local SOCKS5 handshake failed: ${result.reason}", result.ready)
             }
@@ -104,7 +107,7 @@ class DualCoreNativeSmokeTest {
             }
             Log.i("PhantomNativeSmoke", "SECOND_SOCKS_READY")
             repeat(4) { iteration ->
-                val result = LocalSocks5Probe.check(secondPort)
+                val result = LocalSocks5Probe.check(secondPort, restarted.socksPassword)
                 Log.i("PhantomNativeSmoke", "RESTARTED_SOCKS_HANDSHAKE_${iteration}=${result.ready}")
                 assertTrue("Restarted SOCKS5 handshake failed: ${result.reason}", result.ready)
             }
@@ -119,7 +122,7 @@ class DualCoreNativeSmokeTest {
                 assertTrue("New session reused old Go runtime at switch $cycle",
                     lastPid != fastSwitch.workerPid)
                 lastPid = fastSwitch.workerPid
-                val result = LocalSocks5Probe.check(port)
+                val result = LocalSocks5Probe.check(port, fastSwitch.socksPassword)
                 assertTrue("Fast session switch $cycle: ${result.reason}", result.ready)
             } finally {
                 fastSwitch.stop()
@@ -154,7 +157,7 @@ class DualCoreNativeSmokeTest {
                 val port = bridge.start(link)
                 pid = bridge.workerPid
                 assertTrue("SOCKS5 greeting unavailable before CONNECT",
-                    LocalSocks5Probe.check(port).ready)
+                    LocalSocks5Probe.check(port, bridge.socksPassword).ready)
                 repeat(3) { request ->
                     // SOCKS5 greeting, followed by CONNECT to 1.1.1.1:443.
                     // The target is never actually dialed: dummy TUIC server
@@ -164,10 +167,17 @@ class DualCoreNativeSmokeTest {
                         socket.connect(InetSocketAddress("127.0.0.1", port), 1000)
                         val output = socket.getOutputStream()
                         val input = socket.getInputStream()
-                        output.write(byteArrayOf(5, 1, 0))
+                        output.write(byteArrayOf(5, 1, 2))
                         output.flush()
-                        assertTrue("SOCKS5 greeting must succeed",
-                            input.read() == 5 && input.read() == 0)
+                        assertTrue("SOCKS5 must require session authentication", input.read() == 5 && input.read() == 2)
+                        val username = "phantom".toByteArray()
+                        val password = bridge.socksPassword.toByteArray()
+                        output.write(byteArrayOf(1, username.size.toByte()))
+                        output.write(username)
+                        output.write(password.size)
+                        output.write(password)
+                        output.flush()
+                        assertTrue("Session authentication failed", input.read() == 1 && input.read() == 0)
                         output.write(byteArrayOf(
                             5, 1, 0, 1, 1, 1, 1, 1, 1, -69
                         ))
@@ -177,7 +187,7 @@ class DualCoreNativeSmokeTest {
                         runCatching { input.read() }
                     }
                     Thread.sleep(350)
-                    val result = LocalSocks5Probe.check(port)
+                    val result = LocalSocks5Probe.check(port, bridge.socksPassword)
                     assertTrue(
                         "Native Go worker crashed after SOCKS5 CONNECT " +
                             "session=$session request=$request; ${result.reason}",
@@ -200,6 +210,7 @@ class DualCoreNativeSmokeTest {
     @Test fun startedWorkerSurvivesTransientClientUnbind() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val session = UUID.randomUUID().toString()
+        val password = UUID.randomUUID().toString()
         val link = "tuic://00000000-0000-0000-0000-000000000001:testPassword@" +
             "127.0.0.1:25443?sni=example.org&alpn=h3"
         val lease = Intent(context, SingBoxWorkerService::class.java).apply {
@@ -241,6 +252,7 @@ class DualCoreNativeSmokeTest {
             peer.send(Message.obtain(null, action).apply {
                 data = Bundle().apply {
                     putString(SingBoxWorkerService.KEY_SESSION, session)
+                    putString(SingBoxWorkerService.KEY_SOCKS_PASSWORD, password)
                     linkOrNull?.let { putString(SingBoxWorkerService.KEY_PROFILE, it) }
                 }
                 replyTo = receiver
@@ -255,7 +267,7 @@ class DualCoreNativeSmokeTest {
             connection = firstConnection
             val (started, port) = send(first, SingBoxWorkerService.MSG_START, link)
             assertTrue("First native worker did not start", started == SingBoxWorkerService.MSG_STARTED)
-            assertTrue("Initial local SOCKS5 absent", LocalSocks5Probe.check(port).ready)
+            assertTrue("Initial local SOCKS5 absent", LocalSocks5Probe.check(port, password).ready)
             context.unbindService(firstConnection)
             connection = null
             Thread.sleep(1000)
@@ -265,9 +277,10 @@ class DualCoreNativeSmokeTest {
             val (pong, state) = send(second, SingBoxWorkerService.MSG_PING)
             assertTrue("Rebound worker did not answer PING", pong == SingBoxWorkerService.MSG_PONG)
             assertTrue("Native core was stopped on temporary unbind", state == 1)
-            assertTrue("SOCKS5 died on temporary unbind", LocalSocks5Probe.check(port).ready)
+            assertTrue("SOCKS5 died on temporary unbind", LocalSocks5Probe.check(port, password).ready)
             second.send(Message.obtain(null, SingBoxWorkerService.MSG_STOP).apply {
-                data = Bundle().apply { putString(SingBoxWorkerService.KEY_SESSION, session) }
+                data = Bundle().apply { putString(SingBoxWorkerService.KEY_SESSION, session)
+                    putString(SingBoxWorkerService.KEY_SOCKS_PASSWORD, password) }
             })
         } finally {
             connection?.let { runCatching { context.unbindService(it) } }
@@ -290,7 +303,7 @@ class DualCoreNativeSmokeTest {
             // :singbox process. Its late STOP must not terminate this session.
             first.stop()
             assertTrue("Stale STOP killed the replacement worker",
-                LocalSocks5Probe.check(secondPort).ready)
+                LocalSocks5Probe.check(secondPort, second.socksPassword).ready)
             assertTrue("Replacement worker lost its session",
                 second.workerStatus().contains("движок запущен"))
         } finally {
@@ -315,7 +328,7 @@ class DualCoreNativeSmokeTest {
         try {
             pinnedPort = first.start(link)
             oldPid = first.workerPid
-            assertTrue("First SOCKS listener missing", LocalSocks5Probe.check(pinnedPort).ready)
+            assertTrue("First SOCKS listener missing", LocalSocks5Probe.check(pinnedPort, first.socksPassword).ready)
             Process.killProcess(oldPid)
             repeat(50) {
                 if (workerAliveForTest(oldPid)) Thread.sleep(50)
@@ -325,7 +338,7 @@ class DualCoreNativeSmokeTest {
             first.stop()
         }
 
-        val second = SingBoxBridge(context)
+        val second = SingBoxBridge(context, socksPassword = first.socksPassword)
         try {
             val recoveredPort = second.start(link, requestedSocksPort = pinnedPort)
             assertTrue("Xray SOCKS destination changed after restart",
@@ -334,7 +347,7 @@ class DualCoreNativeSmokeTest {
                 second.workerPid != oldPid)
             repeat(4) {
                 assertTrue("Recovered SOCKS listener failed negotiation",
-                    LocalSocks5Probe.check(recoveredPort).ready)
+                    LocalSocks5Probe.check(recoveredPort, second.socksPassword).ready)
             }
         } finally {
             second.stop()

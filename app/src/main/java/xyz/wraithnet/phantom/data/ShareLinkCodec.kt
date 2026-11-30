@@ -32,8 +32,11 @@ object ShareLinkCodec {
         return bytes.toString(Charsets.UTF_8)
     }
 
-    fun vmess(raw: String): JSONObject =
-        JSONObject(base64Text(raw.substringAfter("://").substringBefore('#')))
+    fun vmess(raw: String): JSONObject {
+        val decoded = base64Text(raw.substringAfter("://").substringBefore('#'))
+        JsonInputBudget.validate(decoded)
+        return JSONObject(decoded)
+    }
 
     data class Shadowsocks(
         val method: String,

@@ -31,6 +31,7 @@ import java.util.UUID
  */
 internal class SingBoxBridge(
     private val context: Context,
+    val socksPassword: String = UUID.randomUUID().toString(),
     private val onUnexpectedExit: () -> Unit = {},
 ) {
     private val sessionId = UUID.randomUUID().toString()
@@ -42,6 +43,21 @@ internal class SingBoxBridge(
     private var connection: ServiceConnection? = null
     private var bound = false
     private var startedLease = false
+    @Volatile private var cancelled = false
+    @Volatile private var startupWaiters: List<CountDownLatch> = emptyList()
+
+    /** Nonblocking command path; wakes a pending bind/native reply immediately. */
+    fun cancelStartup() {
+        cancelled = true
+        startupWaiters.forEach(CountDownLatch::countDown)
+        remote?.let { peer ->
+            runCatching { peer.send(Message.obtain(null, SingBoxWorkerService.MSG_STOP).apply {
+                data = android.os.Bundle().apply { putString(SingBoxWorkerService.KEY_SESSION, sessionId) }
+            }) }
+        }
+    }
+
+    private fun requireCurrent() { check(!cancelled && !stopping) { "Запуск sing-box отменён" } }
 
     fun start(raw: String, requestedSocksPort: Int? = null): Int {
         check(Looper.myLooper() != Looper.getMainLooper()) {
@@ -53,11 +69,12 @@ internal class SingBoxBridge(
         }
         val connected = CountDownLatch(1)
         val answered = CountDownLatch(1)
+        startupWaiters = listOf(connected, answered)
         val failure = AtomicReference<String?>(null)
         val port = AtomicInteger(-1)
         val serviceConnection = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-                if (!stopping) remote = Messenger(binder)
+                if (!stopping && !cancelled) remote = Messenger(binder)
                 connected.countDown()
             }
             override fun onServiceDisconnected(name: ComponentName) {
@@ -80,7 +97,9 @@ internal class SingBoxBridge(
         }
         synchronized(this) { connection = serviceConnection }
         try {
+            requireCurrent()
             retireStaleWorker()
+            requireCurrent()
             // This must run while the main PhantomVpnService is foreground.
             // A STARTED lease keeps the separate Go process alive across
             // Android bind/unbind, network changes and TUN establishment.
@@ -99,6 +118,7 @@ internal class SingBoxBridge(
             check(didBind) { "Android не смог запустить процесс sing-box" }
             synchronized(this) { bound = true }
             check(connected.await(12, TimeUnit.SECONDS)) { "Таймаут запуска процесса sing-box" }
+            requireCurrent()
             failure.get()?.let { error(it) }
             val binder = remote ?: error("Процесс sing-box не подключён")
             val receiver = Messenger(object : Handler(Looper.getMainLooper()) {
@@ -122,11 +142,13 @@ internal class SingBoxBridge(
             command.data = android.os.Bundle().apply {
                 putString(SingBoxWorkerService.KEY_PROFILE, raw)
                 putString(SingBoxWorkerService.KEY_SESSION, sessionId)
+                putString(SingBoxWorkerService.KEY_SOCKS_PASSWORD, socksPassword)
                 requestedSocksPort?.let { putInt(SingBoxWorkerService.KEY_SOCKS_PORT, it) }
             }
             command.replyTo = receiver
             binder.send(command)
             check(answered.await(35, TimeUnit.SECONDS)) { "Таймаут запуска ядра sing-box" }
+            requireCurrent()
             failure.get()?.let { error(it) }
             check(workerPid > 0 && workerPid != Process.myPid()) {
                 "sing-box не изолирован от процесса Xray"
@@ -139,7 +161,8 @@ internal class SingBoxBridge(
             var successfulHandshakes = 0
             repeat(6) {
                 if (successfulHandshakes < 3) {
-                    probe = LocalSocks5Probe.check(actualPort)
+                    requireCurrent()
+                    probe = LocalSocks5Probe.check(actualPort, socksPassword)
                     successfulHandshakes = if (probe.ready) successfulHandshakes + 1 else 0
                     if (successfulHandshakes < 3) Thread.sleep(150)
                 }
@@ -151,6 +174,8 @@ internal class SingBoxBridge(
         } catch (e: Exception) {
             runCatching { stop() }
             throw e
+        } finally {
+            startupWaiters = emptyList()
         }
     }
 
@@ -271,6 +296,7 @@ internal class SingBoxBridge(
         val previousPid: Int
         synchronized(this) {
             stopping = true
+            startupWaiters.forEach(CountDownLatch::countDown)
             oldConnection = connection
             connection = null
             oldRemote = remote
@@ -312,8 +338,11 @@ internal class SingBoxBridge(
         if (hadStartedLease && (!sent || previousPid <= 0) &&
             (previousPid <= 0 || workerAlive(previousPid))
         ) {
-            // Never stop a *newer* worker service on behalf of a stale session.
-            runCatching { context.stopService(Intent(context, SingBoxWorkerService::class.java)) }
+            // Session-scoped release also works while the backend's start is blocked.
+            // Never call stopService: a stale cleanup must not retire a newer owner.
+            runCatching { context.startService(Intent(context, SingBoxWorkerService::class.java)
+                .setAction(SingBoxWorkerService.ACTION_RELEASE)
+                .putExtra(SingBoxWorkerService.KEY_SESSION, sessionId)) }
         }
         if (previousPid > 0 && !waitForExit(previousPid, 1800)) {
             // Only kill our own known :singbox process, never a recycled PID.

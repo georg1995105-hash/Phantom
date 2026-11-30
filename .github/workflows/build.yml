@@ -61,18 +61,6 @@ jobs:
           echo "cdfef146218233a31a8b52c8b1016557730d3b63fc121d4c84cacea50e669155  app/libs/libv2ray.aar" | sha256sum -c -
           ls -lh app/libs/
 
-      - name: Download and isolate pinned sing-box libbox AAR
-        run: |
-          curl --retry 3 -fSL -o app/libs/libbox-original.aar \
-            https://github.com/singbox-android/libbox/releases/download/1.14.4/libbox.aar
-          echo "d2685924a657705beda44e94c6dc499e781df1ad20d65474e3591ec2f8b96465  app/libs/libbox-original.aar" | sha256sum -c -
-          echo 'lief==1.0.0 --hash=sha256:41ff868f5328fc8e5237a9e1f4718590e0ee9180c1422b3e4948b7116ba4517c' > "$RUNNER_TEMP/lief.txt"
-          python3 -m pip install --no-cache-dir --user --only-binary=:all: --no-deps --require-hashes -r "$RUNNER_TEMP/lief.txt"
-          python3 scripts/isolate_libbox_aar.py app/libs/libbox-original.aar app/libs/libbox-isolated.aar
-          rm app/libs/libbox-original.aar
-          unzip -l app/libs/libbox-isolated.aar | grep -E 'lib(box|sbjni).so' | head -4
-          ls -lh app/libs/
-
       - name: Download pinned Xray geo databases
         run: |
           mkdir -p app/src/main/assets
@@ -82,6 +70,27 @@ jobs:
             https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/202611152204/geosite.dat
           echo "304ac8a1cbcc8166e4f5a4f32955e4d0fb77a1bd713583e371b30ee27f3659d8  app/src/main/assets/geoip.dat" | sha256sum -c -
           echo "269f7740e328b592376ea99f2adb12f83d5bc17b024e584c8a7b3706ba5c789d  app/src/main/assets/geosite.dat" | sha256sum -c -
+
+      - name: Restore verified native build cache
+        id: libbox-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            app/libs/libbox-minimal.aar
+            app/build/generated/nativeAssets/native-provenance.json
+          key: libbox-minimal-linux-v1-${{ hashFiles('scripts/build_libbox_minimal.sh', 'scripts/isolate_libbox_aar.py') }}
+
+      - name: Build pinned minimal libbox and verify provenance
+        run: bash scripts/build_libbox_minimal.sh
+
+      - name: Save completed native build
+        if: steps.libbox-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            app/libs/libbox-minimal.aar
+            app/build/generated/nativeAssets/native-provenance.json
+          key: libbox-minimal-linux-v1-${{ hashFiles('scripts/build_libbox_minimal.sh', 'scripts/isolate_libbox_aar.py') }}
 
       - name: Verify release notes match APK version
         run: |

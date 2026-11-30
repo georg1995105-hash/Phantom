@@ -267,4 +267,37 @@ class WideHomeDashboardUiTest {
             compose.onAllNodes(hasScrollAction()).assertCountEquals(1)
         }
     }
+    @Test fun tvFavoriteKeepsFocusWhenServerMovesToAnotherGridRow() {
+        val entries = (1..4).map { n -> ServerProfile("focus-$n", "Server $n", "vless",
+            raw = "vless://00000000-0000-0000-0000-00000000000$n@node$n.example:443") }
+        val owner = Subscription("focus-owner", "Focus test", "https://example.com/sub", entries)
+        var favorites by mutableStateOf(emptySet<String>())
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val tv = Configuration(activity.resources.configuration).apply {
+                    uiMode = (uiMode and Configuration.UI_MODE_TYPE_MASK.inv()) or Configuration.UI_MODE_TYPE_TELEVISION
+                }
+                activity.setContent {
+                    CompositionLocalProvider(LocalConfiguration provides tv) { PhantomTheme {
+                        WideHomeDashboard(status = "disconnected", selected = owner to entries.first(),
+                            download = -1L, upload = -1L, seconds = 0L, subscriptions = listOf(owner),
+                            pinnedId = null, favorites = favorites, latency = emptyMap(), measuring = emptyMap(),
+                            refreshing = emptySet(), probing = emptySet(), failed = emptySet(), importing = false,
+                            focusEpoch = 0, modalVisible = false, onToggle = {}, onSelect = { _, _ -> },
+                            onRefresh = {}, onManage = {}, onProbe = {}, onManualPing = {},
+                            onFavorite = { id -> favorites = if (id in favorites) favorites - id else favorites + id },
+                            onImport = {}, onPairQr = null, onScanQr = null, onShowError = null, onOpenUrl = {})
+                    } }
+                }
+            }
+            val target = hasTestTag("favorite:focus-owner:focus-3")
+            compose.onNode(hasScrollAction()).performScrollToNode(target)
+            compose.onNode(target).performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.RequestFocus) { it() }
+            compose.onNode(target).assertIsFocused().performClick()
+            compose.waitForIdle()
+            compose.onNode(target).assertIsFocused()
+            compose.runOnIdle { assertEquals(setOf("focus-owner:focus-3"), favorites) }
+        }
+    }
+
 }
