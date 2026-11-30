@@ -330,15 +330,48 @@ jobs:
               ;;
             phone-api37)
               test "$sdk" = 37
-              upgrade=0; endpoint_v4=0; endpoint_v6=0
+              upgrade=0; endpoint_prepare=0; endpoint_v4=0; endpoint_v6=0
               python3 scripts/ci_upgrade.py previous.apk app/build/outputs/apk/release/phantom-universal-release.apk 2>&1 | tee "$evidence/scenario.log" || upgrade=$?
+              if (( upgrade != 0 )); then
+                # A failed historical UI stage may still have the old APK.
+                # Prepare the independent native proof with an ordinary -r
+                # install, never a data wipe. The original upgrade failure is
+                # retained in the final gate and cannot become a pass here.
+                python3 - "${APK_DIGEST#sha256:}" <<'PYREADY' 2>&1 | tee "$evidence/endpoint-prepare.log" || endpoint_prepare=$?
+          import hashlib, re, shlex, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          from ci_verify_installed_native import install_apk, verify_native
+          expected = sys.argv[1]
+          assert re.fullmatch(r"[0-9a-f]{64}", expected)
+          candidate = Path("signed/Phantom.apk")
+          def digest(path):
+              with path.open("rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
+          assert digest(candidate) == expected, "Independent proof candidate bytes changed"
+          package = "xyz.wraithnet.phantom"
+          paths = subprocess.check_output(["adb", "shell", "pm", "path", package], text=True, timeout=15).splitlines()
+          assert len(paths) == 1 and paths[0].startswith("package:/") and paths[0].endswith("/base.apk"), (
+              "Historical stage did not leave a single identifiable installed APK")
+          base = paths[0].removeprefix("package:")
+          current = subprocess.check_output(["adb", "shell", "sha256sum", shlex.quote(base)],
+                                            text=True, timeout=20).split()[0]
+          if current != expected:
+              assert current == digest(Path("previous.apk")), "Unexpected APK after failed historical upgrade"
+              install_apk(str(candidate), "-r")
+              verify_native(str(candidate), package)
+              print("Independent endpoint proof installed exact candidate over authenticated historical APK; upgrade stays failed", flush=True)
+          else:
+              print("Independent endpoint proof already has the exact candidate; no installation repeated", flush=True)
+          PYREADY
+              fi
               # Each endpoint proof authenticates the installed APK and resets
               # its own synthetic VPN session through the ordinary UI. A shade
               # assertion must not conceal independent recovery-test results.
               python3 scripts/ci_endpoint_proof.py --apk signed/Phantom.apk --expected-apk-sha256 "${APK_DIGEST#sha256:}" --fixture tuic-fallback-v4 --healthy-recovery-scenario 2>&1 | tee "$evidence/endpoint-v4.log" || endpoint_v4=$?
               python3 scripts/ci_endpoint_proof.py --apk signed/Phantom.apk --expected-apk-sha256 "${APK_DIGEST#sha256:}" --fixture tuic-fallback-v6 2>&1 | tee "$evidence/endpoint-v6.log" || endpoint_v6=$?
-              printf '{"upgrade":%s,"endpoint_v4":%s,"endpoint_v6":%s}\n' "$upgrade" "$endpoint_v4" "$endpoint_v6" > "$evidence/phone-stage-results.json"
-              (( upgrade == 0 && endpoint_v4 == 0 && endpoint_v6 == 0 ))
+              printf '{"upgrade":%s,"endpoint_prepare":%s,"endpoint_v4":%s,"endpoint_v6":%s}\n' "$upgrade" "$endpoint_prepare" "$endpoint_v4" "$endpoint_v6" > "$evidence/phone-stage-results.json"
+              (( upgrade == 0 && endpoint_prepare == 0 && endpoint_v4 == 0 && endpoint_v6 == 0 ))
               ;;
             tablet-api37)
               test "$sdk" = 37

@@ -30,8 +30,9 @@ def report_crash(kind, error, traceback):
 sys.excepthook = report_crash
 
 
-def node(label, attempts=8):
+def node(label, attempts=8, allow_legacy_update_prompt=False):
     launcher_recovered = False
+    legacy_prompt_dismissed = False
     # Native JNI tests can temporarily exhaust the shared CI emulator and
     # cause a SYSTEM launcher ANR (Pixel Launcher or AOSP Quickstep). Verify
     # that the focused ANR window belongs to a known launcher package before
@@ -44,6 +45,27 @@ def node(label, attempts=8):
             if label in values:
                 return item
         visible_text = " ".join((item.get("text") or "") for item in root.iter("node"))
+        if allow_legacy_update_prompt and not legacy_prompt_dismissed:
+            app_nodes = [item for item in root.iter("node") if item.get("package") == PACKAGE]
+            texts = {item.get("text", "") for item in app_nodes}
+            required = {"Обновление Phantom", "Позже", "Обновить"}
+            versions = [match for text in texts if
+                        (match := re.fullmatch(r"Версия (\d{1,3})\.(\d{1,3})\.(\d{1,3})", text))]
+            if (required <= texts and len(versions) == 1 and
+                    tuple(map(int, versions[0].groups())) >= (0, 3, 29)):
+                assert installed_version() == (55, "0.3.28"), "Historical OTA prompt is only expected on the baseline"
+                path = Path("upgrade-screens")
+                path.mkdir(exist_ok=True)
+                (path / "baseline-public-update-prompt.xml").write_text(ET.tostring(root, encoding="unicode"))
+                screenshot("baseline-public-update-prompt")
+                later = next(item for item in app_nodes if item.get("text") == "Позже")
+                left, top, right, bottom = map(int, re.findall(r"\d+", later.get("bounds", "")))
+                assert right > left and bottom > top
+                adb("shell", "input", "tap", str((left + right) // 2), str((top + bottom) // 2))
+                legacy_prompt_dismissed = True
+                print("Dismissed the observed public " + ".".join(versions[0].groups()) +
+                      " update offer on historical 0.3.28 via Later", flush=True)
+                continue
         known_launcher = ("Pixel Launcher isn't responding" in visible_text or
                           "Quickstep isn't responding" in visible_text)
         focused_window = adb("shell", "dumpsys", "window", "displays") if known_launcher else ""
@@ -415,7 +437,7 @@ adb("shell", "svc", "wifi", "disable")
 adb("shell", "svc", "data", "disable")
 adb("shell", "am", "start", "-W", "-n", ACTIVITY, "-a", "android.intent.action.VIEW",
     "-d", "vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443#UpgradeCheck")
-node("UpgradeCheck")
+node("UpgradeCheck", allow_legacy_update_prompt=True)
 tap("Настройки")
 tap("Тема оформления")
 tap("Светлая")

@@ -23,6 +23,7 @@ import re
 import shlex
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -273,14 +274,17 @@ class Ui:
                       "key": "DPAD_CENTER"}
             self.remote_actions.append(action)
             self.capture(f"remote-action-{len(self.remote_actions):02d}", tree)
+            activated_at = time.monotonic()
             adb("shell", "input", "keyevent", "KEYCODE_DPAD_CENTER")
-            return
+            return activated_at
         bounds = self.bounds(item)
+        activated_at = time.monotonic()
         adb("shell", "input", "tap", str((bounds[0] + bounds[2]) // 2),
             str((bounds[1] + bounds[3]) // 2))
+        return activated_at
 
     def tap(self, name):
-        self.tap_node(self.wait(name))
+        return self.tap_node(self.wait(name))
 
     def scroll_to(self, name, max_swipes=14):
         if self.remote:
@@ -448,6 +452,131 @@ def system_action(tree, labels):
                  and node.get("text", "").casefold() in choices), None)
 
 
+class OtaPhaseObserver:
+    """Bracket legacy updater file publications without changing app files.
+
+    .45/.46/.47 share PhantomUpdates blob e931b595262234b812234134112cbc598eebe9c3:
+    patchPart.renameTo(patchFile) follows the patch SHA check; publication of
+    phantom-<version>-<sha>.apk follows reconstruction, output SHA and APK checks.
+    These are phase bounds, not pure network or wire-byte measurements.
+    """
+    POLL_SECONDS = .2
+    ADB_TIMEOUT = 2
+
+    def __init__(self, info, patch, timeout):
+        version, sha = info["version"], info["sha256"]
+        patch_sha = patch["digest"].removeprefix("sha256:")
+        assert re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", version)
+        assert all(re.fullmatch(r"[a-f0-9]{64}", value) for value in (sha, patch_sha))
+        assert 0 < timeout <= 1200
+        cache = APP_DATA + "/cache"
+        directory = cache + "/updates"
+        patch_path = f"{directory}/delta-{version}-{patch_sha[:16]}.apkdelta"
+        self.paths = {"part": patch_path + ".part", "patch": patch_path,
+                      "apk": f"{directory}/phantom-{version}-{sha}.apk"}
+        # Only id/test/printf are allowed here. A missing updates directory is
+        # normal before the first download; inaccessible/non-file paths are not.
+        self.script = (
+            f'[ "$(id -u)" = 0 ] && [ -r {shlex.quote(cache)} ] && [ -x {shlex.quote(cache)} ] || exit 70; '
+            f'if [ -e {shlex.quote(directory)} ]; then '
+            f'[ -d {shlex.quote(directory)} ] && [ -r {shlex.quote(directory)} ] && '
+            f'[ -x {shlex.quote(directory)} ] || exit 71; fi; '
+            f'for p in {shlex.join(self.paths.values())}; do '
+            'if [ -L "$p" ]; then exit 72; '
+            'elif [ -f "$p" ]; then printf "1\\n"; '
+            'elif [ -e "$p" ]; then exit 73; else printf "0\\n"; fi; done'
+        )
+        self.timeout, self.samples, self.error = timeout, [], None
+        self.stop = threading.Event()
+        self.thread = None
+
+    def snapshot(self):
+        started = time.monotonic()
+        output = subprocess.check_output(["adb", "shell", self.script], text=True,
+                                         stderr=subprocess.STDOUT, timeout=self.ADB_TIMEOUT)
+        finished = time.monotonic()
+        values = output.splitlines()
+        assert len(values) == 3 and all(value in ("0", "1") for value in values), (
+            "Malformed read-only OTA cache observation")
+        self.samples.append({"started": started, "finished": finished,
+                             **dict(zip(self.paths, (value == "1" for value in values)))})
+
+    def start(self):
+        try:
+            self.snapshot()
+            if any(self.samples[0][key] for key in self.paths):
+                self.error = "Payload already existed before the update action; cold phase bounds unavailable"
+                return
+        except Exception as error:
+            self.error = "Initial read-only observation failed: " + str(error)
+            return
+        self.deadline = time.monotonic() + self.timeout
+        self.thread = threading.Thread(target=self.observe, name="ota-phase-observer")
+        try:
+            self.thread.start()
+        except RuntimeError as error:
+            self.thread = None
+            self.error = "Cannot start the read-only phase observer: " + str(error)
+
+    def observe(self):
+        try:
+            while not self.stop.is_set() and time.monotonic() < self.deadline:
+                self.snapshot()
+                if self.samples[-1]["apk"]:
+                    return
+                self.stop.wait(self.POLL_SECONDS)
+            if not self.stop.is_set():
+                self.error = "Read-only phase observer reached its finite deadline"
+        except Exception as error:
+            self.error = "Read-only phase observation failed: " + str(error)
+
+    def finish(self, activated_at):
+        self.stop.set()
+        if self.thread is not None:
+            self.thread.join(self.ADB_TIMEOUT + 1)
+            assert not self.thread.is_alive(), "The bounded OTA observer did not retire"
+        result = {
+            "status": "incomplete", "clock": "host monotonic; ADB read intervals",
+            "precision": "bounded intervals only; no exact phase point estimates",
+            "poll_interval_seconds": self.POLL_SECONDS, "adb_timeout_seconds": self.ADB_TIMEOUT,
+            "snapshot_count": len(self.samples), "partial_file_seen": any(s["part"] for s in self.samples),
+            "payload_identity_verified": False,
+            "scope": "patch acquisition + patch verification; then APK reconstruction + verification; excludes installer and permission UI",
+        }
+        if self.error or activated_at is None:
+            result["reason"] = self.error or "Update action was not dispatched successfully"
+            return result
+        boundaries = {}
+        for key in ("patch", "apk"):
+            first = next((i for i, sample in enumerate(self.samples) if sample[key]), None)
+            if first is None or first == 0 or any(not sample[key] for sample in self.samples[first:]):
+                result["reason"] = "Missing or non-monotonic publication boundary: " + key
+                return result
+            absent, present = self.samples[first - 1], self.samples[first]
+            if present["finished"] <= activated_at:
+                result["reason"] = "Payload appeared before the update action: " + key
+                return result
+            boundaries[key] = {
+                "last_absent_seconds": [absent["started"] - activated_at, absent["finished"] - activated_at],
+                "first_present_seconds": [present["started"] - activated_at, present["finished"] - activated_at],
+                "lower_seconds": max(0, absent["started"] - activated_at),
+                "upper_seconds": present["finished"] - activated_at,
+            }
+        patch, apk = boundaries["patch"], boundaries["apk"]
+        if apk["upper_seconds"] < patch["lower_seconds"]:
+            result["reason"] = "APK publication preceded the verified patch"
+            return result
+        acquisition = {key: patch[key] for key in ("lower_seconds", "upper_seconds")}
+        reconstruction = {"lower_seconds": max(0, apk["lower_seconds"] - patch["upper_seconds"]),
+                          "upper_seconds": apk["upper_seconds"] - patch["lower_seconds"]}
+        for bounds in (acquisition, reconstruction):
+            bounds["uncertainty_seconds"] = bounds["upper_seconds"] - bounds["lower_seconds"]
+        result.update({"status": "bounded" if reconstruction["lower_seconds"] > 0 else "overlapping_bounds",
+                       "boundaries": boundaries, "patch_acquisition_and_verification": acquisition,
+                       "apk_reconstruction_and_verification": reconstruction})
+        return result
+
+
 def wait_unknown_source(ui, deadline, receipt, allow_settings_button=False):
     last_stage = None
     stages = []
@@ -522,9 +651,8 @@ def finish_system_install(ui, info, receipt):
         button = system_action(tree, ("Install", "Update", "Установить", "Обновить"))
         if button is not None and confirmed_at is None:
             ui.capture("android-install-confirmation", tree)
-            confirmed_at = time.monotonic()
+            confirmed_at = ui.tap_node(button)
             receipt["permission_back_to_confirmation_seconds"] = confirmed_at - receipt["permission_back_at"]
-            ui.tap_node(button)
         time.sleep(.3)
     ui.capture("android-install-timeout")
     raise AssertionError("Permission return did not install the exact APK through Android")
@@ -801,8 +929,7 @@ def run(args, receipt, ui, folder):
         assert source in FILES_PACKAGES
         adb("shell", "appops", "set", source, "REQUEST_INSTALL_PACKAGES", "deny")
         receipt["install_source"] = source
-        receipt["operation_started"] = time.monotonic()
-        ui.tap_node(entry)
+        receipt["operation_started"] = ui.tap_node(entry)
         wait_unknown_source(ui, time.monotonic() + 45, receipt, allow_settings_button=True)
     else:
         assert args.previous is not None, "The OTA modes require the previous official APK"
@@ -837,8 +964,19 @@ def run(args, receipt, ui, folder):
             ui.wait("Обновление Phantom", seconds=60)
             ui.wait("Версия " + info["version"])
             ui.capture("official-update-offer")
-            receipt["operation_started"] = time.monotonic()
-            ui.tap("Обновить")
+            update_button = ui.wait("Обновить")
+            observer = (OtaPhaseObserver(info, patch, args.timeout)
+                        if args.form_factor == "phone" and previous["version"] in ("0.3.45", "0.3.46", "0.3.47")
+                        else None)
+            try:
+                if observer is not None:
+                    observer.start()
+                receipt["operation_started"] = ui.tap_node(update_button)
+                wait_unknown_source(ui, time.monotonic() + args.timeout, receipt)
+                permission_reached_at = time.monotonic()
+            finally:
+                if observer is not None:
+                    receipt["android_delta_phase_bounds"] = observer.finish(receipt.get("operation_started"))
         else:
             seed_pending_operation(args.target, info, folder)
             adb("shell", "am", "start", "-W", "-n", ACTIVITY)
@@ -846,9 +984,9 @@ def run(args, receipt, ui, folder):
             receipt["operation_started"] = time.monotonic()
             adb("shell", "am", "start", "-W", "-a", "android.settings.MANAGE_UNKNOWN_APP_SOURCES",
                 "-d", "package:" + PACKAGE)
-        permission_wait = args.timeout if args.mode == "published" else 45
-        wait_unknown_source(ui, time.monotonic() + permission_wait, receipt)
-        receipt["prepare_until_permission_seconds"] = time.monotonic() - receipt["operation_started"]
+            wait_unknown_source(ui, time.monotonic() + 45, receipt)
+            permission_reached_at = time.monotonic()
+        receipt["prepare_until_permission_seconds"] = permission_reached_at - receipt["operation_started"]
         if ui_only_tv:
             receipt["private_cache_verification"] = "not available in this user/UI-only TV scenario"
             if patch is not None:
@@ -856,6 +994,8 @@ def run(args, receipt, ui, folder):
                 receipt["published_expected_delta_sha256"] = patch["digest"].removeprefix("sha256:")
         else:
             verify_prepared_ota(info, patch, receipt)
+            if "android_delta_phase_bounds" in receipt:
+                receipt["android_delta_phase_bounds"]["payload_identity_verified"] = True
         if args.kill_before_return:
             adb("shell", "am", "kill", PACKAGE)
             deadline = time.monotonic() + 10
