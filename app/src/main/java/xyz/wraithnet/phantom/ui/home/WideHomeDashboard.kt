@@ -106,6 +106,7 @@ internal fun WideHomeDashboard(
     var powerFocused by remember { mutableStateOf(false) }
     var focusedServer by rememberSaveable { mutableStateOf<String?>(null) }
     var focusedControl by rememberSaveable { mutableStateOf("select") }
+    var focusedRequester by remember { mutableStateOf<FocusRequester?>(null) }
     val focusTargets = remember { mutableMapOf<String, FocusRequester>() }
     var selectedForJson by remember { mutableStateOf<ServerProfile?>(null) }
     val expansion = rememberSubscriptionExpansionStore()
@@ -126,6 +127,7 @@ internal fun WideHomeDashboard(
             // instead of stopping after a fixed 450 ms regardless of focus.
             repeat(36) {
                 withFrameNanos { }
+                if (focusedServer != null) return@LaunchedEffect
                 if (hostView.hasWindowFocus()) {
                     // Import can leave the Android window in touch mode. A TV
                     // remote target needs non-touch focus, not just View focus.
@@ -144,6 +146,8 @@ internal fun WideHomeDashboard(
     LaunchedEffect(sortedGroups, modalVisible, focusEpoch, uiVisible) {
         if (!tv || modalVisible || !uiVisible) return@LaunchedEffect
         val target = focusedServer ?: return@LaunchedEffect
+        val control = focusedControl
+        val targetKey = "$target:$control"
         inputMode.requestInputMode(InputMode.Keyboard)
         var nextIndex = 1 // connection card
         var targetIndex: Int? = null
@@ -164,8 +168,15 @@ internal fun WideHomeDashboard(
             if (scroll.layoutInfo.visibleItemsInfo.none { it.index == targetIndex }) scroll.scrollToItem(targetIndex)
             repeat(3) {
                 withFrameNanos { }
-                val requester = focusTargets["$target:$focusedControl"]
-                if (requester != null && runCatching { requester.requestFocus() }.isSuccess) return@LaunchedEffect
+                if (focusedServer != target || focusedControl != control) return@LaunchedEffect
+                val requester = focusTargets[targetKey]
+                if (requester != null) {
+                    runCatching { requester.requestFocus() }
+                    // A row can be replaced during layout after this frame's
+                    // request. Only the attached target's actual focus counts.
+                    withFrameNanos { }
+                    if (focusTargets[targetKey] === requester && focusedRequester === requester) return@LaunchedEffect
+                }
             }
         }
     }
@@ -479,6 +490,7 @@ internal fun WideHomeDashboard(
                                     focusTargets.putAll(attached)
                                     onDispose { attached.forEach { (key, requester) ->
                                         if (focusTargets[key] === requester) focusTargets.remove(key)
+                                        if (focusedRequester === requester) focusedRequester = null
                                     } }
                                 }
                                 val active = selected?.first?.id == owner.id &&
@@ -502,7 +514,11 @@ internal fun WideHomeDashboard(
                                             Modifier.weight(1f)
                                                 .testTag("server:$id")
                                                 .focusRequester(selectFocus)
-                                                .onFocusChanged { if (it.isFocused) { focusedServer = id; focusedControl = "select" } }
+                                                .onFocusChanged {
+                                                    if (it.isFocused) {
+                                                        focusedServer = id; focusedControl = "select"; focusedRequester = selectFocus
+                                                    } else if (focusedRequester === selectFocus) focusedRequester = null
+                                                }
                                                 .tvFocusRing(shape)
                                                 .combinedClickable(
                                                     onClick = { onSelect(owner, server) },
@@ -541,7 +557,11 @@ internal fun WideHomeDashboard(
                                         }
                                         IconButton(onClick = { onFavorite(id) },
                                             modifier = Modifier.size(36.dp).testTag("favorite:$id").focusRequester(favoriteFocus)
-                                                .onFocusChanged { if (it.isFocused) { focusedServer = id; focusedControl = "favorite" } }
+                                                .onFocusChanged {
+                                                    if (it.isFocused) {
+                                                        focusedServer = id; focusedControl = "favorite"; focusedRequester = favoriteFocus
+                                                    } else if (focusedRequester === favoriteFocus) focusedRequester = null
+                                                }
                                                 .tvFocusRing()) {
                                             Icon(if (id in favorites) Icons.Default.Star
                                                 else Icons.Default.StarBorder,
@@ -554,7 +574,11 @@ internal fun WideHomeDashboard(
                                         if (tv) IconButton(
                                             onClick = { selectedForJson = server },
                                             modifier = Modifier.size(35.dp).focusRequester(detailsFocus)
-                                                .onFocusChanged { if (it.isFocused) { focusedServer = id; focusedControl = "details" } }
+                                                .onFocusChanged {
+                                                    if (it.isFocused) {
+                                                        focusedServer = id; focusedControl = "details"; focusedRequester = detailsFocus
+                                                    } else if (focusedRequester === detailsFocus) focusedRequester = null
+                                                }
                                                 .tvFocusRing()
                                         ) {
                                             Icon(Icons.Default.Code,

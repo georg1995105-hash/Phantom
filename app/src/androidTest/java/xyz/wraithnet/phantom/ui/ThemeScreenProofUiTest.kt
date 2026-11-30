@@ -109,7 +109,14 @@ class ThemeScreenProofUiTest {
                 titles.forEach { title ->
                     val layout = textLayout(title)
                     assertEquals("Navigation must not split $title at 320 dp / font 1.6", 1, layout.lineCount)
-                    assertFalse("Navigation clips $title at 320 dp / font 1.6", layout.hasVisualOverflow)
+                    if (layout.hasVisualOverflow) {
+                        captureUiProof(compose, "phone-320dp-font160-overflow.png",
+                            compose.onNodeWithTag("narrow-proof")).recycle()
+                    }
+                    assertFalse("Navigation clips $title at 320 dp / font 1.6: " +
+                        "size=${layout.size}, paragraph=${layout.multiParagraph.width}x${layout.multiParagraph.height}, " +
+                        "widthOverflow=${layout.didOverflowWidth}, heightOverflow=${layout.didOverflowHeight}, " +
+                        "constraints=${layout.layoutInput.constraints}", layout.hasVisualOverflow)
                     assertFalse("Navigation ellipsizes $title at 320 dp / font 1.6", layout.isLineEllipsized(0))
                     assertEquals("Selection changed tab geometry", originalBounds[title],
                         compose.onNodeWithContentDescription("Вкладка $title").getUnclippedBoundsInRoot())

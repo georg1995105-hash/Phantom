@@ -1,5 +1,11 @@
 name: Purchase and device UI checks
 on:
+  workflow_dispatch:
+    inputs:
+      test_classes:
+        description: 'Exact instrumentation classes or class#method selectors for an addressed UI diagnosis'
+        required: true
+        type: string
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, labeled]
@@ -64,6 +70,8 @@ jobs:
         run: sudo chmod 666 /dev/kvm
       - name: Phone, landscape tablet and TV focused UI checks
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        env:
+          FOCUSED_UI_CLASSES: ${{ inputs.test_classes }}
         with:
           api-level: 35
           target: default
@@ -75,7 +83,10 @@ jobs:
             set -e;
             collect_ui() { result=$?; trap - EXIT; mkdir -p theme-screens; adb pull /sdcard/Pictures/PhantomThemeProof/. theme-screens/ || true; exit "$result"; };
             trap collect_ui EXIT;
-            if [ "${{ contains(github.event.pull_request.labels.*.name, 'full-device-ci') }}" = true ]; then
+            if [ "${{ github.event_name }}" = workflow_dispatch ]; then
+            test -n "$FOCUSED_UI_CLASSES";
+            ./gradlew --no-daemon --max-workers=1 -PnativeSmoke "-Pandroid.testInstrumentationRunnerArguments.class=$FOCUSED_UI_CLASSES" :app:connectedDebugAndroidTest;
+            elif [ "${{ contains(github.event.pull_request.labels.*.name, 'full-device-ci') }}" = true ]; then
             ./gradlew --no-daemon --max-workers=1 -PnativeSmoke -Pandroid.testInstrumentationRunnerArguments.class=xyz.wraithnet.phantom.ui.NativeDevicesUiTest,xyz.wraithnet.phantom.ui.NativePurchaseUiTest,xyz.wraithnet.phantom.ui.SubscriptionStorefrontUiTest,xyz.wraithnet.phantom.ui.MultipleSubscriptionsUiTest,xyz.wraithnet.phantom.ui.UnifiedHomeScrollUiTest,xyz.wraithnet.phantom.ui.home.TvSubscriptionTextUiTest,xyz.wraithnet.phantom.data.NativeCheckoutPersistenceTest,xyz.wraithnet.phantom.data.PurchaseVaultTest,xyz.wraithnet.phantom.data.SubscriptionStoreSafetyTest,xyz.wraithnet.phantom.data.PhantomBackupRestoreTest :app:connectedDebugAndroidTest;
             adb shell wm size 1920x1200;
             adb shell wm density 240;

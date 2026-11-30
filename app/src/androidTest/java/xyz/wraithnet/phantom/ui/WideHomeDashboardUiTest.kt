@@ -308,6 +308,7 @@ class WideHomeDashboardUiTest {
         }
     }
 
+    @OptIn(ExperimentalTestApi::class)
     @Test fun tvFavoriteKeepsFocusWhenServerMovesToAnotherGridRow() {
         val entries = (1..4).map { n -> ServerProfile("focus-$n", "Server $n", "vless",
             raw = "vless://00000000-0000-0000-0000-00000000000$n@node$n.example:443") }
@@ -338,6 +339,14 @@ class WideHomeDashboardUiTest {
             compose.waitForIdle()
             compose.onNode(target).assertIsFocused()
             compose.runOnIdle { assertEquals(setOf("focus-owner:focus-3"), favorites) }
+            // The next real remote press must reach the same control after
+            // reordering, and removing the favourite moves it back again.
+            compose.onNode(target).performKeyInput {
+                pressKey(androidx.compose.ui.input.key.Key.DirectionCenter)
+            }
+            compose.waitForIdle()
+            compose.onNode(target).assertIsFocused()
+            compose.runOnIdle { assertEquals(emptySet<String>(), favorites) }
         }
     }
 

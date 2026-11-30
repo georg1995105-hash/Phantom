@@ -12,5 +12,8 @@ cat "$ANDROID_HOME/cmdline-tools/latest/source.properties" > "$evidence/cmdline-
 grep -Fx "target=android-$PROOF_API_LEVEL" "$evidence/avd.ini"
 grep -E "^image.sysdir.1[[:space:]]*=[[:space:]]*system-images/android-$PROOF_API_LEVEL/" "$evidence/avd-config.ini"
 case "$PROOF_AVD_NAME" in
-    phantom-phone-api37|phantom-tablet-api37) bash scripts/ci_qr_camera.sh ;;
+    phantom-phone-api35-ui|phantom-phone-api37|phantom-phone-api37-ui|phantom-tablet-api37)
+        bash scripts/ci_qr_camera.sh
+        test -s "$RUNNER_TEMP/phantom-subscription.png"
+        ;;
 esac
