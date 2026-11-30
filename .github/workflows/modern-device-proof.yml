@@ -24,7 +24,7 @@ on:
         description: "Run all applicable devices, or repeat one failed device without retesting passed APK evidence"
         type: choice
         default: all
-        options: [all, phone-api26, phone-api37, phone-api36-16k, tablet-api37, tv-api36, phone, tablet, tv]
+        options: [all, phone-api26, phone-api35-ui, phone-api37, phone-api37-ui, phone-api37-core, phone-api37-late-ip, phone-api36-16k, tablet-api37, tv-api36, phone, tablet, tv]
       baseline_tag:
         description: 'Authenticated previous release for OTA; the normal device matrix keeps its own upgrade baseline'
         type: choice
@@ -114,7 +114,13 @@ jobs:
           devices.append({"device": "phone-api36-16k", "api": 36, "target": "google_apis_ps16k", "arch": "x86_64", "profile": "pixel_6", "ram": "4096M"})
           ota = [{"device": "phone", "api": 35, "target": "default", "arch": "x86_64", "profile": "pixel_6", "ram": "4096M", "memory": 4096}, {"device": "tablet", "api": 35, "target": "default", "arch": "x86_64", "profile": "pixel_c", "ram": "4096M", "memory": 4096}, {"device": "tv", "api": 30, "target": "android-tv", "arch": "x86", "profile": "tv_1080p", "ram": "3072M", "memory": 3072}]
           selected = os.environ.get("DEVICE_FILTER") or "all"
-          if selected != "all":
+          if selected == "phone-api35-ui" and (os.environ.get("OTA_MODE") or "none") == "none":
+              devices = [{"device": selected, "api": 35, "target": "default", "arch": "x86_64", "profile": "pixel_6", "ram": "4096M"}]
+          elif selected in ("phone-api37-ui", "phone-api37-core", "phone-api37-late-ip") and (os.environ.get("OTA_MODE") or "none") == "none":
+              # Explicit focused proofs; do not repeat them implicitly in the
+              # ordinary five-device acceptance matrix.
+              devices = [dict(next(item for item in devices if item["device"] == "phone-api37"), device=selected)]
+          elif selected != "all":
               matrix = devices if (os.environ.get("OTA_MODE") or "none") == "none" else ota
               filtered = [item for item in matrix if item["device"] == selected]
               assert len(filtered) == 1, "Device filter does not match the requested proof mode"
@@ -260,7 +266,7 @@ jobs:
           exit 1
 
       - name: Authenticate previous official APK for in-place upgrade
-        if: matrix.device == 'phone-api37'
+        if: matrix.device == 'phone-api37' || matrix.device == 'phone-api37-ui' || matrix.device == 'phone-api35-ui'
         run: |
           set -euo pipefail
           curl --retry 3 -fsSL -o previous.apk https://github.com/georg1995105-hash/Phantom/releases/download/v0.3.28/phantom-universal-release.apk
@@ -273,7 +279,7 @@ jobs:
           sudo chmod 666 /dev/kvm
 
       - name: Prepare visual country proof for compact Android 17 tiles
-        if: matrix.device == 'phone-api37'
+        if: matrix.device == 'phone-api37' || matrix.device == 'phone-api37-ui'
         run: |
           set -euo pipefail
           sudo apt-get update -qq
@@ -373,6 +379,32 @@ jobs:
               printf '{"upgrade":%s,"endpoint_prepare":%s,"endpoint_v4":%s,"endpoint_v6":%s}\n' "$upgrade" "$endpoint_prepare" "$endpoint_v4" "$endpoint_v6" > "$evidence/phone-stage-results.json"
               (( upgrade == 0 && endpoint_prepare == 0 && endpoint_v4 == 0 && endpoint_v6 == 0 ))
               ;;
+            phone-api37-late-ip)
+              test "$sdk" = 37
+              # This independent fixture has no historical UI upgrade stage.
+              # Authenticate/install the already signed candidate unchanged.
+              adb install --no-incremental -g signed/Phantom.apk
+              python3 scripts/ci_verify_installed_native.py signed/Phantom.apk
+              python3 scripts/ci_endpoint_proof.py --apk signed/Phantom.apk --expected-apk-sha256 "${APK_DIGEST#sha256:}" --fixture tuic-fallback-v4 --late-endpoint-change-scenario --evidence "$evidence/late-endpoint-change" 2>&1 | tee "$evidence/scenario.log"
+              ;;
+            phone-api37-ui)
+              test "$sdk" = 37
+              python3 scripts/ci_upgrade.py previous.apk app/build/outputs/apk/release/phantom-universal-release.apk 2>&1 | tee "$evidence/scenario.log"
+              ;;
+            phone-api37-core)
+              test "$sdk" = 37
+              adb install --no-incremental -g signed/Phantom.apk
+              python3 scripts/ci_verify_installed_native.py signed/Phantom.apk
+              endpoint_v4=0; endpoint_v6=0
+              python3 scripts/ci_endpoint_proof.py --apk signed/Phantom.apk --expected-apk-sha256 "${APK_DIGEST#sha256:}" --fixture tuic-fallback-v4 --healthy-recovery-scenario 2>&1 | tee "$evidence/endpoint-v4.log" || endpoint_v4=$?
+              python3 scripts/ci_endpoint_proof.py --apk signed/Phantom.apk --expected-apk-sha256 "${APK_DIGEST#sha256:}" --fixture tuic-fallback-v6 2>&1 | tee "$evidence/endpoint-v6.log" || endpoint_v6=$?
+              printf '{"endpoint_v4":%s,"endpoint_v6":%s}\n' "$endpoint_v4" "$endpoint_v6" > "$evidence/phone-core-results.json"
+              (( endpoint_v4 == 0 && endpoint_v6 == 0 ))
+              ;;
+            phone-api35-ui)
+              test "$sdk" = 35
+              python3 scripts/ci_upgrade.py previous.apk app/build/outputs/apk/release/phantom-universal-release.apk 2>&1 | tee "$evidence/scenario.log"
+              ;;
             tablet-api37)
               test "$sdk" = 37
               python3 scripts/ci_tablet.py 2>&1 | tee "$evidence/scenario.log"
@@ -391,7 +423,7 @@ jobs:
           bash -n "$RUNNER_TEMP/modern-device-check.sh"
 
       - name: Test modern Android phone or tablet on the real signed APK
-        if: matrix.device == 'phone-api37' || matrix.device == 'tablet-api37'
+        if: matrix.device == 'phone-api37' || matrix.device == 'phone-api37-ui' || matrix.device == 'phone-api37-core' || matrix.device == 'phone-api37-late-ip' || matrix.device == 'phone-api35-ui' || matrix.device == 'tablet-api37'
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: ${{ matrix.api }}
