@@ -57,6 +57,10 @@ class UiBoundaryRegressionTest {
         compose.onNodeWithText("Germany-TUIC-v5", useUnmergedTree = true)
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(results) }
         assertEquals(1, results.single().lineCount)
+        for (action in listOf("Обновить подписку Provider", "Проверить пинг Provider",
+                "Управление подпиской Provider", "В избранное")) {
+            compose.onNodeWithContentDescription(action).assertIsDisplayed().assertIsEnabled()
+        }
         compose.onNodeWithContentDescription("Выбрать сервер Germany-TUIC-v5")
             .performTouchInput { longClick() }
         compose.onAllNodesWithText("Germany-TUIC-v5", substring = true).onLast().assertIsDisplayed()

@@ -281,7 +281,7 @@ jobs:
             phone-api37)
               test "$sdk" = 37
               python3 scripts/ci_upgrade.py previous.apk app/build/outputs/apk/release/phantom-universal-release.apk 2>&1 | tee "$evidence/scenario.log"
-              python3 scripts/ci_endpoint_proof.py --apk signed/Phantom.apk --expected-apk-sha256 "${APK_DIGEST#sha256:}" --fixture tuic-fallback-v4 2>&1 | tee "$evidence/endpoint-v4.log"
+              python3 scripts/ci_endpoint_proof.py --apk signed/Phantom.apk --expected-apk-sha256 "${APK_DIGEST#sha256:}" --fixture tuic-fallback-v4 --healthy-recovery-scenario 2>&1 | tee "$evidence/endpoint-v4.log"
               python3 scripts/ci_endpoint_proof.py --apk signed/Phantom.apk --expected-apk-sha256 "${APK_DIGEST#sha256:}" --fixture tuic-fallback-v6 2>&1 | tee "$evidence/endpoint-v6.log"
               ;;
             tablet-api37)

@@ -2,7 +2,13 @@ package xyz.wraithnet.phantom.service
 
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
 import androidx.test.platform.app.InstrumentationRegistry
+import java.io.ByteArrayOutputStream
 import java.io.File
 
 /** Real shell UID socket IO. UiAutomation Runtime.exec does not parse shell quoting. */
@@ -11,15 +17,24 @@ internal object ShellSocketProbe {
         timeoutSeconds: Int = 3): ByteArray {
         require(host.isNotEmpty() && host.all { it in "0123456789abcdefABCDEF:." })
         require(port in 1..65535 && timeoutSeconds in 1..8)
-        val command = "toybox nc ${if (udp) "-u " else ""}-w $timeoutSeconds -W $timeoutSeconds $host $port"
+        // toybox replaces -W with -q after stdin EOF; omitted -q becomes an
+        // infinite UDP wait. A separate timeout bounds the whole child process.
+        val hardSeconds = timeoutSeconds * 2 + 2
+        val command = "toybox timeout -s KILL $hardSeconds toybox nc ${if (udp) "-u " else ""}" +
+            "-w $timeoutSeconds -W $timeoutSeconds -q $timeoutSeconds $host $port"
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         if (Build.VERSION.SDK_INT >= 31) {
             // argv is a plain program and fixed numeric arguments. The exact
             // binary payload goes to stdin, never into a quoted sh -c string.
             val streams = instrumentation.uiAutomation.executeShellCommandRw(command)
             try {
-                ParcelFileDescriptor.AutoCloseOutputStream(streams[1]).use { it.write(payload) }
-                return ParcelFileDescriptor.AutoCloseInputStream(streams[0]).use { it.readBytes() }
+                ParcelFileDescriptor.AutoCloseOutputStream(streams[1]).use { input ->
+                    input.write(payload)
+                    input.flush()
+                    // Keep stdin open until the response is drained. An early
+                    // FIN can tear down the encrypted bridge before its reply.
+                    return readBounded(streams[0], hardSeconds + 1)
+                }
             } finally { streams.forEach { runCatching { it.close() } } }
         }
         // The public read/write UiAutomation API starts at 31. Older test
@@ -29,9 +44,33 @@ internal object ShellSocketProbe {
         val script = File.createTempFile("socket-", ".sh", directory)
         return try {
             val escaped = payload.joinToString("") { "\\%03o".format(it.toInt() and 255) }
-            script.writeText("printf '$escaped' | $command\n")
-            ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation
-                .executeShellCommand("sh ${script.absolutePath}")).use { it.readBytes() }
+            script.writeText("{ printf '$escaped'; sleep ${timeoutSeconds + 1}; } | $command\n")
+            readBounded(instrumentation.uiAutomation.executeShellCommand("sh ${script.absolutePath}"),
+                hardSeconds + 1)
         } finally { script.delete() }
+    }
+
+    private fun readBounded(pipe: ParcelFileDescriptor, timeoutSeconds: Int): ByteArray = pipe.use {
+        val descriptor = pipe.fileDescriptor
+        val poll = StructPollfd().apply {
+            fd = descriptor
+            events = (OsConstants.POLLIN or OsConstants.POLLHUP).toShort()
+        }
+        val result = ByteArrayOutputStream()
+        val buffer = ByteArray(4096)
+        val deadline = SystemClock.elapsedRealtime() + timeoutSeconds * 1000L
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val remaining = (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(1L)
+            val ready = try { Os.poll(arrayOf(poll), remaining.coerceAtMost(1000L).toInt()) }
+                catch (error: ErrnoException) {
+                    if (error.errno == OsConstants.EINTR) continue else throw error
+                }
+            if (ready == 0) continue
+            val count = Os.read(descriptor, buffer, 0, buffer.size)
+            if (count == 0) return@use result.toByteArray()
+            check(result.size() + count <= 64 * 1024) { "Unexpectedly large shell socket response" }
+            result.write(buffer, 0, count)
+        }
+        error("Shell socket command exceeded its finite deadline")
     }
 }

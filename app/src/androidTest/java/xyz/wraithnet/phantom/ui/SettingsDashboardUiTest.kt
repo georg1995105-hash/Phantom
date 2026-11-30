@@ -7,6 +7,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -34,7 +35,14 @@ class SettingsDashboardUiTest {
                     } else {
                         compose.onNode(target).performScrollTo()
                     }
-                    compose.awaitVisible(target).performClick()
+                    val action = compose.awaitVisible(target)
+                    if (label == "Автоподключение") {
+                        val navigation = compose.onNodeWithContentDescription("Вкладка Настройки")
+                            .getUnclippedBoundsInRoot()
+                        assertTrue("Bottom navigation covers the final settings action",
+                            action.getUnclippedBoundsInRoot().bottom <= navigation.top)
+                    }
+                    action.performClick()
                 }
                 fun see(label: String) {
                     compose.waitUntil(15_000) {

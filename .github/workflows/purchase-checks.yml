@@ -73,6 +73,8 @@ jobs:
           disable-animations: true
           script: >-
             set -e;
+            collect_ui() { result=$?; trap - EXIT; mkdir -p theme-screens; adb pull /sdcard/Pictures/PhantomThemeProof/. theme-screens/ || true; exit "$result"; };
+            trap collect_ui EXIT;
             if [ "${{ contains(github.event.pull_request.labels.*.name, 'full-device-ci') }}" = true ]; then
             ./gradlew --no-daemon --max-workers=1 -PnativeSmoke -Pandroid.testInstrumentationRunnerArguments.class=xyz.wraithnet.phantom.ui.NativeDevicesUiTest,xyz.wraithnet.phantom.ui.NativePurchaseUiTest,xyz.wraithnet.phantom.ui.SubscriptionStorefrontUiTest,xyz.wraithnet.phantom.ui.MultipleSubscriptionsUiTest,xyz.wraithnet.phantom.ui.UnifiedHomeScrollUiTest,xyz.wraithnet.phantom.ui.home.TvSubscriptionTextUiTest,xyz.wraithnet.phantom.data.NativeCheckoutPersistenceTest,xyz.wraithnet.phantom.data.PurchaseVaultTest,xyz.wraithnet.phantom.data.SubscriptionStoreSafetyTest,xyz.wraithnet.phantom.data.PhantomBackupRestoreTest :app:connectedDebugAndroidTest;
             adb shell wm size 1920x1200;
@@ -85,7 +87,11 @@ jobs:
             bank_browser=xyz.wraithnet.phantom.ui.NativePurchaseUiTest#bankBrowserUsesSameSavedInvoiceAndRechecksWhenClosed;
             renewal=xyz.wraithnet.phantom.ui.NativePurchaseUiTest#importedSubscriptionRenewsItsOriginalOwner;
             dismiss=xyz.wraithnet.phantom.ui.NativePurchaseUiTest#dismissingAnUnpaidInvoiceRequiresConfirmation;
-            ./gradlew --no-daemon --max-workers=1 -PnativeSmoke "-Pandroid.testInstrumentationRunnerArguments.class=$access,$purchase,$sberpay,$bank_browser,$renewal,$dismiss" :app:connectedDebugAndroidTest;
+            addressed_ui="";
+            if [ "${{ contains(github.event.pull_request.labels.*.name, 'native-focus-ci') }}" = true ]; then
+            addressed_ui=,xyz.wraithnet.phantom.ui.UiBoundaryRegressionTest,xyz.wraithnet.phantom.ui.SubscriptionMetadataPanelUiTest,xyz.wraithnet.phantom.ui.UnifiedHomeScrollUiTest,xyz.wraithnet.phantom.ui.SettingsDashboardUiTest,xyz.wraithnet.phantom.ui.ThemeScreenProofUiTest;
+            fi;
+            ./gradlew --no-daemon --max-workers=1 -PnativeSmoke "-Pandroid.testInstrumentationRunnerArguments.class=$access,$purchase,$sberpay,$bank_browser,$renewal,$dismiss$addressed_ui" :app:connectedDebugAndroidTest;
             fi
       - name: Keep actual instrumentation results
         if: always()
@@ -95,4 +101,5 @@ jobs:
           path: |
             app/build/reports/androidTests/
             app/build/outputs/androidTest-results/
+            theme-screens/
           if-no-files-found: ignore

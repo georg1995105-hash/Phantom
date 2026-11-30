@@ -1,12 +1,14 @@
 package xyz.wraithnet.phantom.ui
 
 import android.content.Context
+import android.view.KeyEvent
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -93,6 +95,27 @@ class UnifiedHomeScrollUiTest {
                 compose.awaitVisible(hasContentDescription("Выбрать сервер Нидерланды тест"))
                 wholePage.performScrollToNode(hasText("Beta VPN"))
                 compose.awaitVisible(hasText("Beta VPN"))
+                // The final import/QR actions must be fully above the fixed
+                // tab strip, and a real pointer tap must open the import sheet.
+                val add = hasContentDescription("Добавить подписку или ключ")
+                wholePage.performScrollToNode(add)
+                val importButton = compose.awaitVisible(add)
+                val navigationTop = compose.onNodeWithContentDescription("Вкладка Главная")
+                    .getUnclippedBoundsInRoot().top
+                assertTrue("Bottom navigation covers the final import action",
+                    importButton.getUnclippedBoundsInRoot().bottom <= navigationTop)
+                compose.onAllNodes(hasContentDescription("Сканировать QR-код подписки"))
+                    .fetchSemanticsNodes().forEach { qr ->
+                        assertTrue("Bottom navigation covers QR", qr.boundsInRoot.bottom <=
+                            compose.onNodeWithContentDescription("Вкладка Главная")
+                                .fetchSemanticsNode().boundsInRoot.top)
+                    }
+                importButton.performTouchInput { click() }
+                compose.awaitVisible(hasText("Добавить конфигурацию"))
+                InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                compose.waitUntil(5_000) {
+                    compose.onAllNodesWithText("Добавить конфигурацию").fetchSemanticsNodes().isEmpty()
+                }
                 compose.onAllNodes(hasScrollAction()).assertCountEquals(1)
                 compose.awaitVisible(hasContentDescription("Вкладка Подписка"))
                     .performClick()

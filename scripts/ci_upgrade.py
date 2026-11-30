@@ -146,9 +146,12 @@ def show_servers():
     # card were deliberately removed. The Home tab resets scrolling to top.
 
 
-def screenshot(name):
+def screenshot(name, include_ui=False):
     path = Path("upgrade-screens")
     path.mkdir(exist_ok=True)
+    if include_ui:
+        adb("shell", "uiautomator", "dump", "/sdcard/phantom-ui.xml")
+        (path / (name + ".xml")).write_text(adb("shell", "cat", "/sdcard/phantom-ui.xml"))
     (path / (name + ".png")).write_bytes(subprocess.check_output(["adb", "exec-out", "screencap", "-p"]))
 
 
@@ -349,7 +352,12 @@ visible_after_scroll("Убрать из избранного")
 # Continue through the native TUN checks in the package installed above.
 tap("Настройки")
 tap("Тема оформления")
+screenshot("theme-gallery-top-independent-frame", include_ui=True)
 tap_in_list("Тёмно-зелёная")
+screenshot("theme-gallery-forest-independent-frame", include_ui=True)
+gallery = ET.fromstring(adb("shell", "cat", "/sdcard/phantom-ui.xml"))
+assert sum(n.get("text") == "Тёмно-зелёная" for n in gallery.iter("node")) == 1, (
+    "The live theme gallery duplicated Forest within one ordinary frame")
 adb("shell", "input", "keyevent", "4")
 node("Тёмно-зелёная")
 screenshot("forest-settings")
@@ -373,6 +381,38 @@ tap_in_list("Раскрыть подписку Germany-TUIC-v5")
 tap_in_list("Выбрать сервер Germany-TUIC-v5")
 tap("Главная")
 node("Germany-TUIC-v5")
+# Real system font scaling on the signed candidate, with a separate compact
+# phone viewport. This is layout evidence, not another physical device claim.
+prior_font_scale = adb("shell", "settings", "get", "system", "font_scale").strip()
+try:
+    adb("shell", "settings", "put", "system", "font_scale", "1.6")
+    assert adb("shell", "settings", "get", "system", "font_scale").strip() == "1.6"
+    adb("shell", "wm", "size", "960x1800")
+    adb("shell", "wm", "density", "480")
+    adb("shell", "am", "force-stop", PACKAGE)
+    adb("shell", "am", "start", "-W", "-n", ACTIVITY)
+    show_servers()
+    visible_after_scroll("Выбрать сервер Germany-TUIC-v5", max_swipes=18)
+    screenshot("phone-320dp-font160-server", include_ui=True)
+    add = visible_after_scroll("Добавить подписку или ключ", max_swipes=18)
+    add_bounds = list(map(int, re.findall(r"\d+", add.get("bounds", ""))))
+    nav_bounds = list(map(int, re.findall(r"\d+", node("Вкладка Главная").get("bounds", ""))))
+    assert len(add_bounds) == len(nav_bounds) == 4 and add_bounds[3] <= nav_bounds[1], (
+        "Bottom navigation covers the final import action at 320 dp / font scale 1.6")
+    screenshot("phone-320dp-font160-final-actions", include_ui=True)
+    tap("Добавить подписку или ключ")
+    node("Добавить конфигурацию")
+    screenshot("phone-320dp-font160-import-opened", include_ui=True)
+finally:
+    if prior_font_scale == "null":
+        adb("shell", "settings", "delete", "system", "font_scale")
+    else:
+        adb("shell", "settings", "put", "system", "font_scale", prior_font_scale)
+    adb("shell", "wm", "size", "reset")
+    adb("shell", "wm", "density", "reset")
+    adb("shell", "am", "force-stop", PACKAGE)
+    adb("shell", "am", "start", "-W", "-n", ACTIVITY)
+    tap("Главная")
 adb("shell", "appops", "set", PACKAGE, "ACTIVATE_VPN", "allow")
 tap("Подключить VPN")
 node("Подключено")

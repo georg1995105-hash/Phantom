@@ -229,6 +229,7 @@ class DualCoreNativeSmokeTest {
             val port = AtomicInteger(-1)
             val receiver = Messenger(object : Handler(Looper.getMainLooper()) {
                 override fun handleMessage(msg: Message) {
+                    if (msg.what == SingBoxWorkerService.MSG_STARTING) return
                     result.set(msg.what)
                     port.set(msg.arg1)
                     done.countDown()

@@ -652,8 +652,13 @@ class PhantomVpnService : VpnService() {
         singBoxRecoveryAttempts = SingBoxRecoveryPolicy.attemptsAfterHealthyPeriod(
             singBoxRecoveryAttempts, workerHealthySince, SystemClock.elapsedRealtime())
         workerHealthySince = 0L
-        if (singBoxRecoveryJob?.isActive == true ||
-            singBoxRecoveryAttempts >= SingBoxRecoveryPolicy.MAX_ATTEMPTS) return
+        if (singBoxRecoveryJob?.isActive == true) return
+        if (singBoxRecoveryAttempts >= SingBoxRecoveryPolicy.MAX_ATTEMPTS) {
+            setState(STATUS_DEGRADED,
+                "Автоматическое восстановление остановлено после трёх попыток. Нажмите «Повторить» в уведомлении VPN.")
+            updateNotification("VPN · требуется повторное подключение")
+            return
+        }
         if (singBoxRaw.isNullOrBlank() || singBoxPinnedPort == null ||
             runCatching { physicalRoute() }.getOrNull() == null) return
         val epoch = commandEpoch.get()

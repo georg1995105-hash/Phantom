@@ -16,6 +16,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.test.core.app.ActivityScenario
@@ -23,6 +24,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -30,6 +33,7 @@ import xyz.wraithnet.phantom.MainActivity
 import xyz.wraithnet.phantom.data.ServerProfile
 import xyz.wraithnet.phantom.data.Subscription
 import xyz.wraithnet.phantom.ui.home.*
+import xyz.wraithnet.phantom.ui.settings.ThemeGalleryScreen
 import xyz.wraithnet.phantom.ui.theme.PhantomTheme
 import xyz.wraithnet.phantom.ui.theme.PhantomThemeMode
 import xyz.wraithnet.phantom.ui.theme.phantomPageBrush
@@ -133,14 +137,44 @@ class ThemeScreenProofUiTest {
         }
     }
 
+    @Test fun galleryHasExactlyFiveDistinctChoicesWithIndependentPreviewFrames() {
+        val choices = listOf(PhantomThemeMode.AUTO, PhantomThemeMode.LIGHT, PhantomThemeMode.GRAPHITE,
+            PhantomThemeMode.NIGHT, PhantomThemeMode.FOREST)
+        assertEquals(choices.size, choices.map { it.title }.distinct().size)
+        var selected by mutableStateOf(PhantomThemeMode.AUTO)
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    PhantomTheme(selected) { ThemeGalleryScreen(selected, { selected = it }, {}) }
+                }
+            }
+            val gallery = compose.onNode(hasScrollAction())
+            choices.forEachIndexed { index, mode ->
+                gallery.performScrollToIndex(index + 1) // Index zero is explanatory text.
+                compose.onAllNodesWithText(mode.title, useUnmergedTree = true).assertCountEquals(1)
+                val card = compose.onNode(hasText(mode.title) and hasClickAction())
+                card.assertIsDisplayed().performClick()
+                compose.runOnIdle { assertEquals(mode, selected) }
+                // Each frame is a fresh render of one real card. No stitched
+                // long screenshot can duplicate a title or mismatch its preview.
+                capture("theme-choice-${mode.name.lowercase()}.png", card).recycle()
+            }
+            // LazyColumn's CollectionInfo has an unknown row count; its public
+            // index action still verifies that no sixth/duplicate choice exists.
+            gallery.performSemanticsAction(SemanticsActions.ScrollToIndex) { action ->
+                assertThrows(IllegalArgumentException::class.java) { action(choices.size + 1) }
+            }
+        }
+    }
+
     @OptIn(ExperimentalTestApi::class)
-    private fun capture(name: String): Bitmap {
+    private fun capture(name: String, node: SemanticsNodeInteraction = compose.onRoot()): Bitmap {
         // CI uses API 35. MediaStore keeps these synthetic screenshots after the
         // test APK is uninstalled; the emulator runner pulls them before exit.
         compose.waitForIdle()
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         // Capture the synchronized Compose root, not a possibly stale compositor buffer.
-        val bitmap = compose.onRoot().captureToImage().asAndroidBitmap()
+        val bitmap = node.captureToImage().asAndroidBitmap()
         if (Build.VERSION.SDK_INT < 29) return bitmap
         val resolver = instrumentation.targetContext.contentResolver
         val values = ContentValues().apply {
