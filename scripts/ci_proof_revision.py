@@ -15,6 +15,7 @@ ALLOWED = {
     "scripts/ci_qr_camera.sh", "scripts/ci_protocol_peers.py",
     "scripts/ci_endpoint_fixture.sh",
     "scripts/ci_geo_assets_proof.py",
+    "scripts/ci_upgrade_support.py", "scripts/test_ci_upgrade_support.py",
 }
 
 

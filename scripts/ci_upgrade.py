@@ -13,6 +13,7 @@ import xml.etree.ElementTree as ET
 import urllib.request
 from ci_verify_installed_native import verify_native
 from ci_endpoint_proof import processes, tunnels, persisted_state, tcp_probe, udp_dns_probe
+from ci_upgrade_support import fresh_ui_xml, wait_for_verified_main_exit
 
 PACKAGE = "xyz.wraithnet.phantom"
 ACTIVITY = PACKAGE + "/.MainActivity"
@@ -35,13 +36,17 @@ sys.excepthook = report_crash
 def node(label, attempts=8, allow_legacy_update_prompt=False):
     launcher_recovered = False
     legacy_prompt_dismissed = False
+    root = None
     # Native JNI tests can temporarily exhaust the shared CI emulator and
     # cause a SYSTEM launcher ANR (Pixel Launcher or AOSP Quickstep). Verify
     # that the focused ANR window belongs to a known launcher package before
     # dismissing it. Never suppress Phantom ANRs or missing UI assertions.
     for _ in range(max(attempts, 20) if label == "UpgradeCheck" else attempts):
-        adb("shell", "uiautomator", "dump", "/sdcard/phantom-ui.xml")
-        root = ET.fromstring(adb("shell", "cat", "/sdcard/phantom-ui.xml"))
+        xml = fresh_ui_xml(PACKAGE, allow_missing=True)
+        if xml is None:
+            time.sleep(.5)
+            continue
+        root = ET.fromstring(xml)
         for item in root.iter("node"):
             values = (item.get("text", "") + "\n" + item.get("content-desc", "")).splitlines()
             if label in values:
@@ -86,7 +91,7 @@ def node(label, attempts=8, allow_legacy_update_prompt=False):
                 adb("shell", "am", "start", "-W", "-n", ACTIVITY)
                 launcher_recovered = True
         time.sleep(0.5)
-    visible = [n.get("text") or n.get("content-desc") for n in root.iter("node")]
+    visible = [n.get("text") or n.get("content-desc") for n in root.iter("node")] if root is not None else []
     raise AssertionError(f"Missing UI element {label!r}, visible: {list(filter(None, visible))}")
 
 
@@ -94,8 +99,11 @@ def wait_compact_latencies(min_count=2, attempts=30):
     """Verify numerical RTTs without old TCP/QUIC/VPN source prefixes."""
     last = []
     for _ in range(attempts):
-        adb("shell", "uiautomator", "dump", "/sdcard/phantom-ui.xml")
-        root = ET.fromstring(adb("shell", "cat", "/sdcard/phantom-ui.xml"))
+        xml = fresh_ui_xml(PACKAGE, allow_missing=True)
+        if xml is None:
+            time.sleep(.5)
+            continue
+        root = ET.fromstring(xml)
         last = [(item.get("text") or "") for item in root.iter("node")]
         readings = [v for v in last if re.fullmatch(r"[1-9][0-9]* мс", v)]
         assert not any(re.match(r"^(?:VPN|TCP|QUIC) · ", v) for v in last), (
@@ -150,8 +158,7 @@ def visible_after_scroll(label, max_swipes=6):
         except AssertionError:
             if attempt == max_swipes:
                 raise
-            adb("shell", "uiautomator", "dump", "/sdcard/phantom-ui.xml")
-            root = ET.fromstring(adb("shell", "cat", "/sdcard/phantom-ui.xml"))
+            root = ET.fromstring(fresh_ui_xml(PACKAGE))
             bounds = [list(map(int, re.findall(r"\d+", n.get("bounds", ""))))
                       for n in root.iter("node")]
             bounds = [b for b in bounds if len(b) == 4]
@@ -174,8 +181,7 @@ def screenshot(name, include_ui=False):
     path = Path("upgrade-screens")
     path.mkdir(exist_ok=True)
     if include_ui:
-        adb("shell", "uiautomator", "dump", "/sdcard/phantom-ui.xml")
-        (path / (name + ".xml")).write_text(adb("shell", "cat", "/sdcard/phantom-ui.xml"))
+        (path / (name + ".xml")).write_text(fresh_ui_xml(PACKAGE))
     (path / (name + ".png")).write_bytes(subprocess.check_output(["adb", "exec-out", "screencap", "-p"]))
 
 
@@ -610,15 +616,7 @@ def kill_verified_main(identity):
     )
     subprocess.check_output(["adb", "shell", shlex.join(["su", "0", "sh", "-c", command])],
                             text=True, stderr=subprocess.STDOUT, timeout=8)
-    for _ in range(25):
-        command = f'if [ -r /proc/{pid}/stat ]; then cat /proc/{pid}/stat; fi'
-        stat = subprocess.check_output(["adb", "shell", shlex.join(["su", "0", "sh", "-c", command])],
-                                       text=True, stderr=subprocess.STDOUT, timeout=8).strip()
-        if not stat or stat.rsplit(") ", 1)[1].split()[0] == "Z":
-            return
-        assert int(stat.rsplit(") ", 1)[1].split()[19]) == started, "The old PID was unexpectedly reused"
-        time.sleep(.1)
-    raise AssertionError("The verified main process did not terminate")
+    wait_for_verified_main_exit(pid, started)
 
 
 def verify_active_label_ownership(apk, active_raw):
@@ -694,6 +692,7 @@ def verify_active_label_ownership(apk, active_raw):
         path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps(proof, indent=2) + "\n")
         print("PHANTOM_SYSTEMUI_OWNERSHIP " + json.dumps(proof), flush=True)
+    return initial_selection
 
 
 def installed_version():
@@ -752,8 +751,7 @@ visible_after_scroll("UpgradeCheck")
 node("Отключено")
 # A standalone key cannot be refreshed as a subscription. The redundant
 # global refresh CTA was removed; per-owner refresh remains on owner cards.
-adb("shell", "uiautomator", "dump", "/sdcard/phantom-ui.xml")
-ui = adb("shell", "cat", "/sdcard/phantom-ui.xml")
+ui = fresh_ui_xml(PACKAGE)
 assert "Обновить выбранную подписку" not in ui
 assert 'text="Время"' not in ui
 visible_after_scroll("UpgradeCheck")
@@ -850,7 +848,7 @@ node("Подключено")
 screenshot("forest-home-connected")
 assert_visible_quick_tile("🇩🇪 Германия", "Germany-TUIC-v5", True, "tile-germany-connected")
 assert_vpn_notification("Germany-TUIC-v5", "notification-germany-connected")
-verify_active_label_ownership(new, profiles[0])
+germany_selection_id = verify_active_label_ownership(new, profiles[0])
 adb("shell", "input", "keyevent", "KEYCODE_SLEEP")
 time.sleep(4)
 adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
@@ -943,10 +941,24 @@ def set_lan(enabled):
         assert time.monotonic() < deadline, "LAN preference was not durably saved"
         time.sleep(.1)
     screenshot("lan-enabled" if enabled else "lan-disabled", include_ui=True)
+    show_servers()
+    # The ownership proof deliberately left an invalid provider SELECTED while
+    # Germany remained the ACTIVE tunnel. After STOP select the known-good
+    # original profile through ordinary UI, not by rewriting preferences.
+    if read_private_preferences().get("selected_server_id") != germany_selection_id:
+        visible_after_scroll("Выбрать сервер Germany-TUIC-v5", max_swipes=18)
+        tap("Выбрать сервер Germany-TUIC-v5")
+        for _ in range(20):
+            if read_private_preferences().get("selected_server_id") == germany_selection_id:
+                break
+            time.sleep(.1)
+    assert read_private_preferences().get("selected_server_id") == germany_selection_id, (
+        "LAN test did not restore the verified original selection")
     tap("Главная")
     node("Germany-TUIC-v5")
     tap("Подключить VPN")
     node("Подключено")
+    active_session_identity(hashlib.sha256(profiles[0].encode()).hexdigest())
 
 
 def local_tcp_payloads():
