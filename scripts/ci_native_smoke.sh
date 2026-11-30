@@ -35,7 +35,7 @@ ota="xyz.wraithnet.phantom.data.OtaArtifactAndroidTest"
 timeout --signal=TERM --kill-after=15s 240s ./gradlew --no-daemon --max-workers=1 -PnativeSmoke \
     "-Pandroid.testInstrumentationRunnerArguments.class=$preflight" :app:connectedDebugAndroidTest
 preflight_rc=$?
-ota_rc=0
+ota_rc=""
 if [ "$preflight_rc" -eq 0 ]; then
     python3 scripts/ci_prepare_ota_proof.py app/build/outputs/apk/release/phantom-universal-release.apk
     ota_rc=$?
@@ -47,7 +47,15 @@ if [ "$preflight_rc" -eq 0 ]; then
         ota_rc=$?
     fi
     mkdir -p ota-evidence
+    if [ -d app/build/outputs/androidTest-results ]; then
+        cp -a app/build/outputs/androidTest-results ota-evidence/android-test-results || true
+    fi
     adb logcat -d -s PhantomOtaProof:I > ota-evidence/android.log || true
+    if [ "$ota_rc" -eq 124 ] || [ "$ota_rc" -eq 137 ]; then
+        # Timeout is still a failed gate. Retire its instrumentation process so
+        # it cannot continue writing while the independent native suite starts.
+        adb shell am force-stop xyz.wraithnet.phantom || true
+    fi
     adb shell rm -rf /data/local/tmp/phantom-ota-proof || true
     timeout --signal=TERM --kill-after=15s 480s ./gradlew --no-daemon --max-workers=1 -PnativeSmoke \
         "-Pandroid.testInstrumentationRunnerArguments.notClass=$preflight,$ota" :app:connectedDebugAndroidTest
@@ -55,8 +63,8 @@ if [ "$preflight_rc" -eq 0 ]; then
 else
     rc=$preflight_rc
 fi
-echo "Android isolated UI preflight: $preflight_rc; real APK delta proof: $ota_rc; all remaining instrumentation: $rc"
-if [ "$ota_rc" -ne 0 ]; then rc=$ota_rc; fi
+echo "Android isolated UI preflight: $preflight_rc; real APK delta proof: ${ota_rc:-not-run}; all remaining instrumentation: $rc"
+if [ -n "$ota_rc" ] && [ "$ota_rc" -ne 0 ]; then rc=$ota_rc; fi
 # Preserve only synthetic visual test evidence from this disposable emulator.
 mkdir -p theme-screens
 adb pull /sdcard/Pictures/PhantomThemeProof/. theme-screens/ || true

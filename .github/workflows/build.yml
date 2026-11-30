@@ -178,7 +178,7 @@ jobs:
             "$apk"
 
       - name: Prepare loopback protocol peers
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'full-device-ci') || contains(github.event.pull_request.labels.*.name, 'native-focus-ci')))
         run: |
           mkdir -p "$RUNNER_TEMP/peers"
           cd "$RUNNER_TEMP/peers"
@@ -222,9 +222,35 @@ jobs:
           fi
 
       - name: Enable emulator hardware acceleration
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'full-device-ci') || contains(github.event.pull_request.labels.*.name, 'native-focus-ci')))
         run: |
           if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
+
+      - name: Exercise focused native cancellation, bridge security and data faults
+        if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'native-focus-ci') && !contains(github.event.pull_request.labels.*.name, 'full-device-ci')
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 35
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          avd-name: phantom-native-focus
+          disk-size: 6144M
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          disable-animations: true
+          script: bash scripts/ci_native_focus.sh
+
+      - name: Keep focused native test evidence
+        if: ${{ !cancelled() && contains(github.event.pull_request.labels.*.name, 'native-focus-ci') && !contains(github.event.pull_request.labels.*.name, 'full-device-ci') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-focus-evidence
+          path: |
+            app/build/reports/androidTests/
+            app/build/outputs/androidTest-results/
+            native-focus-evidence/
+          retention-days: 7
+          if-no-files-found: warn
 
       - name: Run dual Go runtime JNI smoke test on Android
         id: android_native

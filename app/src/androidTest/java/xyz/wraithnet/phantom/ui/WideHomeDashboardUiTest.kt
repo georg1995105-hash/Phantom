@@ -267,6 +267,7 @@ class WideHomeDashboardUiTest {
             compose.onAllNodes(hasScrollAction()).assertCountEquals(1)
         }
     }
+    @OptIn(ExperimentalTestApi::class)
     @Test fun tvHomeExitsTouchModeBeforeGivingThePowerButtonRemoteFocus() {
         val server = ServerProfile("touch-mode", "Germany", "vless",
             raw = "vless://00000000-0000-0000-0000-000000000001@node.example:443")

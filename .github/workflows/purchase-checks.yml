@@ -5,6 +5,8 @@ on:
     types: [opened, synchronize, reopened, labeled]
     paths:
       - 'app/**'
+      - 'scripts/build_libbox_minimal.sh'
+      - 'scripts/isolate_libbox_aar.py'
       - '.github/workflows/purchase-checks.yml'
 permissions:
   contents: read
@@ -24,20 +26,39 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: gradle
-      - name: Prepare pinned Android libraries
+      - name: Prepare pinned Xray and Android SDK
         run: |
           set -euo pipefail
           mkdir -p app/libs
           curl --retry 3 -fSL -o app/libs/libv2ray.aar https://github.com/2dust/AndroidLibXrayLite/releases/download/v26.11.9/libv2ray.aar
           echo 'cdfef146218233a31a8b52c8b1016557730d3b63fc121d4c84cacea50e669155  app/libs/libv2ray.aar' | sha256sum -c -
-          curl --retry 3 -fSL -o app/libs/libbox-original.aar https://github.com/singbox-android/libbox/releases/download/1.14.4/libbox.aar
-          echo 'd2685924a657705beda44e94c6dc499e781df1ad20d65474e3591ec2f8b96465  app/libs/libbox-original.aar' | sha256sum -c -
-          echo 'lief==1.0.0 --hash=sha256:41ff868f5328fc8e5237a9e1f4718590e0ee9180c1422b3e4948b7116ba4517c' > "$RUNNER_TEMP/lief.txt"
-          python3 -m pip install --user --no-deps --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/lief.txt"
-          python3 scripts/isolate_libbox_aar.py app/libs/libbox-original.aar app/libs/libbox-isolated.aar
-          rm app/libs/libbox-original.aar
           SDKMGR=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)
           "$SDKMGR" --install 'platforms;android-35' 'build-tools;35.0.0'
+
+      - name: Restore verified native build cache
+        id: libbox-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            app/libs/libbox-minimal.aar
+            app/build/generated/nativeAssets/native-provenance.json
+          key: libbox-minimal-linux-v1-${{ hashFiles('scripts/build_libbox_minimal.sh', 'scripts/isolate_libbox_aar.py') }}
+
+      - name: Build pinned minimal libbox and verify provenance
+        run: bash scripts/build_libbox_minimal.sh
+
+      - name: Save completed native build
+        if: steps.libbox-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            app/libs/libbox-minimal.aar
+            app/build/generated/nativeAssets/native-provenance.json
+          key: libbox-minimal-linux-v1-${{ hashFiles('scripts/build_libbox_minimal.sh', 'scripts/isolate_libbox_aar.py') }}
+
+      - name: Build app and instrumentation APKs
+        run: |
+          set -euo pipefail
           ./gradlew --no-daemon --max-workers=1 -PnativeSmoke :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Allow test emulator acceleration
         run: sudo chmod 666 /dev/kvm
