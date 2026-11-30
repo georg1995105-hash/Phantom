@@ -4,6 +4,8 @@ import java.util.Locale
 import xyz.wraithnet.phantom.data.SubscriptionParser
 
 internal object VpnServerLabel {
+    private val countryCodes = Locale.getISOCountries().toSet()
+
     fun fromRaw(raw: String): String = runCatching {
         SubscriptionParser.parse(raw).servers.firstOrNull()?.name.orEmpty()
             .filterNot { it.isISOControl() || it in '\u202A'..'\u202E' || it in '\u2066'..'\u2069' }
@@ -27,6 +29,14 @@ internal object VpnServerLabel {
                     .containsMatchIn(lower) }) return country(code)
         }
         return if (points.size <= 24) name else String(points, 0, 23) + "…"
+    }
+
+    /** Only a recognized flag in the active session's short label identifies its icon. */
+    fun iconCountryCode(shortLabel: String): String? {
+        val points = shortLabel.codePoints().limit(2).toArray()
+        if (points.size != 2 || points.any { it !in 0x1F1E6..0x1F1FF }) return null
+        val code = points.map { ('A'.code + it - 0x1F1E6).toChar() }.joinToString("")
+        return code.takeIf { it in countryCodes }
     }
 
     private fun country(code: String): String {

@@ -27,6 +27,15 @@ class VpnRecoveryAndLabelTest {
         assertTrue(shortened.endsWith("…"))
     }
 
+    @Test fun compactTileOnlyUsesRecognizedCountryFromTheActiveShortLabel() {
+        assertEquals("DE", VpnServerLabel.iconCountryCode(VpnServerLabel.short("Germany-TUIC-v5")))
+        assertEquals("SE", VpnServerLabel.iconCountryCode(VpnServerLabel.short("Sweden-AnyTLS")))
+        assertEquals("FI", VpnServerLabel.iconCountryCode("🇫🇮 Финляндия"))
+        for (unknown in listOf("", "Phantom", "DE", "Decoy", "🇿🇿 Unknown", "🇪🇺 Europe", "🇩", "🚀🇩🇪")) {
+            assertNull("Do not guess a country from '$unknown'", VpnServerLabel.iconCountryCode(unknown))
+        }
+    }
+
     @Test fun longSameNetworkOutageOnlyProbesLiveCoreWithBoundedFrequency() {
         for (attempt in listOf(4, 5, 100, Int.MAX_VALUE)) {
             assertNull("A stopped/crashing core must require manual retry after its finite budget",

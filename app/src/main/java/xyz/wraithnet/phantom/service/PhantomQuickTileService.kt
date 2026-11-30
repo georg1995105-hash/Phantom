@@ -8,6 +8,11 @@ import android.content.BroadcastReceiver
 import android.content.IntentFilter
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Typeface
 import android.graphics.drawable.Icon
 import android.net.VpnService
 import android.os.Build
@@ -32,6 +37,8 @@ class PhantomQuickTileService : TileService() {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var renderJob: Job? = null
     private var clickGeneration = 0L
+    private val phantomIcon by lazy { Icon.createWithResource(this, R.drawable.ic_stat_phantom) }
+    private var cachedCountryIcon: Pair<String, Icon>? = null
     private val statusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == PhantomVpnService.ACTION_STATUS) renderState()
@@ -161,7 +168,9 @@ class PhantomQuickTileService : TileService() {
             PhantomVpnService.STATUS_DEGRADED -> "Связь не подтверждена"
             else -> "Отключено"
         }).filter(String::isNotBlank).joinToString(" · ")
-        tile.icon = Icon.createWithResource(this@PhantomQuickTileService, R.drawable.ic_stat_phantom)
+        val country = if (snapshot.available && running && state == PhantomVpnService.STATUS_CONNECTED)
+            VpnServerLabel.iconCountryCode(snapshot.shortServerName) else null
+        tile.icon = country?.let(::countryIcon) ?: phantomIcon
         tile.state = when {
             !snapshot.available -> Tile.STATE_UNAVAILABLE
             running -> Tile.STATE_ACTIVE
@@ -178,6 +187,25 @@ class PhantomQuickTileService : TileService() {
         }
         tile.updateTile()
         }
+    }
+
+    /** Compact Android tiles can hide every label; the active country remains visible here. */
+    private fun countryIcon(code: String): Icon {
+        cachedCountryIcon?.takeIf { it.first == code }?.let { return it.second }
+        val bitmap = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888).apply {
+            density = Bitmap.DENSITY_NONE
+        }
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+            textSize = 72f
+        }
+        val width = paint.measureText(code)
+        if (width > 88f) paint.textSize *= 88f / width
+        val baseline = 48f - (paint.ascent() + paint.descent()) / 2f
+        Canvas(bitmap).drawText(code, 48f, baseline, paint)
+        return Icon.createWithBitmap(bitmap).also { cachedCountryIcon = code to it }
     }
 
     override fun onDestroy() {
