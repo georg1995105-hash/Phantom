@@ -11,6 +11,7 @@ import time
 import xml.etree.ElementTree as ET
 import urllib.request
 from ci_verify_installed_native import verify_native
+from ci_endpoint_proof import processes, tunnels, persisted_state, tcp_probe, udp_dns_probe
 
 PACKAGE = "xyz.wraithnet.phantom"
 ACTIVITY = PACKAGE + "/.MainActivity"
@@ -333,7 +334,7 @@ def enlarge_quick_tile(expected_label, evidence_name):
     for attempt in range(3):
         root = shade_snapshot(evidence_name + "-expand-" + str(attempt))
         edit = next((n for n in root.iter("node") if n.get("package") == "com.android.systemui" and
-                     (n.get("content-desc") in ("Edit", "Изменить") or
+                     (n.get("content-desc") in ("Edit", "Изменить", "Edit order of Quick Settings.") or
                       n.get("resource-id", "").endswith("/edit"))), None)
         if edit is not None:
             break
@@ -415,6 +416,163 @@ def assert_vpn_notification(full_name, evidence_name):
         raise AssertionError("SystemUI did not display Phantom's full active server and connection state")
     finally:
         adb("shell", "cmd", "statusbar", "collapse")
+
+
+def read_private_preferences():
+    # Read only on the disposable rooted AVD. Never save the full XML or edit
+    # selection behind the UI; the receipt below contains only fixture IDs.
+    for attempt in range(5):
+        try:
+            raw = subprocess.check_output(["adb", "shell", "su", "0", "cat",
+                f"/data/user/0/{PACKAGE}/shared_prefs/phantom_preferences.xml"],
+                text=True, stderr=subprocess.STDOUT, timeout=8)
+            root = ET.fromstring(raw)
+            return {item.get("name"): item.text or item.get("value") for item in root}
+        except subprocess.CalledProcessError as error:
+            if attempt == 4 or "No such file or directory" not in (error.output or ""):
+                raise
+        except ET.ParseError:
+            if attempt == 4:
+                raise
+        time.sleep(.04)
+
+
+def active_session_identity(expected_profile):
+    owned, tun, state = processes(), tunnels(), persisted_state()
+    assert set(owned) == {"vpn", "xray", "singbox"}, "Missing actual Germany TUIC owner or worker"
+    assert all(pid > 1 for pid in owned.values()) and len(set(owned.values())) == 3
+    assert len(tun) == 1, "Expected exactly one real Android TUN"
+    assert state["status"] == "connected" and state["since"] > 0
+    assert state["profile_sha256"] == expected_profile, "Active profile changed to the selected replacement"
+    return {**owned, "tun_index": tun[0][0], "tun_name": tun[0][1], **state}
+
+
+def require_same_session(anchor, expected_profile):
+    observed = active_session_identity(expected_profile)
+    assert observed == anchor, "Main/selection operation changed the live VPN, worker, TUN, profile or timer"
+    return observed
+
+
+def verified_main_identity():
+    packages = adb("shell", "pm", "list", "packages", "--user", "0", "-U", PACKAGE).splitlines()
+    assert len(packages) == 1
+    owner = re.fullmatch(r"package:" + re.escape(PACKAGE) + r" uid:([1-9][0-9]*)", packages[0].strip())
+    assert owner and int(owner.group(1)) >= 10000, "Could not authenticate the installed package UID"
+    uid = int(owner.group(1))
+    pid = adb("shell", "pidof", PACKAGE).strip()
+    assert re.fullmatch(r"[1-9][0-9]*", pid) and int(pid) > 1, "Expected one exact main process"
+
+    def read_proc(name):
+        return subprocess.check_output(["adb", "shell", "su", "0", "cat", f"/proc/{pid}/{name}"],
+                                       text=True, stderr=subprocess.STDOUT, timeout=8)
+
+    assert read_proc("cmdline").rstrip("\0\r\n") == PACKAGE, "PID is not the exact main process"
+    actual_uid = re.search(r"(?m)^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$", read_proc("status"))
+    assert actual_uid and all(int(value) == uid for value in actual_uid.groups()), "Main PID has a different UID"
+    fields = read_proc("stat").rsplit(") ", 1)[1].split()
+    assert fields[19].isdigit() and int(fields[19]) > 0
+    return {"pid": int(pid), "uid": uid, "cmdline": PACKAGE, "start_ticks": int(fields[19])}
+
+
+def kill_verified_main(identity):
+    # Recheck all identities in the SAME root shell immediately before kill.
+    # No process search, wildcard, force-stop, or externally supplied PID.
+    pid, uid, started = identity["pid"], identity["uid"], identity["start_ticks"]
+    assert all(isinstance(value, int) and value > 1 for value in (pid, uid, started))
+    assert identity["cmdline"] == PACKAGE and uid >= 10000
+    command = (
+        'test "$(getprop ro.kernel.qemu)" = 1 && '
+        f'test "$(tr -d \'\\000\' < /proc/{pid}/cmdline)" = {shlex.quote(PACKAGE)} && '
+        f'test "$(sed -n \'s/^Uid:[[:space:]]*\\([0-9]*\\).*/\\1/p\' /proc/{pid}/status)" = {uid} && '
+        f'test "$(sed \'s/^[0-9][0-9]* ([^)]*) //\' /proc/{pid}/stat | cut -d \' \' -f 20)" = {started} && '
+        f'kill -9 {pid}'
+    )
+    subprocess.check_output(["adb", "shell", shlex.join(["su", "0", "sh", "-c", command])],
+                            text=True, stderr=subprocess.STDOUT, timeout=8)
+    for _ in range(25):
+        command = f'if [ -r /proc/{pid}/stat ]; then cat /proc/{pid}/stat; fi'
+        stat = subprocess.check_output(["adb", "shell", shlex.join(["su", "0", "sh", "-c", command])],
+                                       text=True, stderr=subprocess.STDOUT, timeout=8).strip()
+        if not stat or stat.rsplit(") ", 1)[1].split()[0] == "Z":
+            return
+        assert int(stat.rsplit(") ", 1)[1].split()[19]) == started, "The old PID was unexpectedly reused"
+        time.sleep(.1)
+    raise AssertionError("The verified main process did not terminate")
+
+
+def verify_active_label_ownership(apk, active_raw):
+    """UI selection and UI-process death must not rename the real VPN session."""
+    proof = {"schema": 1, "success": False}
+    path = Path("upgrade-screens/active-session-ownership.json")
+    expected_profile = hashlib.sha256(active_raw.encode()).hexdigest()
+    rejected_name = "Sweden-Rejected-Provider"
+    # Same malformed provider as the native preflight regression, with only a
+    # unique display remark. Import and selection use the normal application UI.
+    rejected_profile = json.dumps({"remarks": rejected_name, "outbounds": []}, separators=(",", ":"))
+    try:
+        assert adb("shell", "getprop", "ro.kernel.qemu").strip() == "1", "Refusing a physical device"
+        assert adb("shell", "id", "-u").strip() == "2000", "TUN test traffic must remain a separate shell UID"
+        assert adb("shell", "su", "0", "id", "-u").strip() == "0", "Read-only session proof requires the rooted AVD"
+        actual_path = adb("shell", "pm", "path", PACKAGE).splitlines()
+        assert len(actual_path) == 1 and actual_path[0].startswith("package:")
+        with Path(apk).open("rb") as stream:
+            expected_apk = hashlib.file_digest(stream, "sha256").hexdigest()
+        assert adb("shell", "sha256sum", actual_path[0].removeprefix("package:")).split()[0] == expected_apk
+        proof["installed_apk_sha256"] = expected_apk
+        anchor = active_session_identity(expected_profile)
+        proof["initial_active_session"] = anchor
+        initial_selection = read_private_preferences().get("selected_server_id")
+        assert initial_selection, "The connected profile has no persisted UI selection"
+        proof["initial_selected_server_id"] = initial_selection
+        adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY, "-a", "android.intent.action.SEND",
+            "-t", "text/plain", "--es", "android.intent.extra.TEXT", rejected_profile]))
+        show_servers()
+        tap_in_list("Выбрать сервер " + rejected_name)
+        for _ in range(20):
+            selected_id = read_private_preferences().get("selected_server_id")
+            if selected_id and selected_id != initial_selection:
+                break
+            time.sleep(.1)
+        assert selected_id and selected_id != initial_selection, "Ordinary UI did not select the rejected provider"
+        proof["selected_server_id"] = selected_id
+        node("Подключено")
+        assert adb("shell", "id", "-u").strip() == "2000"
+        proof["tun_after_rejected_selection"] = {"tcp_204": tcp_probe(), "udp_dns_a": udp_dns_probe()}
+        assert all(proof["tun_after_rejected_selection"].values()), "Rejected selection interrupted real TCP/UDP through TUN"
+        proof["after_rejected_selection"] = require_same_session(anchor, expected_profile)
+        screenshot("selected-rejected-provider-active-germany", include_ui=True)
+        assert_visible_quick_tile("🇩🇪 Германия", "Germany-TUIC-v5", True, "tile-germany-rejected-selection")
+        assert_vpn_notification("Germany-TUIC-v5", "notification-germany-rejected-selection")
+        proof["selected_differs_from_active"] = True
+
+        main = verified_main_identity()
+        proof["main_before"] = main
+        adb("shell", "input", "keyevent", "KEYCODE_HOME")
+        assert verified_main_identity() == main, "Main changed before the targeted process-death test"
+        require_same_session(anchor, expected_profile)
+        kill_verified_main(main)
+        proof["after_main_death"] = require_same_session(anchor, expected_profile)
+        adb("shell", "am", "start", "-W", "-n", ACTIVITY)
+        node("Подключено")
+        replacement = verified_main_identity()
+        assert replacement["pid"] != main["pid"] and replacement["uid"] == main["uid"]
+        proof["main_after"] = replacement
+        assert read_private_preferences().get("selected_server_id") == selected_id
+        assert adb("shell", "id", "-u").strip() == "2000"
+        proof["tun_after_main_restart"] = {"tcp_204": tcp_probe(), "udp_dns_a": udp_dns_probe()}
+        assert all(proof["tun_after_main_restart"].values()), "Main restart interrupted real TCP/UDP through TUN"
+        proof["after_main_restart"] = require_same_session(anchor, expected_profile)
+        assert_visible_quick_tile("🇩🇪 Германия", "Germany-TUIC-v5", True, "tile-germany-main-restarted")
+        assert_vpn_notification("Germany-TUIC-v5", "notification-germany-main-restarted")
+        proof["main_restarted_without_session_restart"] = True
+        proof["success"] = True
+    except Exception as error:
+        proof["error"] = str(error)
+        raise
+    finally:
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(proof, indent=2) + "\n")
+        print("PHANTOM_SYSTEMUI_OWNERSHIP " + json.dumps(proof), flush=True)
 
 
 def installed_version():
@@ -571,6 +729,7 @@ node("Подключено")
 screenshot("forest-home-connected")
 assert_visible_quick_tile("🇩🇪 Германия", "Germany-TUIC-v5", True, "tile-germany-connected")
 assert_vpn_notification("Germany-TUIC-v5", "notification-germany-connected")
+verify_active_label_ownership(new, profiles[0])
 adb("shell", "input", "keyevent", "KEYCODE_SLEEP")
 time.sleep(4)
 adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
