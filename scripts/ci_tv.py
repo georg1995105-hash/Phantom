@@ -124,6 +124,138 @@ def remote_to(label, max_moves=24):
                for n in snapshot if n.get("focused") == "true"]
     raise AssertionError("D-pad never focused " + label + "; focused=" + repr(focused[:8]))
 
+
+def verify_favorite_row_focus(component):
+    """Reorder a real four-server TV subscription using only remote controls."""
+    names = [f"F22-Focus-{index}" for index in range(1, 5)]
+    target = names[2]
+    evidence = Path(os.environ.get("PROOF_EVIDENCE_DIR", "modern-device-diagnostics")) / "tv-favorite-focus"
+    evidence.mkdir(parents=True, exist_ok=True)
+    expected_sha = hashlib.sha256(Path(APK).read_bytes()).hexdigest()
+    paths = adb("shell", "pm", "path", PACKAGE).splitlines()
+    assert len(paths) == 1 and paths[0].startswith("package:/") and paths[0].endswith("/base.apk")
+    installed_sha = adb("shell", "sha256sum", shlex.quote(paths[0].removeprefix("package:"))).split()[0]
+    assert installed_sha == expected_sha, "Favorite focus proof is not running the accepted APK"
+
+    # One ordinary share import creates ONE owner with four profiles. Do not
+    # populate private storage or give each profile its own subscription.
+    profile = "\n".join(
+        f"vless://00000000-0000-4000-8000-00000000000{index}@192.0.2.{index}:443"
+        f"?security=none&type=tcp#{name}" for index, name in enumerate(names, 1))
+    opened = adb("shell", shlex.join(["am", "start", "-W", "-a", "android.intent.action.SEND",
+                 "-t", "text/plain", "--es", "android.intent.extra.TEXT", profile,
+                 "-n", PACKAGE + "/.MainActivity"]))
+    assert "Status: ok" in opened, opened
+    wait_label("Выбрать сервер " + names[0])
+    adb("shell", "am", "force-stop", PACKAGE)
+    key("DPAD_UP")  # Leave touch mode before the ordinary cold TV launch.
+    launched = adb("shell", "am", "start", "-W", "-a", "android.intent.action.MAIN",
+                   "-c", CATEGORY, "-n", component)
+    assert "Status: ok" in launched, launched
+    wait_power_focus()
+    for _ in range(18):
+        if is_focused("Выбрать сервер " + names[0]):
+            break
+        snapshot = nodes()
+        destinations = [item for item in snapshot
+                        if item.get("content-desc") == "Выбрать сервер " + names[0]]
+        focused = [item for item in snapshot if item.get("focused") == "true"]
+        direction = "DPAD_DOWN"
+        if len(destinations) == 1 and len(focused) == 1:
+            left, top, right, bottom = map(int, re.findall(r"\d+", destinations[0].get("bounds", "")))
+            fl, ft, fr, fb = map(int, re.findall(r"\d+", focused[0].get("bounds", "")))
+            x, y = (fl + fr) / 2, (ft + fb) / 2
+            if y < top:
+                direction = "DPAD_DOWN"
+            elif y > bottom:
+                direction = "DPAD_UP"
+            elif x < left:
+                direction = "DPAD_RIGHT"
+            elif x > right:
+                direction = "DPAD_LEFT"
+        key(direction)
+    assert is_focused("Выбрать сервер " + names[0]), "Remote could not reach the imported fixture"
+    key("DPAD_CENTER")  # Select its owner so both fixture rows are fully visible.
+    assert is_focused("Выбрать сервер " + names[0]), "Selecting the fixture lost remote focus"
+    key("DPAD_DOWN")
+    assert is_focused("Выбрать сервер " + target), "DOWN did not reach the fixture's second row"
+    key("DPAD_RIGHT")
+
+    def rectangle(item):
+        result = list(map(int, re.findall(r"\d+", item.get("bounds", ""))))
+        assert len(result) == 4 and result[2] > result[0] and result[3] > result[1], item.attrib
+        return result
+
+    def center(item):
+        left, top, right, bottom = rectangle(item)
+        return (left + right) / 2, (top + bottom) / 2
+
+    def capture(stage, expected_order, favorite, action="favorite"):
+        failure = None
+        for _ in range(18):
+            snapshot = nodes()
+            try:
+                def unique(label, items=snapshot):
+                    found = [item for item in items if label in
+                             (item.get("text", ""), item.get("content-desc", ""))]
+                    assert len(found) == 1, f"{stage}: ambiguous or absent {label!r}"
+                    return found[0]
+
+                selectors = {name: unique("Выбрать сервер " + name) for name in names}
+                bounds = {name: rectangle(item) for name, item in selectors.items()}
+                order = sorted(names, key=lambda name: (bounds[name][1], bounds[name][0]))
+                assert order == expected_order, f"{stage}: wrong server order {order}"
+                first, second, third, fourth = [bounds[name] for name in expected_order]
+                assert abs(first[1] - second[1]) <= 2 and abs(third[1] - fourth[1]) <= 2
+                assert first[2] < second[0] and third[2] < fourth[0]
+                assert first[3] < third[1] and abs(first[0] - third[0]) <= 2
+                # Compose can flatten nonsemantic layout parents. Bind the
+                # otherwise ambiguous star to this unique selector AND JSON
+                # control using the actual same-card horizontal/vertical band.
+                details = unique("Открыть JSON конфигурации " + target)
+                left, top, right, bottom = bounds[target]
+                detail_left, detail_top, detail_right, detail_bottom = rectangle(details)
+                assert right < detail_left and top <= (detail_top + detail_bottom) / 2 <= bottom
+                stars = [item for item in snapshot if item.get("content-desc") ==
+                         ("Убрать из избранного" if favorite else "В избранное") and
+                         right <= center(item)[0] <= detail_left and top <= center(item)[1] <= bottom]
+                assert len(stars) == 1, f"{stage}: target server has no unique favorite control"
+                star = stars[0]
+                control = star if action == "favorite" else details
+                others = [selectors[target], details if action == "favorite" else star]
+                x, y = center(control)
+                def owns_control(item):
+                    left, top, right, bottom = rectangle(item)
+                    return (left <= x <= right and top <= y <= bottom and
+                            not any(left <= px <= right and top <= py <= bottom
+                                    for px, py in map(center, others)))
+                focused = [item for item in snapshot if item.get("focused") == "true" and owns_control(item)]
+                assert len(focused) == 1, f"{stage}: focus is not on {target}'s {action} control"
+                (evidence / f"{stage}.xml").write_text(ET.tostring(snapshot[0], encoding="unicode"))
+                screenshot("f22-" + stage)
+                return {"order": order, "server_bounds": bounds, "target": target,
+                        "favorite": favorite, "focused_action": action,
+                        "focused_bounds": rectangle(focused[0])}
+            except AssertionError as error:
+                failure = error
+                time.sleep(.15)
+        screenshot("99-tv-favorite-focus-" + stage)
+        raise AssertionError(f"TV favorite focus stage {stage} failed: {failure}") from failure
+
+    phases = {"before": capture("before", names, False)}
+    key("DPAD_CENTER")
+    phases["favorited"] = capture("favorited", [target, names[0], names[1], names[3]], True)
+    # No tap, focus request or navigation between these two real OK presses.
+    key("DPAD_CENTER")
+    phases["removed"] = capture("removed", names, False)
+    key("DPAD_RIGHT")
+    phases["next_right"] = capture("next-right", names, False, action="details")
+    receipt = {"schema": 1, "success": True, "installed_apk_sha256": installed_sha,
+               "fixture_profiles": names, "phases": phases}
+    (evidence / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    print("PHANTOM_TV_FAVORITE_FOCUS " + json.dumps(receipt), flush=True)
+
+
 def wait_contains(needle, attempts=24):
     for _ in range(attempts):
         if any(needle in (n.get("text", "") + n.get("content-desc", ""))
@@ -524,6 +656,7 @@ if not page_size_16k:
     tap("Вкладка Главная")
     wait_label("Подключить VPN")
     screenshot("06-home-after-restore")
+    verify_favorite_row_focus(component)
     # This is a disposable emulator at the end of all TV acceptance scenarios.
     # A copy under Android/data would disappear here and cannot count as backup.
     assert adb("uninstall", PACKAGE) == "Success", "Could not finish disposable TV uninstall check"
