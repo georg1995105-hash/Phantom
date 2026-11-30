@@ -11,8 +11,10 @@ val prepareLibbox by tasks.registering(Exec::class) {
     commandLine("bash", "scripts/build_libbox_minimal.sh")
     inputs.files(rootProject.file("scripts/build_libbox_minimal.sh"),
         rootProject.file("scripts/isolate_libbox_aar.py"))
-    outputs.file(layout.projectDirectory.file("libs/libbox-minimal.aar"))
-    outputs.file(layout.buildDirectory.file("generated/nativeAssets/native-provenance.json"))
+    // The script validates both recipe and AAR SHA on every invocation. Do not
+    // declare these externally restored cache files as Gradle-generated output:
+    // stale-output cleanup otherwise removes them before the first task run,
+    // causing a second native build after the workflow already verified it.
 }
 tasks.named("preBuild").configure { dependsOn(prepareLibbox) }
 

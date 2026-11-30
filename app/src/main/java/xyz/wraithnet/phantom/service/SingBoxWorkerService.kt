@@ -105,10 +105,10 @@ class SingBoxWorkerService : VpnService() {
         override fun handleMessage(message: Message) {
             when (message.what) {
                 MSG_START -> {
-                    val raw = message.data.getString(KEY_PROFILE).orEmpty()
+                    val profileRef = message.data.getString(KEY_PROFILE_REF).orEmpty()
                     val id = message.data.getString(KEY_SESSION).orEmpty()
-                    val requestedSocksPort = message.data.getInt(KEY_SOCKS_PORT, 0).takeIf { it != 0 }
-                    val socksPassword = message.data.getString(KEY_SOCKS_PASSWORD).orEmpty()
+                    val requestedBridgePort = message.data.getInt(KEY_BRIDGE_PORT, 0).takeIf { it != 0 }
+                    val bridgePassword = message.data.getString(KEY_BRIDGE_PASSWORD).orEmpty()
                     val recipient = message.replyTo
                     if (!submit {
                         try {
@@ -119,11 +119,12 @@ class SingBoxWorkerService : VpnService() {
                             check(activeSessionId == null) {
                                 "Предыдущий сеанс sing-box ещё завершается"
                             }
-                            require(socksPassword.isNotBlank()) { "Нет ключа локального моста" }
+                            require(bridgePassword.isNotBlank()) { "Нет ключа локального моста" }
                             // Publish ownership BEFORE JNI; STOP remains able to end a stuck start.
                             activeSessionId = id
-                            val port = backend.start(raw, requestedSocksPort = requestedSocksPort,
-                                socksPassword = socksPassword)
+                            val raw = VpnProfileSnapshotStore.read(this@SingBoxWorkerService, profileRef)
+                            val port = backend.start(raw, requestedBridgePort = requestedBridgePort,
+                                bridgePassword = bridgePassword)
                             lastStopReason = "запущен"
                             if (destroyed) {
                                 fail(recipient, "Android закрывает процесс sing-box")
@@ -239,9 +240,9 @@ class SingBoxWorkerService : VpnService() {
         const val MSG_PING = 5
         const val MSG_PONG = 6
         const val MSG_STOPPED = 7
-        const val KEY_PROFILE = "profile"
-        const val KEY_SOCKS_PORT = "socks_port"
-        const val KEY_SOCKS_PASSWORD = "socks_password"
+        const val KEY_PROFILE_REF = "profile_ref"
+        const val KEY_BRIDGE_PORT = "bridge_port"
+        const val KEY_BRIDGE_PASSWORD = "bridge_password"
         const val KEY_SESSION = "session"
         const val KEY_ERROR = "error"
         const val KEY_STOP_REASON = "stop_reason"

@@ -264,7 +264,19 @@ object XrayConfigBuilder {
         }
     }
 
-    /** Xray keeps the stable Android TUN; SOCKS5 forwards TCP and UDP into sing-box.
+    /** Authenticated local TCP/UDP transport. SOCKS5 auth alone cannot protect UDP relays. */
+    fun buildEncryptedBridge(localPort: Int, password: String): String {
+        require(password.isNotBlank()) { "Нет ключа локального моста" }
+        val root = JSONObject(buildSocksBridge(localPort))
+        root.getJSONArray("outbounds").getJSONObject(0)
+            .put("protocol", "shadowsocks")
+            .put("settings", JSONObject().put("servers", JSONArray().put(JSONObject()
+                .put("address", "127.0.0.1").put("port", localPort)
+                .put("method", "aes-128-gcm").put("password", password))))
+        return root.toString()
+    }
+
+    /** Native SOCKS outbound fixture/config adapter; the live bridge uses authenticated AEAD.
      * This is a real transport bridge, not a substitute for an unavailable protocol.
      */
     fun buildSocksBridge(localPort: Int, password: String? = null): String {

@@ -210,8 +210,33 @@ class TcpEntry(socketserver.BaseRequestHandler):
                 TcpEntry.empty += 1
 
 
+class BridgeUdpPeer(socketserver.BaseRequestHandler):
+    packets = 0
+    lock = threading.Lock()
+
+    def handle(self):
+        data, sock = self.request
+        with self.lock:
+            BridgeUdpPeer.packets += 1
+        sock.sendto(data, self.client_address)
+
+
 class Probe(http.server.BaseHTTPRequestHandler):
+    bridge_tcp = 0
+    bridge_lock = threading.Lock()
+
     def do_GET(self):
+        if self.path == "/BridgeAuthCounts":
+            with Probe.bridge_lock, BridgeUdpPeer.lock:
+                body = json.dumps([Probe.bridge_tcp, BridgeUdpPeer.packets]).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/BridgeAuthPayload":
+            with Probe.bridge_lock:
+                Probe.bridge_tcp += 1
         if self.path == "/TcpEntryCounts":
             with TcpEntry.lock:
                 body = json.dumps([TcpEntry.empty, TcpEntry.payloads]).encode()
@@ -263,6 +288,7 @@ if __name__ == "__main__":
             path.with_name("observed-balance.json").write_text(json.dumps(observed))
             path.write_text(json.dumps(cases))
             for server in (socketserver.UDPServer(("127.0.0.1", 34303), DnsPeer),
+                           socketserver.UDPServer(("127.0.0.1", 34305), BridgeUdpPeer),
                            socketserver.ThreadingTCPServer(("127.0.0.1", 34304), TcpEntry)):
                 threading.Thread(target=server.serve_forever, daemon=True).start()
             http.server.ThreadingHTTPServer(("127.0.0.1", 34301), Probe).serve_forever()

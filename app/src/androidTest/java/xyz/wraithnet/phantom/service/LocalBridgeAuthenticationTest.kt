@@ -1,0 +1,99 @@
+package xyz.wraithnet.phantom.service
+
+import android.os.ParcelFileDescriptor
+import android.os.Process
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.Socket
+import java.net.URL
+
+/** Real libbox TCP/UDP forwarding and an unauthorised independent Android UID. */
+@RunWith(AndroidJUnit4::class)
+class LocalBridgeAuthenticationTest {
+    private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
+    private val request = "GET /BridgeAuthPayload HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n".toByteArray()
+
+    private fun shell(command: String): String = ParcelFileDescriptor.AutoCloseInputStream(
+        instrumentation.uiAutomation.executeShellCommand(command)).bufferedReader().use { it.readText() }
+
+    private fun counts(): List<Int> {
+        val connection = URL("http://10.0.2.2:34301/BridgeAuthCounts").openConnection() as HttpURLConnection
+        connection.connectTimeout = 2_000
+        connection.readTimeout = 2_000
+        return try {
+            val json = JSONArray(connection.inputStream.bufferedReader().use { it.readText() })
+            listOf(json.getInt(0), json.getInt(1))
+        } finally { connection.disconnect() }
+    }
+
+    private fun otherUid(port: Int, packet: ByteArray, udp: Boolean) {
+        // Generated octal escapes only: no profile, key or arbitrary text enters a shell command.
+        val escaped = packet.joinToString("") { "\\%03o".format(it.toInt() and 255) }
+        shell("sh -c 'printf \"$escaped\" | toybox nc ${if (udp) "-u " else ""}-w 2 -W 2 127.0.0.1 $port'")
+    }
+
+    private fun allowedTcp(port: Int, password: String) {
+        Socket("127.0.0.1", port).use { socket ->
+            socket.soTimeout = 6_000
+            socket.getOutputStream().write(AeadBridgeFixture.tcp(password, 34301, payload = request))
+            val response = AeadBridgeFixture.readTcp(socket.getInputStream(), password).toString(Charsets.US_ASCII)
+            assertTrue("Authenticated local bridge failed actual remote TCP", response.contains("204"))
+        }
+    }
+
+    private fun allowedUdp(socket: DatagramSocket, port: Int, password: String, payload: ByteArray) {
+        val frame = AeadBridgeFixture.udp(password, 34305, payload)
+        socket.send(DatagramPacket(frame, frame.size, InetAddress.getByName("127.0.0.1"), port))
+        val response = DatagramPacket(ByteArray(4096), 4096)
+        socket.receive(response)
+        val decoded = AeadBridgeFixture.readUdp(response.data.copyOf(response.length), password)
+        assertTrue("Expected IPv4 AEAD response", decoded.size > 7 && decoded[0] == 1.toByte())
+        assertArrayEquals("Authenticated UDP failed through real TUIC peer", payload, decoded.copyOfRange(7, decoded.size))
+    }
+
+    @Test fun anotherUidCannotForwardTcpOrUdpBeforeOrDuringAnAuthenticatedSession() {
+        val assets = instrumentation.context.assets
+        assumeTrue("Requires isolated CI TUIC peer", "peers.json" in assets.list("").orEmpty())
+        val peer = JSONObject(assets.open("peers.json").bufferedReader().use { it.readText() }).getString("tuic")
+        val context = instrumentation.targetContext
+        assertNotEquals(Process.myUid(), shell("id -u").trim().toInt())
+        val bridge = SingBoxBridge(context)
+        try {
+            val port = bridge.start(peer)
+            allowedTcp(port, bridge.bridgePassword)
+            DatagramSocket(0, InetAddress.getByName("127.0.0.1")).use { udp ->
+                udp.soTimeout = 6_000
+                val payload = "phantom-udp-bridge-proof".toByteArray()
+                allowedUdp(udp, port, bridge.bridgePassword, payload)
+                val before = counts()
+
+                // Old no-auth SOCKS TCP and UDP frames cannot reach either origin.
+                otherUid(port, byteArrayOf(5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1,
+                    (34301 ushr 8).toByte(), 34301.toByte()) + request, false)
+                otherUid(port, byteArrayOf(0, 0, 0, 1, 127, 0, 0, 1,
+                    (34305 ushr 8).toByte(), 34305.toByte()) + payload, true)
+                // Correct AEAD wire format is insufficient without this session's key.
+                otherUid(port, AeadBridgeFixture.tcp("wrong-session-key", 34301, payload = request), false)
+                otherUid(port, AeadBridgeFixture.udp("wrong-session-key", 34305, payload), true)
+                assertEquals("Unauthorised UID reached the TCP/UDP origin", before, counts())
+
+                // An attack against an existing UDP association must not hijack or break it.
+                allowedUdp(udp, port, bridge.bridgePassword, payload + byteArrayOf(2))
+                allowedTcp(port, bridge.bridgePassword)
+                val after = counts()
+                assertEquals(before[0] + 1, after[0])
+                assertEquals(before[1] + 1, after[1])
+            }
+        } finally { bridge.stop() }
+    }
+}

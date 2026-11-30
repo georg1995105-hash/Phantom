@@ -33,8 +33,9 @@ class CancellableHttpTest {
 
     @Test fun cancellationDuringBodyReadClosesSocketAndReleasesReader() = runBlocking {
         MockWebServer().use { server ->
-            server.enqueue(MockResponse().setBody("a body that has not arrived")
-                .setBodyDelay(30, TimeUnit.SECONDS))
+            // Keep-alive body claims more bytes than arrive. No artificial
+            // sleeping server thread is needed to hold the body read open.
+            server.enqueue(MockResponse().setBody("a").setHeader("Content-Length", 100))
             val started = CountDownLatch(1)
             val finished = CountDownLatch(1)
             val call = OkHttpClient().newCall(Request.Builder().url(server.url("/slow-body")).build())

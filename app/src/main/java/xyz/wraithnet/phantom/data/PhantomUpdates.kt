@@ -149,6 +149,13 @@ object PhantomUpdates {
     private val downloadMutex = Mutex()
     private val installMutex = Mutex()
     private val metadataMutex = Mutex()
+    private val cacheOwnershipLock = Any()
+    private val installingCacheNames = mutableMapOf<String, Int>()
+
+    private class InvalidUpdateArtifact(message: String) : IllegalArgumentException(message)
+    private fun requireArtifact(valid: Boolean, message: () -> String) {
+        if (!valid) throw InvalidUpdateArtifact(message())
+    }
 
     internal fun automaticInstallSafe(status: String, available: Boolean): Boolean =
         available && status == PhantomVpnService.STATUS_DISCONNECTED
@@ -179,6 +186,7 @@ object PhantomUpdates {
             context.cacheDir.usableSpace) else error
 
     private fun protectedCacheNames(context: Context, release: PhantomRelease): Set<String> = buildSet {
+        addAll(installingCacheNames.keys)
         add(cacheName(release))
         add("phantom-${release.version}-${release.sha256.take(12)}.part")
         release.delta?.let {
@@ -223,7 +231,7 @@ object PhantomUpdates {
         File(File(context.cacheDir, "updates").apply { mkdirs() }, cacheName(release))
 
     private suspend fun verifyReleaseFile(context: Context, file: File, release: PhantomRelease) {
-        require(file.isFile && file.length() == release.sizeBytes) { "APK отсутствует или неполный" }
+        requireArtifact(file.isFile && file.length() == release.sizeBytes) { "APK отсутствует или неполный" }
         val digest = MessageDigest.getInstance("SHA-256")
         val job = currentCoroutineContext()
         file.inputStream().use { input ->
@@ -235,10 +243,12 @@ object PhantomUpdates {
                 digest.update(buffer, 0, count)
             }
         }
-        require(digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) } == release.sha256) {
+        requireArtifact(digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) } == release.sha256) {
             "Контрольная сумма APK не совпадает"
         }
-        require(hasOfficialSigningCertificate(context) == true) { "Подпись обновления не совпадает с установленным приложением" }
+        check(hasOfficialSigningCertificate(context) == true) {
+            "Не удалось подтвердить официальную подпись установленного приложения. Скачанный APK сохранён."
+        }
         verifyApk(context, file, release.version)
     }
 
@@ -315,6 +325,35 @@ object PhantomUpdates {
         return best
     }
 
+    /** Keep only fields used to choose/verify an update; omit uploader/history payloads. */
+    internal fun compactMetadata(releases: JSONArray): JSONArray = JSONArray().apply {
+        for (index in 0 until releases.length()) {
+            val item = releases.getJSONObject(index)
+            require(item.opt("draft") is Boolean && item.opt("prerelease") is Boolean &&
+                item.optString("tag_name").isNotBlank()) { "Неполные сведения о выпуске" }
+            val assets = item.getJSONArray("assets")
+            val kept = JSONArray()
+            for (assetIndex in 0 until assets.length()) {
+                val asset = assets.getJSONObject(assetIndex)
+                val name = asset.optString("name")
+                if (name != UNIVERSAL_APK && !name.endsWith(".apkdelta")) continue
+                kept.put(JSONObject().put("name", name).put("state", asset.optString("state"))
+                    .put("browser_download_url", asset.optString("browser_download_url"))
+                    .put("digest", asset.optString("digest")).put("size", asset.optLong("size")))
+            }
+            put(JSONObject().put("tag_name", item.getString("tag_name"))
+                .put("draft", item.getBoolean("draft")).put("prerelease", item.getBoolean("prerelease"))
+                .put("body", item.optString("body").take(1500)).put("assets", kept))
+        }
+    }
+
+    private fun parseMetadata(raw: String, channel: UpdateChannel): JSONArray {
+        JsonInputBudget.validate(raw, maxChars = 2 * 1024 * 1024,
+            maxStringChars = 2 * 1024 * 1024)
+        return compactMetadata(if (channel == UpdateChannel.STABLE) JSONArray().put(JSONObject(raw))
+            else JSONArray(raw))
+    }
+
     suspend fun check(context: Context, channel: UpdateChannel = selectedChannel(context)):
         PhantomRelease? = withContext(Dispatchers.IO) {
         metadataMutex.lock()
@@ -323,34 +362,34 @@ object PhantomUpdates {
                 else "$RELEASES_API?per_page=20"
             val cache = AtomicFile(File(context.cacheDir, "ota-metadata-${channel.name.lowercase()}.json"))
             val previous = runCatching {
-                val stored = cache.openRead().use { JSONObject(PhantomHttp.readUtf8Limited(it, 2 * 1024 * 1024)) }
+                val storedText = cache.openRead().use { PhantomHttp.readUtf8Limited(it, 2 * 1024 * 1024) }
+                JsonInputBudget.validate(storedText, maxChars = 2 * 1024 * 1024,
+                    maxStringChars = 2 * 1024 * 1024)
+                val stored = JSONObject(storedText)
                 require(stored.getString("url") == url)
                 // Never send an ETag for a body we cannot use after a 304.
-                if (channel == UpdateChannel.STABLE) JSONObject(stored.getString("body"))
-                else JSONArray(stored.getString("body"))
+                parseMetadata(stored.getString("body"), channel)
                 stored
             }.getOrNull()
             val installed = context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0.0.0"
             PhantomHttp.get(context, url, headers = buildMap {
                 put("Accept", "application/vnd.github+json")
                 put("User-Agent", "PhantomVPN-Android")
-                previous?.optString("etag")?.takeIf { it.isNotBlank() }?.let { put("If-None-Match", it) }
+                previous?.optString("etag")?.takeIf { it.isNotBlank() && it.length <= 512 &&
+                    it.none { char -> char.code < 32 || char.code == 127 } }
+                    ?.let { put("If-None-Match", it) }
             }, acceptedStatusCodes = setOf(304)) { response ->
                 val raw = if (response.code == 304) previous?.getString("body")
                     ?: error("Нет сохранённых данных обновления")
                 else response.body?.byteStream()?.use { PhantomHttp.readUtf8Limited(it, 2 * 1024 * 1024) }
                     ?: error("GitHub не вернул данные обновлений")
-                val releases = if (channel == UpdateChannel.STABLE) {
-                    val item = JSONObject(raw)
-                    require(item.optString("tag_name").isNotBlank() && item.optJSONArray("assets") != null) {
-                        "GitHub вернул неполные сведения обновления"
-                    }
-                    JSONArray().put(item)
-                } else JSONArray(raw)
+                val releases = parseMetadata(raw, channel)
                 val selected = findAvailableRelease(releases, installed, channel,
                     assetCandidates(Build.SUPPORTED_ABIS.toList()))
                 if (response.code != 304) {
-                    val record = JSONObject().put("url", url).put("body", raw)
+                    val compact = if (channel == UpdateChannel.STABLE) releases.getJSONObject(0).toString()
+                        else releases.toString()
+                    val record = JSONObject().put("url", url).put("body", compact)
                         .put("etag", response.header("ETag").orEmpty()).toString()
                     var output: FileOutputStream? = null
                     try {
@@ -382,7 +421,9 @@ object PhantomUpdates {
         try {
             val cached = cachedApk(context, release)
             val directory = cached.parentFile!!
-            OtaStorageBudget.prune(directory, protectedCacheNames(context, release))
+            synchronized(cacheOwnershipLock) {
+                OtaStorageBudget.prune(directory, protectedCacheNames(context, release))
+            }
             if (cached.isFile) {
                 try {
                     val started = SystemClock.elapsedRealtime()
@@ -393,7 +434,7 @@ object PhantomUpdates {
                     onProgress(100)
                     return cached
                 } catch (cancel: CancellationException) { throw cancel }
-                catch (_: Exception) { cached.delete() }
+                catch (_: InvalidUpdateArtifact) { cached.delete() }
             }
             val patch = release.delta
             if (patch != null && hasOfficialSigningCertificate(context) == true) {
@@ -446,56 +487,24 @@ object PhantomUpdates {
                     val offset = temp.length()
                     if (offset == size) break
                     try {
-                        val headers = mutableMapOf(
-                            "User-Agent" to "PhantomVPN-Android",
-                            "Accept-Encoding" to "identity"
-                        )
-                        if (offset > 0L) headers["Range"] = "bytes=${offset}-"
                         PhantomHttp.get(
                             context = context,
                             url = release.downloadUrl,
-                            headers = headers,
+                            headers = OtaDownloadResponse.headers(offset),
                             callTimeoutMs = 0L,
                         ) { response ->
-                            val partial = response.code == 206
-                            require(!partial || (offset > 0L && validContentRange(
-                                response.header("Content-Range"), offset, size))) {
-                                "CDN вернул неверный диапазон APK"
-                            }
-                            // If CDN ignored Range, restart from byte zero;
-                            // never append a complete response to old data.
-                            val append = partial && offset > 0L
-                            require(append || response.code == 200) {
-                                "CDN не поддержал возобновление загрузки"
-                            }
-                            var count = if (append) offset else 0L
-                            FileOutputStream(temp, append).use { output ->
-                                val input = response.body?.byteStream()
-                                    ?: error("GitHub вернул пустой файл обновления")
-                                input.use {
-                                    val buffer = ByteArray(64 * 1024)
-                                    while (true) {
-                                        job.ensureActive()
-                                        val n = it.read(buffer)
-                                        if (n == -1) break
-                                        if (n == 0) continue
-                                        count += n
-                                        transferred += n
-                                        require(count <= size) {
-                                            "Размер полученных данных превышает размер APK"
-                                        }
-                                        output.write(buffer, 0, n)
-                                        val progress = (100L * count / size).toInt()
-                                        if (progress != lastProgress) {
-                                            onProgress(progress)
-                                            lastProgress = progress
-                                        }
-                                        val elapsed = SystemClock.elapsedRealtime() - startedAt
-                                        if (elapsed > 1000L && elapsed - lastSpeedUpdate >= 1000L) {
-                                            onSpeed?.invoke(1000L * transferred / elapsed)
-                                            lastSpeedUpdate = elapsed
-                                        }
-                                    }
+                            OtaDownloadResponse.write(response, temp, offset, size,
+                                ensureActive = { job.ensureActive() }) { received, total ->
+                                transferred += received
+                                val progress = (100L * total / size).toInt()
+                                if (progress != lastProgress) {
+                                    onProgress(progress)
+                                    lastProgress = progress
+                                }
+                                val elapsed = SystemClock.elapsedRealtime() - startedAt
+                                if (elapsed > 1000L && elapsed - lastSpeedUpdate >= 1000L) {
+                                    onSpeed?.invoke(1000L * transferred / elapsed)
+                                    lastSpeedUpdate = elapsed
                                 }
                             }
                         }
@@ -507,6 +516,9 @@ object PhantomUpdates {
                         throw cancel
                     } catch (error: IOException) {
                         if (isStorageFailure(error)) throw storageError(context, error, required)
+                        if (error is PhantomHttp.HttpStatusException && error.status == 416 && offset > 0L) {
+                            check(temp.delete()) { "Не удалось начать загрузку заново" }
+                        }
                         attempts++
                         if (attempt == 3) throw error
                     }
@@ -608,49 +620,24 @@ object PhantomUpdates {
                 val offset = patchPart.length()
                 try {
                     val started = SystemClock.elapsedRealtime()
+                    var transferred = 0L
+                    var lastProgress = -1
+                    var lastSpeedUpdate = 0L
                     PhantomHttp.get(context, delta.downloadUrl,
-                        headers = buildMap {
-                            put("User-Agent", "PhantomVPN-Android")
-                            put("Accept-Encoding", "identity")
-                            if (offset > 0L) put("Range", "bytes=$offset-")
-                        }, callTimeoutMs = 0L) { response ->
-                        val append = response.code == 206 && offset > 0L
-                        require(response.code == 200 || (append &&
-                            validContentRange(response.header("Content-Range"), offset, delta.sizeBytes))) {
-                            "CDN вернул неверный диапазон патча"
-                        }
-                        val input = response.body?.byteStream()
-                            ?: error("Сервер вернул пустой пакет изменений")
-                        FileOutputStream(patchPart, append).use { output ->
-                            input.use { stream ->
-                                val buffer = ByteArray(64 * 1024)
-                                var received = if (append) offset else 0L
-                                var transferred = 0L
-                                var lastProgress = -1
-                                var lastSpeedUpdate = 0L
-                                while (true) {
-                                    job.ensureActive()
-                                    val read = stream.read(buffer)
-                                    if (read < 0) break
-                                    if (read == 0) continue
-                                    received += read
-                                    transferred += read
-                                    transferredBytes += read
-                                    require(received <= delta.sizeBytes) {
-                                        "Размер патча превышает ожидаемый"
-                                    }
-                                    output.write(buffer, 0, read)
-                                    val progress = (received * 65 / delta.sizeBytes).toInt().coerceIn(0, 65)
-                                    if (progress != lastProgress) {
-                                        onProgress(progress)
-                                        lastProgress = progress
-                                    }
-                                    val elapsed = SystemClock.elapsedRealtime() - started
-                                    if (elapsed > 1000 && elapsed - lastSpeedUpdate >= 1000) {
-                                        onSpeed?.invoke(transferred * 1000L / elapsed)
-                                        lastSpeedUpdate = elapsed
-                                    }
-                                }
+                        headers = OtaDownloadResponse.headers(offset), callTimeoutMs = 0L) { response ->
+                        OtaDownloadResponse.write(response, patchPart, offset, delta.sizeBytes,
+                            ensureActive = { job.ensureActive() }) { read, received ->
+                            transferred += read
+                            transferredBytes += read
+                            val progress = (received * 65 / delta.sizeBytes).toInt().coerceIn(0, 65)
+                            if (progress != lastProgress) {
+                                onProgress(progress)
+                                lastProgress = progress
+                            }
+                            val elapsed = SystemClock.elapsedRealtime() - started
+                            if (elapsed > 1000 && elapsed - lastSpeedUpdate >= 1000) {
+                                onSpeed?.invoke(transferred * 1000L / elapsed)
+                                lastSpeedUpdate = elapsed
                             }
                         }
                     }
@@ -668,6 +655,10 @@ object PhantomUpdates {
                 } catch (error: Exception) {
                     if (isStorageFailure(error)) throw storageError(context, error, required)
                     lastError = error
+                    if (error is PhantomHttp.HttpStatusException && error.status == 416 && offset > 0L) {
+                        check(patchPart.delete()) { "Не удалось начать загрузку патча заново" }
+                        if (attempt < 2) continue
+                    }
                     if (error !is IOException || patchPart.length() >= delta.sizeBytes) patchPart.delete()
                     if (!retryDeltaAfter(error)) break
                     if (attempt < 2) delay((attempt + 1) * 650L)
@@ -725,20 +716,20 @@ object PhantomUpdates {
             else PackageManager.GET_SIGNATURES
         @Suppress("DEPRECATION")
         val archive = pm.getPackageArchiveInfo(file.absolutePath, flags)
-            ?: error("Установочный пакет повреждён")
+            ?: throw InvalidUpdateArtifact("Установочный пакет повреждён")
         @Suppress("DEPRECATION")
         val current = pm.getPackageInfo(context.packageName, flags)
-        require(archive.packageName == context.packageName) {
+        requireArtifact(archive.packageName == context.packageName) {
             "Идентификатор приложения в APK не совпадает"
         }
-        require(archive.versionName == expectedVersion) {
+        requireArtifact(archive.versionName == expectedVersion) {
             "Версия APK не совпадает с опубликованным обновлением"
         }
         val archiveCode = if (Build.VERSION.SDK_INT >= 28) archive.longVersionCode
             else archive.versionCode.toLong()
         val installedCode = if (Build.VERSION.SDK_INT >= 28) current.longVersionCode
             else current.versionCode.toLong()
-        require(archiveCode > installedCode) {
+        requireArtifact(archiveCode > installedCode) {
             "Скачанная версия не новее установленной"
         }
         val currentKeys = if (Build.VERSION.SDK_INT >= 28)
@@ -747,8 +738,10 @@ object PhantomUpdates {
         val nextKeys = if (Build.VERSION.SDK_INT >= 28)
             archive.signingInfo?.apkContentsSigners?.map { it.toCharsString() }?.toSet()
             else archive.signatures?.map { it.toCharsString() }?.toSet()
-        require(!currentKeys.isNullOrEmpty() && currentKeys == nextKeys &&
-            hasOfficialSigningCertificate(context) == true) {
+        check(!currentKeys.isNullOrEmpty() && hasOfficialSigningCertificate(context) == true) {
+            "Не удалось подтвердить подпись установленного приложения. Скачанный APK сохранён."
+        }
+        requireArtifact(!nextKeys.isNullOrEmpty() && currentKeys == nextKeys) {
             "Подпись обновления не совпадает с установленным приложением. " +
                 "Сначала сохраните подписки и настройки: Настройки → Резервная копия. " +
                 "Android не позволяет обновить приложение с другим ключом подписи."
@@ -820,8 +813,15 @@ object PhantomUpdates {
      */
     suspend fun openInstaller(context: Context, apk: File, release: PhantomRelease,
         allowPermissionPrompt: Boolean = true, requireIdleVpn: Boolean = false): Boolean = withContext(Dispatchers.IO) {
-        installMutex.lock()
+        // Pin before waiting for another installer. A concurrent download may
+        // prune old cache entries, but must not delete this verified candidate.
+        synchronized(cacheOwnershipLock) {
+            installingCacheNames[apk.name] = (installingCacheNames[apk.name] ?: 0) + 1
+        }
+        var locked = false
         try {
+            installMutex.lock()
+            locked = true
             require(channelAllows(release, selectedChannel(context))) { "Канал обновлений изменён" }
             verifyReleaseFile(context, apk, release)
             if (requireIdleVpn && !automaticInstallAllowed(context)) return@withContext false
@@ -968,7 +968,12 @@ object PhantomUpdates {
             clearPendingInstall(context)
             true
         } finally {
-            installMutex.unlock()
+            if (locked) installMutex.unlock()
+            synchronized(cacheOwnershipLock) {
+                val remaining = (installingCacheNames[apk.name] ?: 1) - 1
+                if (remaining == 0) installingCacheNames.remove(apk.name)
+                else installingCacheNames[apk.name] = remaining
+            }
         }
     }
 }

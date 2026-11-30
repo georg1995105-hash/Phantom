@@ -1,0 +1,41 @@
+package xyz.wraithnet.phantom.data
+
+import java.io.IOException
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+
+class OtaMetadataTest {
+    @Test fun compactCacheKeepsSelectionAndDeltaWithLessMetadata() {
+        val prefix = "https://github.com/georg1995105-hash/Phantom/releases/download/v0.3.48/"
+        fun asset(name: String, size: Long) = JSONObject().put("name", name).put("state", "uploaded")
+            .put("size", size).put("digest", "sha256:" + "a".repeat(64))
+            .put("browser_download_url", prefix + name).put("uploader", JSONObject().put("irrelevant", "x".repeat(6000)))
+        val release = JSONObject().put("tag_name", "v0.3.48").put("draft", false).put("prerelease", false)
+            .put("body", "release notes ".repeat(2000)).put("assets", JSONArray()
+                .put(asset(PhantomUpdates.UNIVERSAL_APK, 10_000_000))
+                .put(asset("phantom-delta-from-v0.3.47.apkdelta", 100_000)))
+        val original = JSONArray().put(release)
+        val compact = PhantomUpdates.compactMetadata(original)
+        assertEquals(PhantomUpdates.findAvailableRelease(original, "0.3.47", UpdateChannel.STABLE,
+            listOf(PhantomUpdates.UNIVERSAL_APK)), PhantomUpdates.findAvailableRelease(compact,
+            "0.3.47", UpdateChannel.STABLE, listOf(PhantomUpdates.UNIVERSAL_APK)))
+        assertTrue(compact.toString().length < original.toString().length / 10)
+        assertFalse(compact.toString().contains("uploader"))
+    }
+
+    @Test fun cacheRejectsMissingReleaseStateInsteadOfGuessingPublishedStable() {
+        val item = JSONObject().put("tag_name", "v0.3.48").put("assets", JSONArray())
+        assertThrows(IllegalArgumentException::class.java) {
+            PhantomUpdates.compactMetadata(JSONArray().put(item))
+        }
+    }
+
+    @Test fun storageFailuresNeverBecomeNetworkRetryLoops() {
+        val full = IOException("write failed: ENOSPC (No space left on device)")
+        assertFalse(PhantomUpdates.retryDeltaAfter(full))
+        assertFalse(PhantomUpdates.transientUpdateFailure(full))
+        assertFalse(PhantomUpdates.retryDeltaAfter(OtaStorageBudget.InsufficientSpace(100, 10)))
+    }
+}

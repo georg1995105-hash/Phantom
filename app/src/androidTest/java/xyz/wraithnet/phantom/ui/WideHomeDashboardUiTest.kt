@@ -267,6 +267,46 @@ class WideHomeDashboardUiTest {
             compose.onAllNodes(hasScrollAction()).assertCountEquals(1)
         }
     }
+    @Test fun tvHomeExitsTouchModeBeforeGivingThePowerButtonRemoteFocus() {
+        val server = ServerProfile("touch-mode", "Germany", "vless",
+            raw = "vless://00000000-0000-0000-0000-000000000001@node.example:443")
+        val owner = Subscription("touch-owner", "Remote focus", "https://example.com/sub", listOf(server))
+        var shown by mutableStateOf(false)
+        var toggles = 0
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val tv = Configuration(activity.resources.configuration).apply {
+                    uiMode = (uiMode and Configuration.UI_MODE_TYPE_MASK.inv()) or Configuration.UI_MODE_TYPE_TELEVISION
+                }
+                activity.setContent {
+                    CompositionLocalProvider(LocalConfiguration provides tv) { PhantomTheme {
+                        if (!shown) {
+                            androidx.compose.material3.Button(onClick = { shown = true }) {
+                                androidx.compose.material3.Text("Открыть экран TV")
+                            }
+                        } else WideHomeDashboard(status = "disconnected", selected = owner to server,
+                            download = -1L, upload = -1L, seconds = 0L, subscriptions = listOf(owner),
+                            pinnedId = null, favorites = emptySet(), latency = emptyMap(), measuring = emptyMap(),
+                            refreshing = emptySet(), probing = emptySet(), failed = emptySet(), importing = false,
+                            focusEpoch = 0, modalVisible = false, onToggle = { toggles++ }, onSelect = { _, _ -> },
+                            onRefresh = {}, onManage = {}, onProbe = {}, onManualPing = {}, onFavorite = {},
+                            onImport = {}, onPairQr = null, onScanQr = null, onShowError = null, onOpenUrl = {})
+                    } }
+                }
+            }
+            // A real pointer event reproduces the mode left by onscreen import.
+            compose.onNodeWithText("Открыть экран TV").performTouchInput { click() }
+            val power = hasContentDescription("Подключить VPN")
+            compose.waitUntil(5_000) {
+                compose.onAllNodes(power and isFocused()).fetchSemanticsNodes().size == 1
+            }
+            compose.onNode(power).assertIsFocused().performKeyInput {
+                pressKey(androidx.compose.ui.input.key.Key.DirectionCenter)
+            }
+            compose.runOnIdle { assertEquals(1, toggles) }
+        }
+    }
+
     @Test fun tvFavoriteKeepsFocusWhenServerMovesToAnotherGridRow() {
         val entries = (1..4).map { n -> ServerProfile("focus-$n", "Server $n", "vless",
             raw = "vless://00000000-0000-0000-0000-00000000000$n@node$n.example:443") }

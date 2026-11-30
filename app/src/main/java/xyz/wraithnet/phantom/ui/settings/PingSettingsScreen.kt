@@ -36,14 +36,14 @@ fun PingSettingsScreen(onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     var saving by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
-    BackHandler { onBack() }
+    BackHandler { if (!saving) onBack() }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             Row(Modifier.statusBarsPadding().fillMaxWidth().padding(8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onBack, modifier = Modifier.tvFocusRing()) { Icon(Icons.Default.ArrowBack, "Назад") }
+                IconButton(onClick = onBack, enabled = !saving, modifier = Modifier.tvFocusRing()) { Icon(Icons.Default.ArrowBack, "Назад") }
                 Text("Пинг серверов", style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold)
             }

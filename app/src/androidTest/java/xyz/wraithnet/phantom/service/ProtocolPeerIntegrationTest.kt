@@ -74,7 +74,7 @@ class ProtocolPeerIntegrationTest {
                 val config = if (SingBoxBridgeConfig.requiresSingBox(server)) {
                     val engine = SingBoxBridge(context)
                     bridge = engine
-                    XrayConfigBuilder.buildSocksBridge(engine.start(server.raw), engine.socksPassword)
+                    XrayConfigBuilder.buildEncryptedBridge(engine.start(server.raw), engine.bridgePassword)
                 } else XrayConfigBuilder.build(server)
                 val probe = JSONObject(config).put("inbounds", JSONArray())
                 // Loopback is the peer's loopback. No HTTP service exists on the Android side.

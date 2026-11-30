@@ -23,7 +23,11 @@ internal object VpnProfileSnapshotStore {
         val id = ActiveVpnSubscriptionProxy.digestForProfile(raw)
         val dir = directory(context)
         val target = File(dir, id)
-        if (target.isFile && runCatching { read(context, id) == raw }.getOrDefault(false)) return id
+        if (target.isFile && runCatching { read(context, id) == raw }.getOrDefault(false)) {
+            // A reused old digest can be a freshly queued command. Protect it from pruning.
+            check(target.setLastModified(System.currentTimeMillis())) { "Не удалось закрепить профиль VPN" }
+            return id
+        }
         val encrypted = SubscriptionCipher(context).encrypt(raw).toByteArray(Charsets.UTF_8)
         require(encrypted.size <= MAX_ENCRYPTED_BYTES) { "Профиль VPN слишком большой" }
         val temp = File.createTempFile("snapshot-", ".tmp", dir)
@@ -34,6 +38,9 @@ internal object VpnProfileSnapshotStore {
             }
             // All writers of one digest have identical plaintext; a rename is atomic.
             check(temp.renameTo(target)) { "Не удалось сохранить профиль VPN" }
+            val directoryFd = android.system.Os.open(dir.absolutePath,
+                android.system.OsConstants.O_RDONLY or android.system.OsConstants.O_DIRECTORY, 0)
+            try { android.system.Os.fsync(directoryFd) } finally { android.system.Os.close(directoryFd) }
         } finally {
             temp.delete()
         }

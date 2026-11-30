@@ -6,9 +6,11 @@ provided by the emulator imagefile camera (ci_qr_camera.sh).
 """
 import re
 import subprocess
+import sys
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from ci_verify_installed_native import install_apk, verify_native
 
 PACKAGE = "xyz.wraithnet.phantom"
 ACTIVITY = PACKAGE + "/.MainActivity"
@@ -16,7 +18,13 @@ APK = "app/build/outputs/apk/release/phantom-universal-release.apk"
 
 
 def adb(*args):
-    return subprocess.check_output(["adb", *args], text=True, stderr=subprocess.STDOUT)
+    try:
+        return subprocess.check_output(["adb", *args], text=True, stderr=subprocess.STDOUT)
+    except subprocess.CalledProcessError as error:
+        # check_output stores combined stdout/stderr instead of logging it.
+        # Preserve PackageInstaller and UI command diagnostics before failing.
+        print(error.output or "ADB failed without diagnostic output", file=sys.stderr, flush=True)
+        raise
 
 
 def nodes():
@@ -61,7 +69,8 @@ def capture(name):
 
 print("Tablet: install universal Phantom", flush=True)
 assert Path(APK).is_file(), "Only the universal signed APK is supported"
-adb("install", "-r", "-g", APK)
+install_apk(APK, "-r", "-g")
+assert verify_native(APK, PACKAGE) == "x86_64"
 adb("shell", "settings", "put", "system", "accelerometer_rotation", "0")
 adb("shell", "settings", "put", "system", "user_rotation", "0")
 # A 1600x1000 screen at 240 dpi gives 667dp smallestWidth: TRUE tablet UI.

@@ -8,6 +8,16 @@ on:
         required: false
         default: ''
         type: string
+      candidate_run_id:
+        description: 'Optional successful Quick run whose exact signed APK has already passed acceptance; reuse without rebuilding'
+        required: false
+        default: ''
+        type: string
+      candidate_apk_sha256:
+        description: 'Required with candidate_run_id: SHA-256 of the exact APK recorded by acceptance'
+        required: false
+        default: ''
+        type: string
       publish_release:
         description: 'Publish a stable universal APK and OTA immediately after signing'
         required: true
@@ -33,7 +43,7 @@ concurrency:
 jobs:
   build:
     name: Build unsigned universal APK
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && inputs.candidate_run_id == ''
     runs-on: ubuntu-24.04
     steps:
       - name: Validate commit reference
@@ -149,10 +159,81 @@ jobs:
           retention-days: 7
           compression-level: 0
 
+  reuse:
+    name: Reuse exact officially signed and accepted candidate
+    if: github.ref == 'refs/heads/main' && inputs.candidate_run_id != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Validate original signing run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run_id }}
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+          EXPECTED_APK_SHA256: ${{ inputs.candidate_apk_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_RUN" =~ ^[0-9]+$ && "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$EXPECTED_APK_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE_RUN" | jq -e '
+            .path == ".github/workflows/quick-apk.yml" and
+            .event == "workflow_dispatch" and .head_branch == "main" and
+            .status == "completed" and .conclusion == "success"' >/dev/null
+      - name: Fetch candidate without executing its source
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.candidate_run_id }}
+          github-token: ${{ github.token }}
+          name: phantom-quick-official-signed
+          path: signed
+      - name: Recheck exact source, official certificate, package and version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+          EXPECTED_APK_SHA256: ${{ inputs.candidate_apk_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(cat signed/source-commit.txt)" = "$SOURCE_SHA"
+          printf '%s  signed/Phantom.apk\n' "$EXPECTED_APK_SHA256" | sha256sum -c -
+          SDKMGR=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)
+          "$SDKMGR" --install "build-tools;35.0.0"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/apksigner" verify --print-certs signed/Phantom.apk | grep -Fx \
+            'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
+          "$tools/zipalign" -c -P 16 4 signed/Phantom.apk
+          gh api "repos/$GITHUB_REPOSITORY/contents/app/build.gradle.kts?ref=$SOURCE_SHA" \
+            --jq .content | base64 -d > "$RUNNER_TEMP/candidate-gradle.kts"
+          version=$(awk -F '"' '/^[[:space:]]*versionName =/ {print $2; exit}' "$RUNNER_TEMP/candidate-gradle.kts")
+          code=$(awk '/^[[:space:]]*versionCode =/ {print $3; exit}' "$RUNNER_TEMP/candidate-gradle.kts")
+          badging=$("$tools/aapt" dump badging signed/Phantom.apk)
+          grep -F "package: name='xyz.wraithnet.phantom' versionCode='$code' versionName='$version'" <<< "$badging"
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            for lib in libgojni.so libbox.so; do unzip -Z1 signed/Phantom.apk "lib/$abi/$lib" >/dev/null; done
+          done
+          # Read the static auditor from this trusted main workflow revision;
+          # never execute code from the candidate in the signer/publisher.
+          gh api "repos/$GITHUB_REPOSITORY/contents/scripts/audit_universal_apk.py?ref=$GITHUB_SHA" \
+            --jq .content | base64 -d > "$RUNNER_TEMP/audit_universal_apk.py"
+          python3 "$RUNNER_TEMP/audit_universal_apk.py" signed/Phantom.apk
+          sha256sum signed/Phantom.apk
+      - name: Pass the unchanged candidate to delta and publication jobs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: phantom-quick-official-signed
+          path: |
+            signed/Phantom.apk
+            signed/source-commit.txt
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
   delta:
     name: Create verified differential APK assets
-    needs: sign
-    if: ${{ inputs.publish_release == true && github.ref == 'refs/heads/main' }}
+    needs: [sign, reuse]
+    if: ${{ !cancelled() && inputs.publish_release == true && github.ref == 'refs/heads/main' && (needs.sign.result == 'success' || needs.reuse.result == 'success') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -177,6 +258,8 @@ jobs:
           set -euo pipefail
           test "$(cat signed/source-commit.txt)" = "$SOURCE_SHA"
           mkdir -p delta previous
+          SDKMGR=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)
+          "$SDKMGR" --install "build-tools;35.0.0"
           stable=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
           stable_date=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$stable" --jq .published_at)
           releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30")
@@ -197,10 +280,18 @@ jobs:
             mkdir -p "previous/$tag"
             gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
               --pattern phantom-universal-release.apk --dir "previous/$tag" --clobber
+            digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq \
+              '.assets[] | select(.name == "phantom-universal-release.apk") | .digest')
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            printf '%s  previous/%s/phantom-universal-release.apk\n' "${digest#sha256:}" "$tag" | sha256sum -c -
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs \
+              "previous/$tag/phantom-universal-release.apk" | grep -Fx \
+              'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
             python3 scripts/build_apk_delta.py \
               --base "previous/$tag/phantom-universal-release.apk" \
               --target signed/Phantom.apk \
-              --output "delta/phantom-delta-from-$tag.apkdelta"
+              --output "delta/phantom-delta-from-$tag.apkdelta" \
+              --metrics-output "delta/metrics-from-$tag.json"
           done < <(printf '%s\n' "$stable" "$older_stable" "$beta" |
             grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[1-9][0-9]*)?$' | sort -u)
           for file in delta/*.apkdelta; do
@@ -219,8 +310,8 @@ jobs:
 
   publish:
     name: Publish one official stable APK and OTA
-    needs: [sign, delta]
-    if: ${{ inputs.publish_release == true && github.ref == 'refs/heads/main' }}
+    needs: [sign, reuse, delta]
+    if: ${{ !cancelled() && inputs.publish_release == true && github.ref == 'refs/heads/main' && needs.delta.result == 'success' && (needs.sign.result == 'success' || needs.reuse.result == 'success') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -244,11 +335,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
           CHANNEL: ${{ inputs.release_channel }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run_id }}
+          EXPECTED_APK_SHA256: ${{ inputs.candidate_apk_sha256 }}
         run: |
           set -euo pipefail
           [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
           [[ "$CHANNEL" == stable || "$CHANNEL" == beta ]]
           test -s release-assets/Phantom.apk
+          if [[ -n "$CANDIDATE_RUN" ]]; then
+            [[ "$EXPECTED_APK_SHA256" =~ ^[a-f0-9]{64}$ ]]
+            printf '%s  release-assets/Phantom.apk\n' "$EXPECTED_APK_SHA256" | sha256sum -c -
+          fi
           test "$(cat release-assets/source-commit.txt)" = "$SOURCE_SHA"
           test "$(find release-assets -maxdepth 1 -name '*.apk' | wc -l)" -eq 1
           test "$(stat -c '%s' release-assets/Phantom.apk)" -lt 262144000
@@ -297,7 +394,10 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/contents/RELEASE_NOTES.md?ref=$SOURCE_SHA" \
             --jq .content | base64 -d > "$RUNNER_TEMP/notes.md"
           grep -Fxq "# PHANTOM VPN $version" "$RUNNER_TEMP/notes.md"
-          printf "\nОфициальная быстрая сборка. Полный Android/TV аудит запускается отдельно.\n" >> "$RUNNER_TEMP/notes.md"
+          if [[ -n "$CANDIDATE_RUN" ]]; then
+            printf '\nОпубликован точный подписанный кандидат из [сборки %s](https://github.com/%s/actions/runs/%s). SHA-256: `%s`.\n' \
+              "$CANDIDATE_RUN" "$GITHUB_REPOSITORY" "$CANDIDATE_RUN" "$EXPECTED_APK_SHA256" >> "$RUNNER_TEMP/notes.md"
+          fi
           mv release-assets/Phantom.apk release-assets/phantom-universal-release.apk
           sha256sum release-assets/phantom-universal-release.apk
           echo "tag=$tag" >> "$GITHUB_OUTPUT"

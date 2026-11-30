@@ -32,6 +32,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -198,6 +200,7 @@ internal fun PageTitle(
     }
 }
 
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 internal fun ConnectionPage(status: String,
     seconds: Long, toggle: () -> Unit, error: (() -> Unit)?,
@@ -208,6 +211,7 @@ internal fun ConnectionPage(status: String,
     val tv = isTelevision()
     val initialFocus = remember { FocusRequester() }
     val ownerView = LocalView.current
+    val inputMode = LocalInputModeManager.current
     var powerFocused by remember { mutableStateOf(false) }
     val connected = status == "connected"
     val degraded = status == "degraded"
@@ -266,6 +270,7 @@ internal fun ConnectionPage(status: String,
                             // Restoring the host View first also handles a Dialog
                             // closed through a remote Back key after the Activity
                             // briefly had no focusable Compose target.
+                            inputMode.requestInputMode(InputMode.Keyboard)
                             ownerView.requestFocus()
                             initialFocus.requestFocus()
                             withFrameNanos { }
@@ -540,7 +545,7 @@ internal fun ServersPage(
                             Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
                                 Text(if (single) owner.customTitle ?: displayServerName(server) else displayServerName(server),
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Caption(protocolLabel(server))
+                                Caption(rememberProtocolLabel(server))
                                 Caption(SubscriptionPingText.display(latency[id], measuring[id] == server.raw))
                             }
                         }
@@ -1123,7 +1128,7 @@ private fun DeviceManagementEntry(onClick: () -> Unit) {
             Icon(Icons.Default.Devices, null, tint = colors.primary,
                 modifier = Modifier.size(21.dp))
             Spacer(Modifier.width(12.dp))
-            Text("Подключённые устройства", modifier = Modifier.weight(1f),
+            Text("Мои устройства", modifier = Modifier.weight(1f),
                 fontWeight = FontWeight.Medium, fontSize = 14.sp)
             Icon(Icons.Default.ChevronRight, null,
                 tint = colors.onSurfaceVariant, modifier = Modifier.size(20.dp))

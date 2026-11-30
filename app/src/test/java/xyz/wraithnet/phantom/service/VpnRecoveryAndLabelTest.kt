@@ -1,0 +1,29 @@
+package xyz.wraithnet.phantom.service
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class VpnRecoveryAndLabelTest {
+    @Test fun retriesEndAndLongHealthySessionsGetNewCrashBudget() {
+        val waits = (0 until VpnReconnectPolicy.maxAttempts).map { requireNotNull(VpnReconnectPolicy.delayMs(it, 6L)) }
+        assertTrue(waits.zipWithNext().all { (a, b) -> b > a })
+        assertNull(VpnReconnectPolicy.delayMs(VpnReconnectPolicy.maxAttempts, 6L))
+        assertEquals(3, SingBoxRecoveryPolicy.attemptsAfterHealthyPeriod(3, 0L, 1_000_000L))
+        assertEquals(3, SingBoxRecoveryPolicy.attemptsAfterHealthyPeriod(3, 100L, 500L))
+        assertEquals(0, SingBoxRecoveryPolicy.attemptsAfterHealthyPeriod(3, 100L,
+            100L + SingBoxRecoveryPolicy.HEALTHY_RESET_MS))
+        assertEquals(PhysicalHandoverPolicy.Decision.BOOTSTRAP,
+            PhysicalHandoverPolicy.decide(true, false, "same-network", "same-network"))
+        assertEquals(PhysicalHandoverPolicy.Decision.IGNORE,
+            PhysicalHandoverPolicy.decide(false, false, "same-network", "same-network"))
+    }
+
+    @Test fun systemTileUsesRecognizableCountryWithoutBreakingUnicode() {
+        assertEquals("🇩🇪 Германия", VpnServerLabel.short("Germany-TUIC-v5"))
+        assertEquals("🇫🇮 Финляндия", VpnServerLabel.short("🇫🇮 FI – XHTTP"))
+        assertEquals("Decoy", VpnServerLabel.short("Decoy"))
+        val shortened = VpnServerLabel.short("🚀".repeat(30))
+        assertEquals(24, shortened.codePointCount(0, shortened.length))
+        assertTrue(shortened.endsWith("…"))
+    }
+}

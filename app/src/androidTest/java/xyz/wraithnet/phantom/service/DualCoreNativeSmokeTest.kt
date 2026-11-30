@@ -23,7 +23,6 @@ import androidx.test.platform.app.InstrumentationRegistry
 import java.net.InetSocketAddress
 import java.net.Socket
 import org.junit.Assert.assertTrue
-import org.junit.Assert.assertFalse
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -54,8 +53,6 @@ class DualCoreNativeSmokeTest {
             Log.i("PhantomNativeSmoke", "BEFORE_SINGBOX_START")
             val port = bridge.start(link)
             Log.i("PhantomNativeSmoke", "AFTER_SINGBOX_START pid=" + bridge.workerPid)
-            assertFalse("An unauthenticated local app must not use the SOCKS bridge", LocalSocks5Probe.check(port).ready)
-            assertFalse("A wrong session key must be refused", LocalSocks5Probe.check(port, "wrong-session-key").ready)
             assertTrue("sing-box must have a distinct Android PID",
                 bridge.workerPid != android.os.Process.myPid())
             var ready = false
@@ -70,19 +67,19 @@ class DualCoreNativeSmokeTest {
                     if (!ready) Thread.sleep(150)
                 }
             }
-            Log.i("PhantomNativeSmoke", "SOCKS_READY=$ready")
-            assertTrue("sing-box native SOCKS did not bind", ready)
+            Log.i("PhantomNativeSmoke", "AEAD_READY=$ready")
+            assertTrue("sing-box native AEAD did not bind", ready)
             // The native core must remain available while Android's main
             // process does other work; this models the TUN/Xray warm-up period.
             Thread.sleep(2200)
-            assertTrue("SOCKS5 must survive a TUN warm-up interval",
-                LocalSocks5Probe.check(port, bridge.socksPassword).ready)
+            assertTrue("AEAD must survive a TUN warm-up interval",
+                LocalBridgeProbe.check(port).ready)
             assertTrue("Worker must still be live during VPN warm-up",
                 bridge.workerStatus().contains("движок запущен"))
             repeat(4) { iteration ->
-                val result = LocalSocks5Probe.check(port, bridge.socksPassword)
-                Log.i("PhantomNativeSmoke", "SOCKS_HANDSHAKE_${iteration}=${result.ready}")
-                assertTrue("Local SOCKS5 handshake failed: ${result.reason}", result.ready)
+                val result = LocalBridgeProbe.check(port)
+                Log.i("PhantomNativeSmoke", "AEAD_READY_${iteration}=${result.ready}")
+                assertTrue("Local bridge listener failed: ${result.reason}", result.ready)
             }
         } finally {
             val previousPid = bridge.workerPid
@@ -91,7 +88,7 @@ class DualCoreNativeSmokeTest {
                 previousPid > 0 && !workerAliveForTest(previousPid))
         }
         // The same app must switch back to TUIC after a stop without retaining
-        // the previous worker's Go runtime or a stale local SOCKS listener.
+        // the previous worker's Go runtime or a stale local AEAD listener.
         val restarted = SingBoxBridge(context)
         try {
             Log.i("PhantomNativeSmoke", "BEFORE_SECOND_SINGBOX_START")
@@ -105,11 +102,11 @@ class DualCoreNativeSmokeTest {
                 socket.connect(InetSocketAddress("127.0.0.1", secondPort), 1200)
                 assertTrue("Restarted sing-box listener not reachable", socket.isConnected)
             }
-            Log.i("PhantomNativeSmoke", "SECOND_SOCKS_READY")
+            Log.i("PhantomNativeSmoke", "SECOND_AEAD_READY")
             repeat(4) { iteration ->
-                val result = LocalSocks5Probe.check(secondPort, restarted.socksPassword)
-                Log.i("PhantomNativeSmoke", "RESTARTED_SOCKS_HANDSHAKE_${iteration}=${result.ready}")
-                assertTrue("Restarted SOCKS5 handshake failed: ${result.reason}", result.ready)
+                val result = LocalBridgeProbe.check(secondPort)
+                Log.i("PhantomNativeSmoke", "RESTARTED_AEAD_READY_${iteration}=${result.ready}")
+                assertTrue("Restarted bridge listener failed: ${result.reason}", result.ready)
             }
         } finally {
             restarted.stop()
@@ -122,7 +119,7 @@ class DualCoreNativeSmokeTest {
                 assertTrue("New session reused old Go runtime at switch $cycle",
                     lastPid != fastSwitch.workerPid)
                 lastPid = fastSwitch.workerPid
-                val result = LocalSocks5Probe.check(port, fastSwitch.socksPassword)
+                val result = LocalBridgeProbe.check(port)
                 assertTrue("Fast session switch $cycle: ${result.reason}", result.ready)
             } finally {
                 fastSwitch.stop()
@@ -138,15 +135,15 @@ class DualCoreNativeSmokeTest {
     /**
      * Regression for the observed 2026-11-17 ARM64 native panic.
      *
-     * Older tests only sent a SOCKS5 greeting. Go's routing path does not run
-     * until a CONNECT is sent; that path called the app PlatformInterface's
+     * Older tests sent only a SOCKS5 greeting. Go's routing path did not run
+     * until the destination request; that path called the app PlatformInterface's
      * unimplemented findConnectionOwner() and libbox service.go:197 panicked
      * when the Java proxy returned null.
      *
      * All traffic targets a deliberately absent local TUIC endpoint; no live
      * VPN server, user account, key or Internet connection is necessary.
      */
-    @Test fun socks5ConnectDoesNotPanicOnUnknownAndroidConnectionOwner() {
+    @Test fun authenticatedConnectDoesNotPanicOnUnknownAndroidConnectionOwner() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val link = "tuic://00000000-0000-0000-0000-000000000001:testPassword@" +
             "127.0.0.1:25443?sni=example.org&alpn=h3"
@@ -156,10 +153,10 @@ class DualCoreNativeSmokeTest {
             try {
                 val port = bridge.start(link)
                 pid = bridge.workerPid
-                assertTrue("SOCKS5 greeting unavailable before CONNECT",
-                    LocalSocks5Probe.check(port, bridge.socksPassword).ready)
+                assertTrue("AEAD listener unavailable before destination request",
+                    LocalBridgeProbe.check(port).ready)
                 repeat(3) { request ->
-                    // SOCKS5 greeting, followed by CONNECT to 1.1.1.1:443.
+                    // Authenticated AEAD destination request to 1.1.1.1:443.
                     // The target is never actually dialed: dummy TUIC server
                     // is local and deliberately unavailable.
                     Socket().use { socket ->
@@ -167,34 +164,22 @@ class DualCoreNativeSmokeTest {
                         socket.connect(InetSocketAddress("127.0.0.1", port), 1000)
                         val output = socket.getOutputStream()
                         val input = socket.getInputStream()
-                        output.write(byteArrayOf(5, 1, 2))
-                        output.flush()
-                        assertTrue("SOCKS5 must require session authentication", input.read() == 5 && input.read() == 2)
-                        val username = "phantom".toByteArray()
-                        val password = bridge.socksPassword.toByteArray()
-                        output.write(byteArrayOf(1, username.size.toByte()))
-                        output.write(username)
-                        output.write(password.size)
-                        output.write(password)
-                        output.flush()
-                        assertTrue("Session authentication failed", input.read() == 1 && input.read() == 0)
-                        output.write(byteArrayOf(
-                            5, 1, 0, 1, 1, 1, 1, 1, 1, -69
-                        ))
+                        output.write(AeadBridgeFixture.tcp(bridge.bridgePassword, 443,
+                            byteArrayOf(1, 1, 1, 1), "owner-probe".toByteArray()))
                         output.flush()
                         // The remote TUIC endpoint is intentionally absent.
                         // A read timeout or negative response is expected.
                         runCatching { input.read() }
                     }
                     Thread.sleep(350)
-                    val result = LocalSocks5Probe.check(port, bridge.socksPassword)
+                    val result = LocalBridgeProbe.check(port)
                     assertTrue(
-                        "Native Go worker crashed after SOCKS5 CONNECT " +
+                        "Native Go worker crashed after AEAD CONNECT " +
                             "session=$session request=$request; ${result.reason}",
                         result.ready
                     )
                     assertTrue(
-                        "Worker PID died after SOCKS5 CONNECT " +
+                        "Worker PID died after AEAD CONNECT " +
                             "session=$session request=$request",
                         workerAliveForTest(pid)
                     )
@@ -252,8 +237,8 @@ class DualCoreNativeSmokeTest {
             peer.send(Message.obtain(null, action).apply {
                 data = Bundle().apply {
                     putString(SingBoxWorkerService.KEY_SESSION, session)
-                    putString(SingBoxWorkerService.KEY_SOCKS_PASSWORD, password)
-                    linkOrNull?.let { putString(SingBoxWorkerService.KEY_PROFILE, it) }
+                    putString(SingBoxWorkerService.KEY_BRIDGE_PASSWORD, password)
+                    linkOrNull?.let { putString(SingBoxWorkerService.KEY_PROFILE_REF, VpnProfileSnapshotStore.save(context, it)) }
                 }
                 replyTo = receiver
             })
@@ -267,7 +252,7 @@ class DualCoreNativeSmokeTest {
             connection = firstConnection
             val (started, port) = send(first, SingBoxWorkerService.MSG_START, link)
             assertTrue("First native worker did not start", started == SingBoxWorkerService.MSG_STARTED)
-            assertTrue("Initial local SOCKS5 absent", LocalSocks5Probe.check(port, password).ready)
+            assertTrue("Initial local AEAD absent", LocalBridgeProbe.check(port).ready)
             context.unbindService(firstConnection)
             connection = null
             Thread.sleep(1000)
@@ -277,10 +262,10 @@ class DualCoreNativeSmokeTest {
             val (pong, state) = send(second, SingBoxWorkerService.MSG_PING)
             assertTrue("Rebound worker did not answer PING", pong == SingBoxWorkerService.MSG_PONG)
             assertTrue("Native core was stopped on temporary unbind", state == 1)
-            assertTrue("SOCKS5 died on temporary unbind", LocalSocks5Probe.check(port, password).ready)
+            assertTrue("AEAD died on temporary unbind", LocalBridgeProbe.check(port).ready)
             second.send(Message.obtain(null, SingBoxWorkerService.MSG_STOP).apply {
                 data = Bundle().apply { putString(SingBoxWorkerService.KEY_SESSION, session)
-                    putString(SingBoxWorkerService.KEY_SOCKS_PASSWORD, password) }
+                    putString(SingBoxWorkerService.KEY_BRIDGE_PASSWORD, password) }
             })
         } finally {
             connection?.let { runCatching { context.unbindService(it) } }
@@ -303,7 +288,7 @@ class DualCoreNativeSmokeTest {
             // :singbox process. Its late STOP must not terminate this session.
             first.stop()
             assertTrue("Stale STOP killed the replacement worker",
-                LocalSocks5Probe.check(secondPort, second.socksPassword).ready)
+                LocalBridgeProbe.check(secondPort).ready)
             assertTrue("Replacement worker lost its session",
                 second.workerStatus().contains("движок запущен"))
         } finally {
@@ -314,7 +299,7 @@ class DualCoreNativeSmokeTest {
 
 
     /**
-     * A hard :singbox process crash must not require replacing Xray's SOCKS
+     * A hard :singbox process crash must not require replacing Xray's AEAD
      * destination. Real native libbox must rebind the exact old port in a
      * fresh PID; otherwise the live Android TUN would stay black-holed.
      */
@@ -328,7 +313,7 @@ class DualCoreNativeSmokeTest {
         try {
             pinnedPort = first.start(link)
             oldPid = first.workerPid
-            assertTrue("First SOCKS listener missing", LocalSocks5Probe.check(pinnedPort, first.socksPassword).ready)
+            assertTrue("First AEAD listener missing", LocalBridgeProbe.check(pinnedPort).ready)
             Process.killProcess(oldPid)
             repeat(50) {
                 if (workerAliveForTest(oldPid)) Thread.sleep(50)
@@ -338,16 +323,16 @@ class DualCoreNativeSmokeTest {
             first.stop()
         }
 
-        val second = SingBoxBridge(context, socksPassword = first.socksPassword)
+        val second = SingBoxBridge(context, bridgePassword = first.bridgePassword)
         try {
-            val recoveredPort = second.start(link, requestedSocksPort = pinnedPort)
-            assertTrue("Xray SOCKS destination changed after restart",
+            val recoveredPort = second.start(link, requestedBridgePort = pinnedPort)
+            assertTrue("Xray AEAD destination changed after restart",
                 recoveredPort == pinnedPort)
             assertTrue("New Go runtime must have a different PID",
                 second.workerPid != oldPid)
             repeat(4) {
-                assertTrue("Recovered SOCKS listener failed negotiation",
-                    LocalSocks5Probe.check(recoveredPort, second.socksPassword).ready)
+                assertTrue("Recovered AEAD listener not reachable",
+                    LocalBridgeProbe.check(recoveredPort).ready)
             }
         } finally {
             second.stop()
@@ -409,7 +394,7 @@ class DualCoreNativeSmokeTest {
                 recoveredPid > 0 && recoveredPid != pid)
             assertEquals("Recovery destroyed/re-established the Android TUN",
                 initial.connectedSince, recovered?.connectedSince)
-            assertEquals("Recovered SOCKS did not restore verified HTTPS",
+            assertEquals("Recovered AEAD did not restore verified HTTPS",
                 PhantomVpnService.STATUS_CONNECTED, recovered?.status)
             // Regression: an invalid replacement profile must not kill an
             // already verified Xray TUN or the newly recovered Go worker.

@@ -30,6 +30,8 @@
     <application
         android:networkSecurityConfig="@xml/phantom_loopback_network"
         android:allowBackup="false"
+        android:fullBackupContent="@xml/phantom_backup_rules"
+        android:dataExtractionRules="@xml/phantom_data_extraction_rules"
         android:banner="@drawable/tv_banner"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
@@ -134,6 +136,10 @@
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="vpn_tunnel" />
         </service>
         <!-- A separate OS process is mandatory: Xray and sing-box have independent Go runtimes. -->
+        <service
+            android:name=".service.XrayWorkerService"
+            android:process=":xray"
+            android:exported="false" />
         <service
             android:name=".service.SingBoxWorkerService"
             android:process=":singbox"

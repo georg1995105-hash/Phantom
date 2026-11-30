@@ -237,6 +237,9 @@ jobs:
           target: default
           arch: x86_64
           profile: pixel_6
+          # Real signed baseline/delta fixtures share the disposable data disk
+          # with the native instrumentation app and in-place upgrade scenario.
+          disk-size: 6144M
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back imagefile:${{ runner.temp }}/phantom-subscription.png
           pre-emulator-launch-script: bash scripts/ci_qr_camera.sh
           disable-animations: true
@@ -337,6 +340,14 @@ jobs:
         with:
           name: android-theme-screen-proof
           path: theme-screens/
+          retention-days: 7
+
+      - name: Upload actual APK delta measurements
+        if: ${{ !cancelled() && hashFiles('ota-evidence/*') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: android-ota-artifact-proof
+          path: ota-evidence/
           retention-days: 7
 
       - name: Upload actual Android TV screenshots

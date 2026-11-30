@@ -4,7 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
-/** Real sing-box SOCKS5 → TUIC / AnyTLS bridge behind Android's existing Xray TUN. */
+/** AEAD-protected local TCP/UDP → TUIC / AnyTLS bridge behind Android's Xray TUN. */
 object SingBoxBridgeConfig {
     val schemes = setOf("tuic", "anytls")
 
@@ -14,7 +14,7 @@ object SingBoxBridgeConfig {
     fun fromShareLink(
         raw: String, localPort: Int, resolvedServerIp: String? = null, probePassword: String? = null,
         autoDetectInterface: Boolean = true,
-        socksPassword: String? = null,
+        bridgePassword: String? = null,
     ): String {
         require(localPort in 1024..65535) { "Неверный локальный порт" }
         val uri = ShareLinkCodec.endpointUri(raw)
@@ -84,15 +84,17 @@ object SingBoxBridgeConfig {
         }
 
         val inbound = JSONObject()
-            .put("type", if (probePassword == null) "socks" else "http")
-            .put("tag", if (probePassword == null) "local-socks" else "latency")
+            .put("type", if (probePassword == null) "shadowsocks" else "http")
+            .put("tag", if (probePassword == null) "local-aead" else "latency")
             .put("listen", "127.0.0.1")
             .put("listen_port", localPort)
-        val inboundPassword = probePassword ?: socksPassword
-        if (inboundPassword != null) {
-            require(inboundPassword.isNotBlank()) { "Нет ключа локального моста" }
+        if (probePassword != null) {
+            require(probePassword.isNotBlank()) { "Нет ключа проверки" }
             inbound.put("users", JSONArray().put(JSONObject()
-                .put("username", "phantom").put("password", inboundPassword)))
+                .put("username", "phantom").put("password", probePassword)))
+        } else {
+            require(!bridgePassword.isNullOrBlank()) { "Нет ключа локального моста" }
+            inbound.put("method", "aes-128-gcm").put("password", bridgePassword)
         }
         return JSONObject()
             .put("log", JSONObject().put("level", "warn"))

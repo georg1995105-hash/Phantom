@@ -108,7 +108,7 @@ class SubscriptionStore(context: Context) {
         }
     }
 
-    /** Restore settings and subscriptions transactionally; recovery never deletes keys. */
+    /** Roll back reported settings/write failures; recovery never deletes existing keys. */
     internal fun restoreBackup(incoming: JSONArray, deviceId: String?,
         recoverUnreadableStore: Boolean = false,
         saveSettings: () -> Unit): List<Subscription> = synchronized(lock) {
@@ -122,11 +122,12 @@ class SubscriptionStore(context: Context) {
         }
         val merged = PhantomBackup.merge(JSONArray(current.map(::toJson)), incoming)
         val decoded = decode(merged.toString())
-        // New encryption must work before anything is moved. Existing Keystore
-        // entries are reused, never deleted/reset after a transient exception.
-        val encrypted = cipher.encrypt(merged.toString())
-        check(decode(encrypted) == decoded) { "Не удалось проверить восстановленную копию" }
+        // Preserve the exact old bytes before the user-selected recovery creates
+        // a separate key. No existing alias is deleted or reset.
         if (unreadable) quarantine(before)
+        val encrypted = if (unreadable) cipher.encryptForRecovery(merged.toString())
+            else cipher.encrypt(merged.toString())
+        check(decode(encrypted) == decoded) { "Не удалось проверить восстановленную копию" }
         val values = mutableMapOf<String, String?>(CURRENT to encrypted)
         if (!unreadable && before[CURRENT] != null) {
             values[PREVIOUS] = cipher.encrypt(JSONArray(current.map(::toJson)).toString())

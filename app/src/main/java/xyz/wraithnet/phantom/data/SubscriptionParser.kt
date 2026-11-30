@@ -29,12 +29,15 @@ object SubscriptionParser {
         )
     }
 
-    private fun parseLinks(input: String): List<ServerProfile> = input
-        .lineSequence()
-        .map { it.trim() }
-        .filter { it.isNotEmpty() }
-        .mapIndexedNotNull { index, line -> parseLink(line, index) }
-        .toList()
+    private fun parseLinks(input: String): List<ServerProfile> = buildList {
+        input.lineSequence().map(String::trim).filter(String::isNotEmpty)
+            .forEachIndexed { index, line ->
+                parseLink(line, index)?.let {
+                    require(size < 5000) { "В одной подписке поддерживается не более 5000 серверов" }
+                    add(it)
+                }
+            }
+    }
 
     private fun parseLink(line: String, index: Int): ServerProfile? {
         val scheme = line.substringBefore(":", "").lowercase()
@@ -44,7 +47,7 @@ object SubscriptionParser {
         // Do not display broken TUIC/AnyTLS links as usable servers.
         // Import succeeds only when credentials and address can become a real outbound.
         if (scheme in SingBoxBridgeConfig.schemes &&
-            runCatching { SingBoxBridgeConfig.fromShareLink(line, 39051) }.isFailure
+            runCatching { SingBoxBridgeConfig.fromShareLink(line, 39051, bridgePassword = "validation-only") }.isFailure
         ) return null
         val uri = runCatching { ShareLinkCodec.endpointUri(line) }.getOrNull()
         val fragment = ShareLinkCodec.fragment(line)
@@ -52,6 +55,7 @@ object SubscriptionParser {
         val vmess = if (scheme == "vmess") runCatching { ShareLinkCodec.vmess(line) }.getOrNull() else null
         val host = ss?.host ?: vmess?.optString("add") ?: uri?.host.orEmpty()
         val name = fragment?.takeIf(String::isNotBlank) ?: vmess?.optString("ps")?.takeIf(String::isNotBlank)
+        require(name == null || name.length <= 4096) { "Название сервера слишком длинное" }
         return ServerProfile(
             id = "$scheme-$index-${line.hashCode()}",
             name = name ?: host.ifBlank { "Сервер ${index + 1}" },
@@ -64,6 +68,7 @@ object SubscriptionParser {
     }
 
     private fun parseJsonArray(array: JSONArray): List<ServerProfile> = buildList {
+        require(array.length() <= 5000) { "В одной подписке поддерживается не более 5000 серверов" }
         for (index in 0 until array.length()) {
             val value = array.opt(index)
             when (value) {
@@ -85,6 +90,7 @@ object SubscriptionParser {
             .ifBlank { config.optString("name") }
             .ifBlank { config.optString("tag") }
             .ifBlank { "Сервер ${index + 1}" }
+        require(remark.length <= 4096) { "Название сервера слишком длинное" }
         val outbound = config.optJSONArray("outbounds")?.optJSONObject(0) ?: config
         val type = if (config.has("outbounds")) "xray" else outbound.optString("protocol").ifBlank { outbound.optString("type", "xray") }
         val address = outbound.optString("address").ifBlank { outbound.optString("server") }

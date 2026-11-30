@@ -21,7 +21,7 @@ import xyz.wraithnet.phantom.data.SingBoxBridgeConfig
 
 /**
  * Runs ONLY in :singbox Android process, never in Xray VPN process.
- * Xray still owns the single Android TUN; a local SOCKS proxy bridges TCP/UDP.
+ * Xray still owns the single Android TUN; an authenticated local AEAD bridge forwards TCP/UDP.
  * JNI packages remain isolated at build time to prevent duplicate Dex classes.
  *
  * Never prints raw profiles: the share link includes authentication credentials.
@@ -153,30 +153,30 @@ internal class SingBoxNativeBackend(
         raw: String,
         probePassword: String? = null,
         pinned: android.net.Network? = null,
-        requestedSocksPort: Int? = null,
-        socksPassword: String? = null,
+        requestedBridgePort: Int? = null,
+        bridgePassword: String? = null,
     ): Int {
         check(server == null) { "sing-box уже запущен" }
         initialize(context, dataDirectory)
-        // Never announce a usable SOCKS listener with an empty physical network table.
+        // Never announce a usable AEAD listener with an empty physical network table.
         val available = networkEnvironment.getInterfaces()
         val hasNext = available.javaClass.methods.first {
             it.name.equals("hasNext", ignoreCase = true)
         }.invoke(available) as Boolean
         check(hasNext) { "Android не обнаружил физическую сеть для TUIC/AnyTLS" }
-        // Recovery reclaims the exact SOCKS port already held by Xray.
+        // Recovery reclaims the exact bridge port already held by Xray.
         // If it cannot be bound, fail closed instead of changing the route.
-        val port = if (requestedSocksPort == null) {
+        val port = if (requestedBridgePort == null) {
             ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
         } else {
-            require(requestedSocksPort in 1024..65535) { "Неверный порт восстановления sing-box" }
-            ServerSocket(requestedSocksPort, 1, InetAddress.getByName("127.0.0.1")).use {
+            require(requestedBridgePort in 1024..65535) { "Неверный порт восстановления sing-box" }
+            ServerSocket(requestedBridgePort, 1, InetAddress.getByName("127.0.0.1")).use {
                 it.localPort
             }
         }
         pinnedDnsNetwork = pinned
         val config = SingBoxBridgeConfig.fromShareLink(raw, port, probePassword = probePassword,
-            autoDetectInterface = protectSocket != null, socksPassword = socksPassword)
+            autoDetectInterface = protectSocket != null, bridgePassword = bridgePassword)
         val current = CommandServer(callbacks(), platform())
         try {
             current.start()

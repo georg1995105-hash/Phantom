@@ -30,9 +30,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import libv2ray.CoreCallbackHandler
-import libv2ray.CoreController
-import libv2ray.Libv2ray
 import xyz.wraithnet.phantom.data.ActiveVpnSubscriptionProxy
 import xyz.wraithnet.phantom.data.AppRouting
 import xyz.wraithnet.phantom.data.FragmentationOptions
@@ -45,6 +42,7 @@ import xyz.wraithnet.phantom.data.XrayConfigBuilder
 import xyz.wraithnet.phantom.data.VpnProfilePreflight
 import xyz.wraithnet.phantom.R
 import xyz.wraithnet.phantom.MainActivity
+import xyz.wraithnet.phantom.BuildConfig
 
 class PhantomVpnService : VpnService() {
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -81,7 +79,11 @@ class PhantomVpnService : VpnService() {
         AppRouting.apply(this, builder, settings.routeMode, settings.applications)
         return builder.establish()
     }
-    private var controller: CoreController? = null
+    private var controller: XrayBridge? = null
+    @Volatile private var startupXray: XrayBridge? = null
+    private var xraySession: Any? = null
+    private var xrayCrashAttempts = 0
+    private var xrayHealthySince = 0L
     private var singBoxBridge: SingBoxBridge? = null
     @Volatile private var startupBridge: SingBoxBridge? = null
     private var singBoxPassword: String? = null
@@ -229,6 +231,7 @@ class PhantomVpnService : VpnService() {
                 val epoch = commandEpoch.incrementAndGet()
                 requested = false
                 startupBridge?.cancelStartup()
+                startupXray?.cancelStartup()
                 handoverJob?.cancel()
                 ioScope.launch {
                     settingsReady.await()
@@ -255,10 +258,12 @@ class PhantomVpnService : VpnService() {
             ACTION_RELOAD -> {
                 val epoch = commandEpoch.incrementAndGet()
                 startupBridge?.cancelStartup()
+                startupXray?.cancelStartup()
                 ioScope.launch { settingsReady.await(); mutex.withLock {
                     if (epoch == commandEpoch.get()) {
                         reconcileAttempts = 0
-                        startLocked(lastProfile, epoch)
+                        xrayCrashAttempts = 0
+                        startLocked(pendingRaw.ifBlank { lastProfile }, epoch)
                     }
                 } }
             }
@@ -269,8 +274,11 @@ class PhantomVpnService : VpnService() {
                 val reference = intent.getStringExtra(EXTRA_PROFILE_REF)
                 // Legacy small commands are accepted for existing internal callers/tests.
                 val legacy = intent.getStringExtra(EXTRA_PROFILE).orEmpty()
+                val testDelayMs = if (BuildConfig.DEBUG) intent.getLongExtra(EXTRA_TEST_XRAY_START_DELAY_MS, 0L)
+                    .coerceIn(0L, 60_000L) else 0L
                 val epoch = commandEpoch.incrementAndGet()
                 startupBridge?.cancelStartup()
+                startupXray?.cancelStartup()
                 requested = true
                 ioScope.launch {
                     settingsReady.await()
@@ -286,7 +294,8 @@ class PhantomVpnService : VpnService() {
                         }
                         persist(requested = true)
                         reconcileAttempts = 0
-                        startLocked(profile.getOrThrow(), epoch)
+                        xrayCrashAttempts = 0
+                        startLocked(profile.getOrThrow(), epoch, testDelayMs)
                     }
                 }
             }
@@ -327,7 +336,7 @@ class PhantomVpnService : VpnService() {
         return if (intent?.action == ACTION_STOP) START_NOT_STICKY else START_STICKY
     }
 
-    private fun startLocked(raw: String, command: Long? = null) {
+    private fun startLocked(raw: String, command: Long? = null, testDelayMs: Long = 0L) {
         fun commandCurrent() = !destroyed && !revokedByAndroid &&
             (command == null || command == commandEpoch.get())
         if (!commandCurrent()) return
@@ -396,15 +405,16 @@ class PhantomVpnService : VpnService() {
         pendingRaw = raw
         lastPhysicalRoute = runCatching { physicalRoute() }.getOrNull()
         val previousClosed = stopLocked(false, preserveBlocking = true)
+        sessionServerName = VpnServerLabel.fromRaw(raw)
+        sessionShortName = VpnServerLabel.short(sessionServerName)
         if (blockingInterface != null)
             setState(STATUS_DEGRADED, "Переключение сервера: трафик временно заблокирован")
         else setState(STATUS_STARTING)
-        sessionServerName = VpnServerLabel.fromRaw(raw)
-        sessionShortName = VpnServerLabel.short(sessionServerName)
+        updateNotification(if (blockingInterface != null) "VPN · переключение" else "VPN · подключение")
         try {
             check(commandCurrent()) { "Подключение отменено" }
             check(previousClosed) {
-                "Старое ядро sing-box не завершилось. Подключение остановлено во избежание сбоя"
+                "Предыдущее ядро VPN не завершилось. Подключение остановлено во избежание сбоя"
             }
             val scheme = prepared.scheme
             val dns = settings.dns
@@ -418,7 +428,7 @@ class PhantomVpnService : VpnService() {
                     onSingBoxUnexpectedExit(session)
                 }
                 singBoxBridge = engine
-                // Validate only local SOCKS readiness before Android TUN exists.
+                // Validate only local AEAD readiness before Android TUN exists.
                 // The first outbound TUIC/AnyTLS dial must happen after the VPN
                 // interface and native Xray routing are established.
                 startupBridge = engine
@@ -428,8 +438,8 @@ class PhantomVpnService : VpnService() {
                 } finally { if (startupBridge === engine) startupBridge = null }
                 check(commandCurrent()) { "Подключение отменено" }
                 singBoxPort = socksPort
-                singBoxPassword = engine.socksPassword
-                XrayConfigBuilder.buildSocksBridge(socksPort, engine.socksPassword)
+                singBoxPassword = engine.bridgePassword
+                XrayConfigBuilder.buildEncryptedBridge(socksPort, engine.bridgePassword)
             } else {
                 checkNotNull(prepared.xrayConfig)
             }
@@ -445,9 +455,9 @@ class PhantomVpnService : VpnService() {
             vpnInterface = tun
 
             check(commandCurrent()) { "Подключение отменено" }
-            XrayEnvironment.initialize(applicationContext)
-            check(commandCurrent()) { "Подключение отменено" }
-            val active = Libv2ray.newCoreController(callback)
+            val xrayOwner = Any()
+            val active = XrayBridge(this) { onXrayUnexpectedExit(xrayOwner) }
+            xraySession = xrayOwner
             controller = active
             // Provide an authenticated loopback HTTP inbound on every transport,
             // including TUIC/AnyTLS. Phantom's UID remains outside Android's TUN;
@@ -460,7 +470,11 @@ class PhantomVpnService : VpnService() {
                 XrayConfigBuilder.withConnectivityCheck(providerDns ?: config, subscriptionProxyPort, password),
                 egressPort, password)
             check(commandCurrent()) { "Подключение отменено" }
-            active.startLoop(runningConfig, tun.fd)
+            startupXray = active
+            try {
+                if (!commandCurrent()) active.cancelStartup()
+                active.start(runningConfig, tun, testDelayMs)
+            } finally { if (startupXray === active) startupXray = null }
 
             // HTTPS verification must not hold the VPN lifecycle mutex. The
             // TUN and native core are already installed; verification below
@@ -491,7 +505,7 @@ class PhantomVpnService : VpnService() {
             VpnRuntimeBridge.publish(state, connectedSince, lastStatusError,
                 serverName = sessionServerName, shortServerName = sessionShortName)
         } catch (e: Exception) {
-            if (!revokedByAndroid && vpnInterface != null && blockingInterface != null) {
+            if (!revokedByAndroid && !destroyed && requested && vpnInterface != null) {
                 // A native failure after the new establish() deactivates the
                 // prior blocker. Re-establish one BEFORE closing the new TUN.
                 val fresh = runCatching { establishBlockingTun(settings) }.getOrNull()
@@ -531,6 +545,35 @@ class PhantomVpnService : VpnService() {
         } else if (state == STATUS_DEGRADED &&
             runCatching { physicalRoute() }.getOrNull() != null) {
             verifyCurrentTunnel()
+        }
+    }
+
+    /** A crashed Xray loses only its FD duplicate; retain the coordinator's TUN as a blocker. */
+    private fun onXrayUnexpectedExit(owner: Any) {
+        ioScope.launch {
+            mutex.withLock {
+                if (destroyed || revokedByAndroid || xraySession !== owner) return@withLock
+                xraySession = null
+                val old = controller
+                controller = null
+                verificationSession = null
+                verificationJob?.cancel()
+                ActiveVpnSubscriptionProxy.clear()
+                xrayCrashAttempts = SingBoxRecoveryPolicy.attemptsAfterHealthyPeriod(
+                    xrayCrashAttempts, xrayHealthySince, SystemClock.elapsedRealtime()) + 1
+                xrayHealthySince = 0L
+                running = false
+                connectedSince = 0L
+                vpnInterface?.let { tun ->
+                    runCatching { blockingInterface?.close() }
+                    blockingInterface = tun
+                    vpnInterface = null
+                }
+                runCatching { old?.stop() }
+                setState(STATUS_DEGRADED, "Xray завершился; трафик заблокирован")
+                updateNotification("VPN · восстановление")
+                scheduleReconciliation()
+            }
         }
     }
 
@@ -597,7 +640,7 @@ class PhantomVpnService : VpnService() {
 
     /**
      * Bounded recovery on a fresh :singbox Go process and EXACTLY the old
-     * local SOCKS port. Never destroys Xray or TUN. An explicit command
+     * local AEAD port. Never destroys Xray or TUN. An explicit command
      * invalidates the epoch and cancels all pending attempts.
      */
     private suspend fun recoverSingBox(epoch: Long) {
@@ -613,7 +656,7 @@ class PhantomVpnService : VpnService() {
                 val pinnedPort = checkNotNull(singBoxPinnedPort)
                 val session = Any()
                 val bridge = SingBoxBridge(this@PhantomVpnService,
-                    socksPassword = checkNotNull(singBoxPassword)) {
+                    bridgePassword = checkNotNull(singBoxPassword)) {
                     onSingBoxUnexpectedExit(session)
                 }
                 singBoxSession = session
@@ -668,7 +711,14 @@ class PhantomVpnService : VpnService() {
         if (destroyed || revokedByAndroid || !requested || reconcileJob?.isActive == true ||
             runCatching { physicalRoute() }.getOrNull() == null) return
         val epoch = commandEpoch.get()
-        val wait = VpnReconnectPolicy.delayMs(reconcileAttempts, epoch) ?: return
+        val wait = if (xrayCrashAttempts >= SingBoxRecoveryPolicy.MAX_ATTEMPTS) null
+            else VpnReconnectPolicy.delayMs(reconcileAttempts, epoch)
+        if (wait == null) {
+            setState(if (running || blockingInterface != null) STATUS_DEGRADED else STATUS_ERROR,
+                "Автоматические попытки завершены. Нажмите «Повторить» в уведомлении VPN.")
+            updateNotification("VPN · требуется повторное подключение")
+            return
+        }
         reconcileAttempts++
         reconcileJob = ioScope.launch {
             delay(wait)
@@ -750,8 +800,8 @@ class PhantomVpnService : VpnService() {
             val diagnosis = if (verified) "" else if (singBoxPort != null) {
                 // Native worker health is a separate signal. Avoid another
                 // long external probe on the startup critical path.
-                val local = LocalSocks5Probe.check(singBoxPort, singBoxPassword)
-                if (!local.ready) "Локальный SOCKS5 sing-box недоступен: " +
+                val local = LocalBridgeProbe.check(singBoxPort)
+                if (!local.ready) "Локальный мост sing-box недоступен: " +
                     (local.reason ?: "не отвечает")
                 else "TUIC/AnyTLS и Xray запущены, но HTTPS через VPN не подтвердился " +
                     "($checked проверок; $failure)"
@@ -768,11 +818,13 @@ class PhantomVpnService : VpnService() {
                 setState(VpnTunnelHealth.afterHttpsProbes(verified), diagnosis)
                 if (verified) {
                     if (workerHealthySince == 0L) workerHealthySince = SystemClock.elapsedRealtime()
+                    if (xrayHealthySince == 0L) xrayHealthySince = SystemClock.elapsedRealtime()
                     reconcileAttempts = 0
                     reconcileJob?.cancel()
                     reconcileJob = null
-                } else scheduleReconciliation()
+                }
                 updateNotification(if (verified) "VPN подключён" else "VPN · связь не подтверждена")
+                if (!verified) scheduleReconciliation()
             }
         }
     }
@@ -791,6 +843,7 @@ class PhantomVpnService : VpnService() {
         singBoxPinnedPort = null
         singBoxPassword = null
         workerHealthySince = 0L
+        xrayHealthySince = 0L
         sessionServerName = ""
         sessionShortName = ""
         verificationSession = null
@@ -806,7 +859,8 @@ class PhantomVpnService : VpnService() {
         val previousBridge = singBoxBridge
         singBoxBridge = null
         val workerStopped = runCatching { previousBridge?.stop() }.isSuccess
-        runCatching { controller?.stopLoop() }
+        xraySession = null
+        val xrayStopped = runCatching { controller?.stop() }.isSuccess
         controller = null
         runCatching { vpnInterface?.close() }
         vpnInterface = null
@@ -820,7 +874,7 @@ class PhantomVpnService : VpnService() {
             setState(STATUS_DISCONNECTED)
             updateNotification("VPN отключён")
         }
-        return workerStopped
+        return workerStopped && xrayStopped
     }
 
     /** Only the running Xray core is queried; no root access, server API or device-wide counters. */
@@ -830,13 +884,11 @@ class PhantomVpnService : VpnService() {
             var lastAt = SystemClock.elapsedRealtime()
             while (isActive) {
                 delay(1500L)
+                val worker = mutex.withLock { if (running) controller else null } ?: continue
+                val delta = worker.traffic()
                 mutex.withLock {
-                    if (!running) return@withLock
-                    val report = runCatching {
-                        controller?.queryAllOutboundTrafficStats()
-                    }.getOrNull()
+                    if (!running || controller !== worker) return@withLock
                     val now = SystemClock.elapsedRealtime()
-                    val delta = report?.let(TrafficRates::bytesFromReport)
                     sessionBytes = delta?.let { sessionBytes?.plus(it) }
                     val rate = delta?.rate(now - lastAt)
                     lastAt = now
@@ -865,15 +917,6 @@ class PhantomVpnService : VpnService() {
     private fun releaseWakeLock() {
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
-    }
-
-    private val callback = object : CoreCallbackHandler {
-        override fun startup(): Long = 0
-        override fun shutdown(): Long = 0
-        override fun onEmitStatus(code: Long, message: String): Long {
-            // The synchronous start/verification path determines actual UI state.
-            return 0
-        }
     }
 
     private fun setState(next: String, error: String = "") {
@@ -935,6 +978,14 @@ class PhantomVpnService : VpnService() {
                 R.drawable.ic_stat_phantom, "Отключить", stop
             ).build())
         }
+        if (requested && state != STATUS_CONNECTED && (reconcileAttempts >= VpnReconnectPolicy.maxAttempts ||
+                xrayCrashAttempts >= SingBoxRecoveryPolicy.MAX_ATTEMPTS ||
+                singBoxRecoveryAttempts >= SingBoxRecoveryPolicy.MAX_ATTEMPTS)) {
+            val retry = PendingIntent.getService(this, 12,
+                Intent(this, PhantomVpnService::class.java).setAction(ACTION_RELOAD),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            builder.addAction(Notification.Action.Builder(R.drawable.ic_stat_phantom, "Повторить", retry).build())
+        }
         return builder.build()
     }
 
@@ -949,6 +1000,7 @@ class PhantomVpnService : VpnService() {
         requested = false
         commandEpoch.incrementAndGet()
         startupBridge?.cancelStartup()
+        startupXray?.cancelStartup()
         verificationSession = null
         verificationJob?.cancel()
         singBoxRecoveryJob?.cancel()
@@ -972,6 +1024,7 @@ class PhantomVpnService : VpnService() {
         destroyed = true
         commandEpoch.incrementAndGet()
         startupBridge?.cancelStartup()
+        startupXray?.cancelStartup()
         ioScope.cancel()
         verificationSession = null
         if (liveService === this) {
@@ -1021,6 +1074,8 @@ class PhantomVpnService : VpnService() {
         const val EXTRA_CONNECTED_SINCE = "connected_since_elapsed"
         const val EXTRA_PROFILE = "profile"
         const val EXTRA_PROFILE_REF = "profile_ref"
+        // Debug-only fault injection; release builds ignore this field completely.
+        const val EXTRA_TEST_XRAY_START_DELAY_MS = "test_xray_start_delay_ms"
         const val EXTRA_SERVER_NAME = "active_server_name"
         const val EXTRA_PROFILE_DIGEST = "active_profile_digest"
         const val EXTRA_STATUS = "status"

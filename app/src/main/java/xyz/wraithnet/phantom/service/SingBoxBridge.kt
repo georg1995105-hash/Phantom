@@ -31,7 +31,8 @@ import java.util.UUID
  */
 internal class SingBoxBridge(
     private val context: Context,
-    val socksPassword: String = UUID.randomUUID().toString(),
+    val bridgePassword: String = java.util.Base64.getEncoder().encodeToString(
+        ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }),
     private val onUnexpectedExit: () -> Unit = {},
 ) {
     private val sessionId = UUID.randomUUID().toString()
@@ -59,7 +60,7 @@ internal class SingBoxBridge(
 
     private fun requireCurrent() { check(!cancelled && !stopping) { "Запуск sing-box отменён" } }
 
-    fun start(raw: String, requestedSocksPort: Int? = null): Int {
+    fun start(raw: String, requestedBridgePort: Int? = null): Int {
         check(Looper.myLooper() != Looper.getMainLooper()) {
             "Нельзя запускать sing-box с главного потока Android"
         }
@@ -140,10 +141,10 @@ internal class SingBoxBridge(
             })
             val command = Message.obtain(null, SingBoxWorkerService.MSG_START)
             command.data = android.os.Bundle().apply {
-                putString(SingBoxWorkerService.KEY_PROFILE, raw)
+                putString(SingBoxWorkerService.KEY_PROFILE_REF, VpnProfileSnapshotStore.save(context, raw))
                 putString(SingBoxWorkerService.KEY_SESSION, sessionId)
-                putString(SingBoxWorkerService.KEY_SOCKS_PASSWORD, socksPassword)
-                requestedSocksPort?.let { putInt(SingBoxWorkerService.KEY_SOCKS_PORT, it) }
+                putString(SingBoxWorkerService.KEY_BRIDGE_PASSWORD, bridgePassword)
+                requestedBridgePort?.let { putInt(SingBoxWorkerService.KEY_BRIDGE_PORT, it) }
             }
             command.replyTo = receiver
             binder.send(command)
@@ -154,21 +155,13 @@ internal class SingBoxBridge(
                 "sing-box не изолирован от процесса Xray"
             }
             val actualPort = port.get()
-            check(actualPort in 1024..65535) { "Движок sing-box не вернул SOCKS-порт" }
-            // Only a real SOCKS5 negotiation proves that the inbound is usable.
-            // A TCP-only probe can succeed before the handler has stopped/crashed.
-            var probe = LocalSocks5Probe.Result(false, "не проверен")
-            var successfulHandshakes = 0
-            repeat(6) {
-                if (successfulHandshakes < 3) {
-                    requireCurrent()
-                    probe = LocalSocks5Probe.check(actualPort, socksPassword)
-                    successfulHandshakes = if (probe.ready) successfulHandshakes + 1 else 0
-                    if (successfulHandshakes < 3) Thread.sleep(150)
-                }
-            }
-            check(successfulHandshakes >= 3) {
-                "Локальный SOCKS5 sing-box нестабилен: ${probe.reason}"
+            check(actualPort in 1024..65535) { "Движок sing-box не вернул порт моста" }
+            // Native startup completion plus private Binder PING proves the worker is
+            // alive. Listener readiness alone is never reported as VPN Connected;
+            // authenticated Xray -> AEAD -> remote HTTPS verification follows TUN setup.
+            requireCurrent()
+            check(LocalBridgeProbe.check(actualPort).ready && workerStatus().contains("движок запущен")) {
+                "Локальный мост sing-box недоступен"
             }
             return actualPort
         } catch (e: Exception) {
@@ -182,7 +175,7 @@ internal class SingBoxBridge(
     /**
      * Android can kill a child Go process without delivering a Java exception.
      * Ask the OS for the reason of THIS session's worker death rather than
-     * reporting a missing SOCKS listener as a remote TUIC server failure.
+     * reporting a missing bridge listener as a remote TUIC server failure.
      * Only coarse OS reason codes are exposed; crash traces are never copied.
      */
     private fun recentAndroidExit(): String {
@@ -235,7 +228,7 @@ internal class SingBoxBridge(
                 when {
                     replaced -> "Android создал новый процесс sing-box вместо запущенного" +
                         recentAndroidExit()
-                    state.get() == 1 -> "движок запущен, локальный SOCKS5 недоступен"
+                    state.get() == 1 -> "движок запущен"
                     state.get() == 0 -> "движок sing-box остановлен: " +
                         (lastReason.get().ifBlank { "причина не сообщена" }) +
                         recentAndroidExit()

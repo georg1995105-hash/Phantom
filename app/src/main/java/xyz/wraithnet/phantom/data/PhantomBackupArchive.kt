@@ -88,7 +88,7 @@ internal object PhantomBackupArchive {
                 zip.closeEntry()
                 return text
             }
-            val manifest = JSONObject(readEntry(MANIFEST, 16 * 1024 * 1024))
+            val manifest = JSONObject(readEntry(MANIFEST, PhantomBackup.MAX_SIZE))
             require(manifest.optString("format") == FORMAT && manifest.optInt("version") == 1 &&
                 manifest.optInt("backupVersion") == 2) { "Несовместимая версия архива" }
             val count = manifest.getInt("count")

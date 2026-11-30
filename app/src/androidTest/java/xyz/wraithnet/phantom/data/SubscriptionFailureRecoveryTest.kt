@@ -86,10 +86,27 @@ class SubscriptionFailureRecoveryTest {
         assertEquals(0x50, archive[0].toInt())
         val snapshot = PhantomBackup.read(ByteArrayInputStream(archive))
         assertEquals(1, snapshot.count)
+        val shortReads = object : java.io.FilterInputStream(ByteArrayInputStream(archive)) {
+            override fun read(bytes: ByteArray, offset: Int, length: Int): Int =
+                super.read(bytes, offset, minOf(1, length))
+        }
+        assertEquals(1, PhantomBackup.read(shortReads).count)
         assertEquals(sample().servers.single().raw,
             snapshot.subscriptions.getJSONObject(0).getJSONArray("servers").getJSONObject(0).getString("raw"))
         val legacy = PhantomBackup.capture(context).toByteArray()
         assertEquals(1, PhantomBackup.read(ByteArrayInputStream(legacy)).count)
+    }
+
+    @Test fun explicitRecoveryKeyKeepsPreviousCiphertextReadable() {
+        val context = context()
+        val cipher = SubscriptionCipher(context)
+        val before = cipher.encrypt("previous-secret")
+        val restored = cipher.encryptForRecovery("restored-secret")
+        assertTrue(restored.startsWith("encrypted:v2:"))
+        val restarted = SubscriptionCipher(context)
+        assertEquals("previous-secret", restarted.decrypt(before))
+        assertEquals("restored-secret", restarted.decrypt(restored))
+        assertEquals("next-secret", restarted.decrypt(restarted.encrypt("next-secret")))
     }
 
     @Test fun androidJsonRejectsDeepInputsBeforeStackOverflow() {

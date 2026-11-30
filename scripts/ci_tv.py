@@ -1,14 +1,18 @@
 """Exercise both native VPN cores on x86 TV and the x86_64 16 KiB image."""
 import json
+import hashlib
+import io
 import os
 import re
 from pathlib import Path
 import shlex
+import secrets
 import subprocess
 from ci_verify_installed_native import install_apk, verify_native
 import sys
 import time
 import xml.etree.ElementTree as ET
+import zipfile
 
 PACKAGE = "xyz.wraithnet.phantom"
 CATEGORY = "android.intent.category.LEANBACK_LAUNCHER"
@@ -42,6 +46,50 @@ def screenshot(name):
         subprocess.run(["adb", "exec-out", "screencap", "-p"],
                        stdout=output, check=True)
     assert Path("tv-screens/" + name + ".png").stat().st_size > 2000
+
+
+def verify_tun_transfer():
+    """A second Android UID reaches an origin routable only behind the XHTTP peer."""
+    payload = secrets.token_bytes(1048576)
+    request = ("POST /VpnTransfer HTTP/1.1\r\nHost: 198.18.0.1:34301\r\n"
+               f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode() + payload
+    started = time.monotonic()
+    response = subprocess.run(
+        ["adb", "shell", "-T", "toybox", "nc", "-w", "5", "-W", "12", "198.18.0.1", "34301"],
+        input=request, capture_output=True, timeout=25)
+    headers, _, body = response.stdout.partition(b"\r\n\r\n")
+    assert (response.returncode == 0 and re.match(rb"HTTP/1\.[01] 200\b", headers) and
+            body == hashlib.sha256(payload).digest() * 32768), (
+        f"TV TUN transfer failed: code={response.returncode}, bytes={len(body)}")
+    print(f"TV signed APK: second UID transferred 1 MiB up/down through TUN and XHTTP in "
+          f"{time.monotonic() - started:.2f}s", flush=True)
+
+
+def verify_public_backup(expected_server_label):
+    """Inspect the actual public ZIP without storing or printing its private records."""
+    saved = [n.get("text", "") for n in nodes() if "Сохранено:" in n.get("text", "")]
+    names = re.findall(r"phantom-backup-[0-9]+\.zip", "\n".join(saved))
+    assert len(names) == 1, "TV did not name a completed public ZIP backup"
+    path = "/sdcard/Download/Phantom/" + names[0]
+    data = subprocess.check_output(["adb", "exec-out", "cat", path])
+    digest = hashlib.sha256(data).hexdigest()
+    assert adb("shell", "sha256sum", path).split()[0] == digest, "Public backup bytes changed while reading"
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        assert archive.testzip() is None, "Public backup failed ZIP CRC verification"
+        manifest = json.loads(archive.read("manifest.json"))
+        assert manifest.get("format") == "phantom-backup-archive" and manifest.get("version") == 1
+        assert manifest.get("backupVersion") == 2
+        count = manifest["count"]
+        assert isinstance(count, int) and count > 0, "Public backup omitted its subscriptions"
+        entries = ["manifest.json"] + [f"subscriptions/{index}.json" for index in range(count)]
+        assert archive.namelist() == entries, "Public backup has missing or unexpected records"
+        records = [json.loads(archive.read(name)) for name in entries[1:]]
+        servers = [server for record in records for server in record.get("servers", [])]
+        assert any(server.get("name") == expected_server_label for server in servers), (
+            "Public backup omitted the selected fixture server")
+    print(f"TV public ZIP backup: path={path}, bytes={len(data)}, subscriptions={count}, "
+          f"servers={len(servers)}, SHA256={digest}", flush=True)
+    return path, data, digest
 
 
 def is_focused(label):
@@ -259,9 +307,10 @@ if not page_size_16k:
     adb("shell", "am", "force-stop", PACKAGE)
     print("Android TV receiver QR, manual subscription URL and no-camera scanner passed", flush=True)
 cases = json.loads(Path("app/src/androidTest/assets/peers.json").read_text())
-for index, (protocol, label) in enumerate((
-    ("hysteria2", "TVCheckXray"), ("tuic", "TVCheckTUIC")
-)):
+protocol_cases = [("hysteria2", "TVCheckXray"), ("tuic", "TVCheckTUIC")]
+if not page_size_16k:
+    protocol_cases.insert(0, ("VLESS-XHTTP", "TVCheckXHTTP"))
+for index, (protocol, label) in enumerate(protocol_cases):
     if index:
         assert "Success" in adb("shell", "pm", "clear", PACKAGE)
     adb("shell", "appops", "set", PACKAGE, "ACTIVATE_VPN", "allow")
@@ -296,6 +345,8 @@ for index, (protocol, label) in enumerate((
         wait_label("Подключено" if page_size_16k else "Отключить VPN")
     except AssertionError as ex:
         raise AssertionError(f"{device} {protocol} tunnel did not connect: {ex}") from ex
+    if protocol == "VLESS-XHTTP":
+        verify_tun_transfer()
     processes = [PACKAGE]
     if protocol == "tuic":
         worker_pid = adb("shell", "pidof", "-s", PACKAGE + ":singbox")
@@ -459,6 +510,7 @@ if not page_size_16k:
     key("DPAD_CENTER")
     wait_contains("Сохранено:")
     screenshot("05-backup-saved")
+    public_backup_path, public_backup_bytes, public_backup_sha = verify_public_backup(label)
     tap("Восстановить из файла")
     wait_label("Восстановить резервную копию?")
     key("BACK")  # cancellation must preserve all existing profiles
@@ -472,4 +524,13 @@ if not page_size_16k:
     tap("Вкладка Главная")
     wait_label("Подключить VPN")
     screenshot("06-home-after-restore")
-    print("Android TV: D-pad TLS and TUIC toggles, backup export/restore, focus, VPN cores, DNS and Back passed")
+    # This is a disposable emulator at the end of all TV acceptance scenarios.
+    # A copy under Android/data would disappear here and cannot count as backup.
+    assert adb("uninstall", PACKAGE) == "Success", "Could not finish disposable TV uninstall check"
+    surviving = subprocess.check_output(["adb", "exec-out", "cat", public_backup_path])
+    assert surviving == public_backup_bytes, "TV backup did not survive uninstall with identical bytes"
+    assert adb("shell", "sha256sum", public_backup_path).split()[0] == public_backup_sha
+    print(f"TV independent backup survived uninstall: path={public_backup_path}, SHA256={public_backup_sha}",
+          flush=True)
+    print("Android TV: D-pad TLS and TUIC toggles, public ZIP backup/restore/uninstall, focus, "
+          "VPN cores, TUN transfer, DNS and Back passed")

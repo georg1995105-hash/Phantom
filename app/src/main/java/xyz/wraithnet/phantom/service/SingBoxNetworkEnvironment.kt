@@ -96,7 +96,7 @@ internal class SingBoxNetworkEnvironment(
                         when {
                             cancelled.get() -> exchange.javaClass.getMethod("errnoCode", Int::class.javaPrimitiveType)
                                 .invoke(exchange, 125) // ECANCELED
-                            addresses.isEmpty() -> exchange.javaClass.getMethod("errorCode", Int::class.javaPrimitiveType)
+                            values.get() == null -> exchange.javaClass.getMethod("errorCode", Int::class.javaPrimitiveType)
                                 .invoke(exchange, 2) // SERVFAIL: transient DNS failure must remain retryable.
                             else -> exchange.javaClass.getMethod("success", String::class.java)
                                 .invoke(exchange, addresses.joinToString("\n") { it.hostAddress.orEmpty().substringBefore('%') })

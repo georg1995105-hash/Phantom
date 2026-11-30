@@ -38,7 +38,7 @@ fun DnsSettingsScreen(onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     var saving by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
-    BackHandler(onBack = onBack)
+    BackHandler { if (!saving) onBack() }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -48,7 +48,7 @@ fun DnsSettingsScreen(onBack: () -> Unit) {
                     .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = onBack, modifier = Modifier.tvFocusRing()) { Icon(Icons.Default.ArrowBack, "Назад") }
+                IconButton(onClick = onBack, enabled = !saving, modifier = Modifier.tvFocusRing()) { Icon(Icons.Default.ArrowBack, "Назад") }
                 Spacer(Modifier.width(8.dp))
                 Text("DNS", style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold)

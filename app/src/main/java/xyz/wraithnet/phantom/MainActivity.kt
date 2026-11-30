@@ -63,13 +63,15 @@ class MainActivity : ComponentActivity() {
     private val vpnPermission = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
+        val pending = pendingProfile
+        pendingProfile = null
+        if (pending == null) return@registerForActivityResult
         if (result.resultCode == Activity.RESULT_OK) {
-            pendingProfile?.let(::startVpnService)
+            startVpnService(pending)
         } else {
             vpnStatus.value = PhantomVpnService.STATUS_ERROR
             vpnError.value = "Разрешение Android VPN не предоставлено"
         }
-        pendingProfile = null
     }
 
     private val vpnReceiver = object : BroadcastReceiver() {
@@ -178,12 +180,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun connectFromQuickTile() {
+        val generation = ++commandGeneration
         lifecycleScope.launch {
             try {
                 val profile = withContext(Dispatchers.IO) { PhantomQuickTileService.selectedProfile(applicationContext) }
-                if (!profile.isNullOrBlank()) requestVpn(profile)
+                if (generation == commandGeneration && !profile.isNullOrBlank()) requestVpn(profile)
             } catch (cancel: CancellationException) { throw cancel }
-            catch (error: Exception) { showCommandError(error) }
+            catch (error: Exception) { if (generation == commandGeneration) showCommandError(error) }
         }
     }
 
@@ -264,6 +267,7 @@ class MainActivity : ComponentActivity() {
 
     private fun startVpnService(profile: String) {
         val generation = ++commandGeneration
+        statusGeneration++
         val previousStatus = vpnStatus.value
         vpnStatus.value = PhantomVpnService.STATUS_STARTING
         lifecycleScope.launch {
@@ -293,6 +297,7 @@ class MainActivity : ComponentActivity() {
 
     private fun stopVpnService() {
         commandGeneration++
+        statusGeneration++
         pendingProfile = null
         try {
             startService(Intent(this, PhantomVpnService::class.java).setAction(PhantomVpnService.ACTION_STOP))

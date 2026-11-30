@@ -31,17 +31,32 @@ fi
 adb shell am force-stop com.android.launcher3 || exit $?
 adb shell am start -W -a android.settings.SETTINGS >/dev/null || exit $?
 preflight="xyz.wraithnet.phantom.aaa.AQuickSubscriptionUiTest"
+ota="xyz.wraithnet.phantom.data.OtaArtifactAndroidTest"
 timeout --signal=TERM --kill-after=15s 240s ./gradlew --no-daemon --max-workers=1 -PnativeSmoke \
     "-Pandroid.testInstrumentationRunnerArguments.class=$preflight" :app:connectedDebugAndroidTest
 preflight_rc=$?
+ota_rc=0
 if [ "$preflight_rc" -eq 0 ]; then
+    python3 scripts/ci_prepare_ota_proof.py app/build/outputs/apk/release/phantom-universal-release.apk
+    ota_rc=$?
+    if [ "$ota_rc" -eq 0 ]; then
+        timeout --signal=TERM --kill-after=15s 240s ./gradlew --no-daemon --max-workers=1 -PnativeSmoke \
+            "-Pandroid.testInstrumentationRunnerArguments.class=$ota" \
+            -Pandroid.testInstrumentationRunnerArguments.otaProofRoot=/data/local/tmp/phantom-ota-proof \
+            :app:connectedDebugAndroidTest
+        ota_rc=$?
+    fi
+    mkdir -p ota-evidence
+    adb logcat -d -s PhantomOtaProof:I > ota-evidence/android.log || true
+    adb shell rm -rf /data/local/tmp/phantom-ota-proof || true
     timeout --signal=TERM --kill-after=15s 480s ./gradlew --no-daemon --max-workers=1 -PnativeSmoke \
-        "-Pandroid.testInstrumentationRunnerArguments.notClass=$preflight" :app:connectedDebugAndroidTest
+        "-Pandroid.testInstrumentationRunnerArguments.notClass=$preflight,$ota" :app:connectedDebugAndroidTest
     rc=$?
 else
     rc=$preflight_rc
 fi
-echo "Android isolated UI preflight: $preflight_rc; all remaining instrumentation: $rc"
+echo "Android isolated UI preflight: $preflight_rc; real APK delta proof: $ota_rc; all remaining instrumentation: $rc"
+if [ "$ota_rc" -ne 0 ]; then rc=$ota_rc; fi
 # Preserve only synthetic visual test evidence from this disposable emulator.
 mkdir -p theme-screens
 adb pull /sdcard/Pictures/PhantomThemeProof/. theme-screens/ || true

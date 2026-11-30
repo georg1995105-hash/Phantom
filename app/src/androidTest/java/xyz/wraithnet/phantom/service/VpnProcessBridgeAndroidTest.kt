@@ -25,6 +25,12 @@ class VpnProcessBridgeAndroidTest {
         val service = pm.getServiceInfo(android.content.ComponentName(
             context, PhantomVpnService::class.java), PackageManager.GET_META_DATA)
         assertEquals("${context.packageName}:vpn", service.processName)
+        val xray = pm.getServiceInfo(android.content.ComponentName(
+            context, XrayWorkerService::class.java), PackageManager.GET_META_DATA)
+        assertFalse(xray.exported)
+        assertEquals("${context.packageName}:xray", xray.processName)
+        assertEquals("Worker must share the application UID excluded from its TUN",
+            context.applicationInfo.uid, xray.applicationInfo.uid)
     }
 
     @Test fun preferenceSnapshotReflectsCurrentMainProcessSettings() {

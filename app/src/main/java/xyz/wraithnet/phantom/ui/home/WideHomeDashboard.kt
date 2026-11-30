@@ -31,8 +31,10 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -53,7 +55,7 @@ import xyz.wraithnet.phantom.data.SubscriptionPingText
  * subscription group, two-column server rows and import/QR at the bottom.
  * The phone Home and existing ServersPage are never altered by this layout.
  */
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 internal fun WideHomeDashboard(
     status: String,
@@ -100,6 +102,7 @@ internal fun WideHomeDashboard(
     val scroll = rememberLazyListState()
     val powerFocus = remember { FocusRequester() }
     val hostView = androidx.compose.ui.platform.LocalView.current
+    val inputMode = LocalInputModeManager.current
     var powerFocused by remember { mutableStateOf(false) }
     var focusedServer by rememberSaveable { mutableStateOf<String?>(null) }
     var focusedControl by rememberSaveable { mutableStateOf("select") }
@@ -124,6 +127,9 @@ internal fun WideHomeDashboard(
             repeat(36) {
                 withFrameNanos { }
                 if (hostView.hasWindowFocus()) {
+                    // Import can leave the Android window in touch mode. A TV
+                    // remote target needs non-touch focus, not just View focus.
+                    inputMode.requestInputMode(InputMode.Keyboard)
                     hostView.requestFocus()
                     runCatching { powerFocus.requestFocus() }
                     withFrameNanos { }
@@ -138,6 +144,7 @@ internal fun WideHomeDashboard(
     LaunchedEffect(sortedGroups, modalVisible, focusEpoch, uiVisible) {
         if (!tv || modalVisible || !uiVisible) return@LaunchedEffect
         val target = focusedServer ?: return@LaunchedEffect
+        inputMode.requestInputMode(InputMode.Keyboard)
         var nextIndex = 1 // connection card
         var targetIndex: Int? = null
         for ((owner, profiles) in sortedGroups) {
@@ -207,8 +214,8 @@ internal fun WideHomeDashboard(
                             .clip(CircleShape)
                             .background(powerInteriorBrush(center, middle, edge))
                             // Never drop D-pad focus during the VPN handshake.
-                            // An inactive click while starting is harmless; removing
-                            // focusability moves OK onto an unrelated TV control.
+                            // OK cancels an in-progress start. Removing focusability
+                            // would move OK onto an unrelated TV control.
                             .clickable { onToggle() }
                             .semantics {
                                 contentDescription = if (active) "Отключить VPN"
@@ -264,7 +271,7 @@ internal fun WideHomeDashboard(
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = if (tv) 3 else 1, overflow = TextOverflow.Ellipsis)
                         }
-                        Text(shown?.second?.let(::protocolLabel).orEmpty(),
+                        Text(rememberProtocolLabel(shown?.second),
                             color = scheme.onSurfaceVariant, fontSize = 12.sp,
                             maxLines = if (tv) 3 else 1, overflow = TextOverflow.Ellipsis)
                         Spacer(Modifier.height(7.dp))
@@ -463,9 +470,17 @@ internal fun WideHomeDashboard(
                             horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                             pair.forEach { server ->
                                 val id = owner.id + ":" + server.id
-                                val selectFocus = focusTargets.getOrPut("$id:select") { FocusRequester() }
-                                val favoriteFocus = focusTargets.getOrPut("$id:favorite") { FocusRequester() }
-                                val detailsFocus = focusTargets.getOrPut("$id:details") { FocusRequester() }
+                                val selectFocus = remember(id) { FocusRequester() }
+                                val favoriteFocus = remember(id) { FocusRequester() }
+                                val detailsFocus = remember(id) { FocusRequester() }
+                                DisposableEffect(id, selectFocus, favoriteFocus, detailsFocus) {
+                                    val attached = mapOf("$id:select" to selectFocus,
+                                        "$id:favorite" to favoriteFocus, "$id:details" to detailsFocus)
+                                    focusTargets.putAll(attached)
+                                    onDispose { attached.forEach { (key, requester) ->
+                                        if (focusTargets[key] === requester) focusTargets.remove(key)
+                                    } }
+                                }
                                 val active = selected?.first?.id == owner.id &&
                                     selected?.second?.id == server.id
                                 val shape = RoundedCornerShape(13.dp)
@@ -509,7 +524,7 @@ internal fun WideHomeDashboard(
                                                         else FontWeight.Medium,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis)
-                                                Text(protocolLabel(server),
+                                                Text(rememberProtocolLabel(server),
                                                     fontSize = 10.sp,
                                                     maxLines = if (tv) 3 else 1,
                                                     overflow = TextOverflow.Ellipsis,

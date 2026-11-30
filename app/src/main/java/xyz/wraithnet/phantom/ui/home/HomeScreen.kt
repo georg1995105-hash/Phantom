@@ -102,6 +102,7 @@ import xyz.wraithnet.phantom.data.SubscriptionParser
 import xyz.wraithnet.phantom.data.SubscriptionMutations
 import xyz.wraithnet.phantom.data.SubscriptionQuickImport
 import xyz.wraithnet.phantom.data.SubscriptionStore
+import xyz.wraithnet.phantom.data.DurablePreferences
 import xyz.wraithnet.phantom.service.PhantomVpnService
 import xyz.wraithnet.phantom.ui.theme.PhantomThemeMode
 import xyz.wraithnet.phantom.ui.theme.SettingsIconAccent
@@ -359,10 +360,7 @@ fun HomeScreen(
                     val before = favorites
                     val next = if (id in before) before - id else before + id
                     withContext(Dispatchers.IO) {
-                        if (!prefs.edit().putStringSet("favorite_servers", next).commit()) {
-                            prefs.edit().putStringSet("favorite_servers", before).commit()
-                            error("Не удалось сохранить избранное")
-                        }
+                        DurablePreferences.write(prefs, mapOf("favorite_servers" to next), "Не удалось сохранить избранное")
                     }
                     favorites = next
                 }
@@ -378,10 +376,7 @@ fun HomeScreen(
                     val before = pinnedSubId
                     val next = if (before == id) null else id
                     withContext(Dispatchers.IO) {
-                        if (!prefs.edit().putString("pinned_sub_id", next).commit()) {
-                            prefs.edit().putString("pinned_sub_id", before).commit()
-                            error("Не удалось сохранить закрепление")
-                        }
+                        DurablePreferences.write(prefs, mapOf("pinned_sub_id" to next), "Не удалось сохранить закрепление")
                     }
                     pinnedSubId = next
                 }
@@ -1021,11 +1016,10 @@ fun HomeScreen(
                         current.map { if (it.id == owner.id) it.copy(selectedServerId = server.id) else it }
                     }
                     if (generation != selectionGeneration) return@launch
-                    val saved = withContext(Dispatchers.IO) {
-                        prefs.edit().putString("selected_server_id", server.id)
-                            .putString("selected_subscription_id", owner.id).commit()
+                    withContext(Dispatchers.IO) {
+                        DurablePreferences.write(prefs, mapOf("selected_server_id" to server.id,
+                            "selected_subscription_id" to owner.id), "Не удалось сохранить выбранный сервер")
                     }
-                    check(saved) { "Не удалось сохранить выбранный сервер" }
                     if (generation != selectionGeneration) return@launch
                     val changed = selectedMatch?.first?.id != owner.id || selected?.id != server.id ||
                         activeProfileDigest != ActiveVpnSubscriptionProxy.digestForProfile(server.raw)
@@ -1837,10 +1831,33 @@ private fun PhantomSettings(
 ) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE) }
+    val settingsScope = rememberCoroutineScope()
+    val settingsChanges = remember { Mutex() }
     var mode by remember {
         mutableStateOf(PhantomThemeMode.fromStored(prefs.getString("theme", null)))
     }
     var keepActive by remember { mutableStateOf(prefs.getBoolean("keep_active", false)) }
+    fun changeKeepActive(value: Boolean?) {
+        settingsScope.launch {
+            try {
+                settingsChanges.withLock {
+                    val enabled = value ?: !keepActive
+                    withContext(Dispatchers.IO) {
+                        DurablePreferences.write(prefs, mapOf("keep_active" to enabled))
+                    }
+                    keepActive = enabled
+                    if (withContext(Dispatchers.IO) { VpnRuntimeBridge.snapshot(context).running }) {
+                        context.startService(Intent(context, PhantomVpnService::class.java)
+                            .setAction(PhantomVpnService.ACTION_KEEP_ALIVE))
+                    }
+                }
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (error: Exception) {
+                android.widget.Toast.makeText(context, error.message ?: "Не удалось сохранить настройку",
+                    android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
+    }
     var bootConnect by remember { mutableStateOf(prefs.getBoolean(VpnBootPolicy.PREF_KEY, false)) }
     var autoApkUpdates by remember { mutableStateOf(prefs.getBoolean("auto_apk_updates", true)) }
     var betaApkUpdates by remember { mutableStateOf(
@@ -1974,12 +1991,7 @@ private fun PhantomSettings(
                 fontWeight = FontWeight.SemiBold)
             Panel {
                     Row(Modifier.fillMaxWidth().tvFocusRing().clickable {
-                        keepActive = !keepActive
-                        prefs.edit().putBoolean("keep_active", keepActive).apply()
-                        if (VpnRuntimeBridge.snapshot(context).running) {
-                            context.startService(Intent(context, PhantomVpnService::class.java)
-                                .setAction(PhantomVpnService.ACTION_KEEP_ALIVE))
-                        }
+                        changeKeepActive(null)
                     }.padding(horizontal = 16.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
@@ -1992,12 +2004,7 @@ private fun PhantomSettings(
                         }
                         Spacer(Modifier.width(7.dp))
                         Switch(checked = keepActive, onCheckedChange = if (tv) null else { enabled ->
-                            keepActive = enabled
-                            prefs.edit().putBoolean("keep_active", enabled).apply()
-                            if (VpnRuntimeBridge.snapshot(context).running) {
-                                context.startService(Intent(context, PhantomVpnService::class.java)
-                                    .setAction(PhantomVpnService.ACTION_KEEP_ALIVE))
-                            }
+                            changeKeepActive(enabled)
                         })
                     }
                     funActionRow("Всегда включённый VPN", Icons.Default.Settings) {

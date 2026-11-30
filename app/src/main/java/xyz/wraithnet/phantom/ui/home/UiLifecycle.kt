@@ -10,7 +10,23 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.findViewTreeLifecycleOwner
 import android.os.SystemClock
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import xyz.wraithnet.phantom.data.ServerProfile
 import java.util.Locale
+
+/** Full provider JSON can be large; only a small fallback label is derived on Main. */
+@Composable
+internal fun rememberProtocolLabel(server: ServerProfile?): String {
+    if (server == null) return ""
+    if (!server.scheme.equals("xray", true) && !server.scheme.equals("json", true)) {
+        return remember(server.scheme) { protocolLabel(server) }
+    }
+    val label by produceState("Xray", server.raw, server.scheme) {
+        value = withContext(Dispatchers.Default) { protocolLabel(server) }
+    }
+    return label
+}
 
 /** Visibility only gates passive presentation work, never a VPN or a user transaction. */
 @Composable

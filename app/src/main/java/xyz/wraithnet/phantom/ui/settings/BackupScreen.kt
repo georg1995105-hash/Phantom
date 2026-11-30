@@ -95,7 +95,7 @@ fun BackupScreen(onBack: () -> Unit, onRestored: () -> Unit, allowUnreadableReco
         }
     }
 
-    BackHandler(enabled = !busy) { onBack() }
+    BackHandler(enabled = pending == null) { if (!busy) onBack() }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -281,7 +281,7 @@ private fun TvBackupScreen(onBack: () -> Unit, onRestored: () -> Unit, allowUnre
         }
     }
 
-    BackHandler(enabled = pending == null && !busy, onBack = onBack)
+    BackHandler(enabled = pending == null) { if (!busy) onBack() }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {

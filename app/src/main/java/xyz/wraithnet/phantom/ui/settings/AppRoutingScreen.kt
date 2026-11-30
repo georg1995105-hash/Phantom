@@ -150,13 +150,13 @@ fun AppRoutingScreen(onBack: () -> Unit) {
         loading = false
     }
 
-    BackHandler(enabled = !saving) { onBack() }
+    BackHandler { if (!saving) onBack() }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             Row(Modifier.fillMaxWidth().statusBarsPadding().padding(8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onBack, modifier = Modifier.tvFocusRing()) {
+                IconButton(onClick = onBack, enabled = !saving, modifier = Modifier.tvFocusRing()) {
                     Icon(Icons.Default.ArrowBack, "Назад")
                 }
                 Text("Приложения и VPN", style = MaterialTheme.typography.titleLarge,

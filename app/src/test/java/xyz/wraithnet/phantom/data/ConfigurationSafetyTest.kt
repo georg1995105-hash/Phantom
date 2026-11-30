@@ -9,6 +9,19 @@ import org.junit.Test
 class ConfigurationSafetyTest {
     private val link = "vless://00000000-0000-0000-0000-000000000001@example.org:443"
 
+    @Test fun collectionBudgetCountsUtf8BytesAndKeepsLegacyDataExportable() {
+        for (text in listOf("ascii", "Германия", "日本語", "🇩🇪", "\uD800")) {
+            assertEquals(text.toByteArray(Charsets.UTF_8).size.toLong(), Utf8Size.of(text))
+        }
+        val records = listOf(SubscriptionParser.parse(link))
+        CollectionBudget.requireMutation(emptyList(), records, CollectionBudget.MAX_SERIALIZED_BYTES, 0L)
+        assertThrows(IllegalArgumentException::class.java) {
+            CollectionBudget.requireMutation(emptyList(), records, CollectionBudget.MAX_SERIALIZED_BYTES + 1L, 0L)
+        }
+        // Existing larger collections are not erased or prevented from shrinking.
+        CollectionBudget.requireMutation(records, records, 40L * 1024 * 1024, 41L * 1024 * 1024)
+    }
+
     @Test fun unknownSecurityCannotSilentlyBecomePlaintext() {
         for (security in listOf("realty", "xtls", "unknown")) {
             val profile = SubscriptionParser.parse("$link?security=$security").servers.single()

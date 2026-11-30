@@ -1,0 +1,144 @@
+package xyz.wraithnet.phantom.service
+
+import android.app.ActivityManager
+import android.content.Context
+import android.content.Intent
+import android.net.VpnService
+import android.os.ParcelFileDescriptor
+import android.os.Process
+import android.os.SystemClock
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import xyz.wraithnet.phantom.BuildConfig
+import java.net.HttpURLConnection
+import java.net.URL
+
+/** Fault injection runs only in debug; the same service/TUN/IPC path is used in release. */
+@RunWith(AndroidJUnit4::class)
+class XrayCancellationAndroidTest {
+    private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
+    private val context get() = instrumentation.targetContext
+
+    private fun shell(command: String): String = ParcelFileDescriptor.AutoCloseInputStream(
+        instrumentation.uiAutomation.executeShellCommand(command)).bufferedReader().use { it.readText() }
+
+    private fun pid(): Int = context.getSystemService(ActivityManager::class.java)
+        .runningAppProcesses.orEmpty().firstOrNull { it.processName == "${context.packageName}:xray" }?.pid ?: -1
+
+    private fun await(timeout: Long, message: String, condition: () -> Boolean) {
+        val until = SystemClock.elapsedRealtime() + timeout
+        while (SystemClock.elapsedRealtime() < until) {
+            if (condition()) return
+            Thread.sleep(100)
+        }
+        assertTrue(message, condition())
+    }
+
+    private fun stop() {
+        context.startService(Intent(context, PhantomVpnService::class.java).setAction(PhantomVpnService.ACTION_STOP))
+        await(6_000, "STOP did not retire Xray and publish disconnected") {
+            pid() <= 0 && VpnRuntimeBridge.snapshot(context).status == PhantomVpnService.STATUS_DISCONNECTED
+        }
+    }
+
+    private fun start(raw: String, delay: Long = 0) {
+        context.startForegroundService(VpnProfileSnapshotStore.startIntent(context, raw)
+            .putExtra(PhantomVpnService.EXTRA_TEST_XRAY_START_DELAY_MS, delay))
+    }
+
+    private fun entryPayloads(): Int {
+        // App UID is intentionally excluded from its own TUN. This reads only a
+        // local fixture counter; the tested packet originates from shell UID.
+        val connection = URL("http://10.0.2.2:34301/TcpEntryCounts").openConnection() as HttpURLConnection
+        connection.connectTimeout = 2_000
+        connection.readTimeout = 2_000
+        return try { JSONArray(connection.inputStream.bufferedReader().use { it.readText() }).getInt(1) }
+        finally { connection.disconnect() }
+    }
+
+    private fun sendPhysicalPacket() {
+        shell("""sh -c 'printf "guard-probe" | toybox nc -w 2 -W 2 10.0.2.2 34304'""")
+    }
+
+    private fun assertBlocked() {
+        val before = entryPayloads()
+        sendPhysicalPacket()
+        assertEquals("Included shell UID leaked to the physical network while TUN was unserved", before, entryPayloads())
+    }
+
+    private fun assertTunTransfer() {
+        // This address has no direct route to the origin. Only the XHTTP fixture
+        // rewrites it to the HTTP responder, so HTTP success proves real TUN IO.
+        val response = shell("""sh -c 'printf "GET /XrayCancellation HTTP/1.1\r\nHost: 198.18.0.1:34301\r\nConnection: close\r\n\r\n" | toybox nc -w 5 -W 8 198.18.0.1 34301'""")
+        assertTrue("Second UID did not transfer TCP through the Android TUN", Regex("HTTP/1\\.[01] 204\\b").containsMatchIn(response))
+    }
+
+    @Test fun stalledNativeStartupCanStopSwitchAndRecoverWithoutPhysicalLeak() {
+        assumeTrue(BuildConfig.DEBUG)
+        assumeTrue("Requires loopback CI protocol peers", "peers.json" in instrumentation.context.assets.list("").orEmpty())
+        val peers = JSONObject(instrumentation.context.assets.open("peers.json").bufferedReader().use { it.readText() })
+        val raw = peers.getString("VLESS-XHTTP") + "#Germany-XHTTP-FaultProbe"
+        val prefs = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
+        val oldMode = prefs.getString("app_route_mode", null)
+        val oldPackages = prefs.getStringSet("app_route_packages", null)?.toSet()
+        assertTrue(prefs.edit().putString("app_route_mode", "all").remove("app_route_packages").commit())
+        shell("appops set ${context.packageName} ACTIVATE_VPN allow")
+        assertNull("VPN permission missing", VpnService.prepare(context))
+        assertNotEquals("Probe must originate from another Android UID", Process.myUid(), shell("id -u").trim().toInt())
+        try {
+            stop()
+            val before = entryPayloads()
+            sendPhysicalPacket()
+            assertTrue("Physical fixture was not reachable before VPN", entryPayloads() > before)
+
+            start(raw, 60_000)
+            await(10_000, "Fault-injected Xray worker was not created") { pid() > 0 }
+            assertBlocked()
+            val stoppedAt = SystemClock.elapsedRealtime()
+            stop()
+            assertTrue("STOP waited for the 60-second native startup", SystemClock.elapsedRealtime() - stoppedAt < 6_000)
+            Thread.sleep(700)
+            assertEquals("Late startup resurrected VPN after STOP", PhantomVpnService.STATUS_DISCONNECTED,
+                VpnRuntimeBridge.snapshot(context).status)
+
+            start(raw, 60_000)
+            await(10_000, "Second fault-injected worker did not start") { pid() > 0 }
+            val stalledPid = pid()
+            assertBlocked()
+            val switchedAt = SystemClock.elapsedRealtime()
+            start(raw)
+            await(25_000, "Profile replacement waited for the stalled old native startup") {
+                pid() > 0 && pid() != stalledPid &&
+                    VpnRuntimeBridge.snapshot(context).status == PhantomVpnService.STATUS_CONNECTED
+            }
+            assertTrue(SystemClock.elapsedRealtime() - switchedAt < 25_000)
+            val live = VpnRuntimeBridge.snapshot(context)
+            assertEquals("Germany-XHTTP-FaultProbe", live.serverName)
+            assertEquals("🇩🇪 Германия", live.shortServerName)
+            assertTunTransfer()
+
+            val activePid = pid()
+            Process.killProcess(activePid)
+            await(4_000, "Worker death failed to invalidate Connected and retain TUN") {
+                val current = VpnRuntimeBridge.snapshot(context)
+                current.blocking && current.status == PhantomVpnService.STATUS_DEGRADED
+            }
+            assertBlocked()
+            await(35_000, "Owned Xray process did not recover within the bounded retry window") {
+                pid() > 0 && pid() != activePid &&
+                    VpnRuntimeBridge.snapshot(context).status == PhantomVpnService.STATUS_CONNECTED
+            }
+            assertTunTransfer()
+        } finally {
+            runCatching { stop() }
+            assertTrue(prefs.edit().putString("app_route_mode", oldMode)
+                .putStringSet("app_route_packages", oldPackages).commit())
+        }
+    }
+}

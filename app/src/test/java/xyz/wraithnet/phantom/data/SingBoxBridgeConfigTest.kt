@@ -16,12 +16,14 @@ class SingBoxBridgeConfigTest {
     }
 
     @Test fun realTuicConfigHasValidTLSAndNativeUdpParameters() {
-        val config = JSONObject(SingBoxBridgeConfig.fromShareLink(tuic, 39121))
+        val config = JSONObject(SingBoxBridgeConfig.fromShareLink(tuic, 39121, bridgePassword = "fixture"))
         assertTrue("Android must protect sing-box QUIC sockets from its VPN loop",
             config.getJSONObject("route").getBoolean("auto_detect_interface"))
         val local = config.getJSONArray("inbounds").getJSONObject(0)
         val outbound = config.getJSONArray("outbounds").getJSONObject(0)
-        assertEquals("socks", local.getString("type"))
+        assertEquals("shadowsocks", local.getString("type"))
+        assertEquals("aes-128-gcm", local.getString("method"))
+        assertEquals("fixture", local.getString("password"))
         assertEquals("127.0.0.1", local.getString("listen"))
         assertEquals(39121, local.getInt("listen_port"))
         assertEquals("tuic", outbound.getString("type"))
@@ -33,7 +35,7 @@ class SingBoxBridgeConfigTest {
     }
 
     @Test fun resolvedServerAddressKeepsOriginalTLSIdentity() {
-        val json = JSONObject(SingBoxBridgeConfig.fromShareLink(tuic, 39121, "203.0.113.21"))
+        val json = JSONObject(SingBoxBridgeConfig.fromShareLink(tuic, 39121, "203.0.113.21", bridgePassword = "fixture"))
         val outbound = json.getJSONArray("outbounds").getJSONObject(0)
         assertEquals("203.0.113.21", outbound.getString("server"))
         assertEquals("solar.veor.pro", outbound.getJSONObject("tls").getString("server_name"))
@@ -43,7 +45,7 @@ class SingBoxBridgeConfigTest {
 
     @Test fun realAnyTLSConfigIsSupported() {
         val json = JSONObject(SingBoxBridgeConfig.fromShareLink(
-            "anytls://my%40password@example.org:443?sni=edge.example.org", 39821))
+            "anytls://my%40password@example.org:443?sni=edge.example.org", 39821, bridgePassword = "fixture"))
         val outbound = json.getJSONArray("outbounds").getJSONObject(0)
         assertEquals("anytls", outbound.getString("type"))
         assertEquals("my@password", outbound.getString("password"))
@@ -51,13 +53,15 @@ class SingBoxBridgeConfigTest {
             outbound.getJSONObject("tls").getString("server_name"))
     }
 
-    @Test fun bridgeRoutesAllTcpUdpViaNativeSocks5() {
-        val root = JSONObject(XrayConfigBuilder.buildSocksBridge(39918))
+    @Test fun bridgeRoutesAllTcpUdpViaAuthenticatedAead() {
+        val root = JSONObject(XrayConfigBuilder.buildEncryptedBridge(39918, "fixture"))
         val proxy = root.getJSONArray("outbounds").getJSONObject(0)
-        assertEquals("socks", proxy.getString("protocol"))
-        assertEquals("127.0.0.1", proxy.getJSONObject("settings").getString("address"))
-        assertEquals(39918, proxy.getJSONObject("settings").getInt("port"))
-        assertFalse(proxy.getJSONObject("settings").has("servers"))
+        assertEquals("shadowsocks", proxy.getString("protocol"))
+        val server = proxy.getJSONObject("settings").getJSONArray("servers").getJSONObject(0)
+        assertEquals("127.0.0.1", server.getString("address"))
+        assertEquals(39918, server.getInt("port"))
+        assertEquals("aes-128-gcm", server.getString("method"))
+        assertEquals("fixture", server.getString("password"))
         assertEquals("tcp,udp", root.getJSONObject("routing")
             .getJSONArray("rules").getJSONObject(0).getString("network"))
     }
@@ -70,7 +74,7 @@ class SingBoxBridgeConfigTest {
             "anytls://@example.org:443"
         )) {
             assertThrows(Exception::class.java) {
-                SingBoxBridgeConfig.fromShareLink(link, 38001)
+                SingBoxBridgeConfig.fromShareLink(link, 38001, bridgePassword = "fixture")
             }
         }
     }
@@ -89,14 +93,14 @@ class SingBoxBridgeConfigTest {
         val config = JSONObject(SingBoxBridgeConfig.fromShareLink(
             tuic.substringBefore('?') +
                 "?udp_relay_mode=quic&heartbeat=15s&congestion_control=bbr" +
-                "&zero_rtt_handshake=true", 39121))
+                "&zero_rtt_handshake=true", 39121, bridgePassword = "fixture"))
         val outbound = config.getJSONArray("outbounds").getJSONObject(0)
         assertEquals("quic", outbound.getString("udp_relay_mode"))
         assertEquals("15s", outbound.getString("heartbeat"))
         assertEquals("bbr", outbound.getString("congestion_control"))
         assertTrue(outbound.getBoolean("zero_rtt_handshake"))
         assertFalse(outbound.has("udp_over_stream"))
-        val defaults = JSONObject(SingBoxBridgeConfig.fromShareLink(tuic, 39121))
+        val defaults = JSONObject(SingBoxBridgeConfig.fromShareLink(tuic, 39121, bridgePassword = "fixture"))
             .getJSONArray("outbounds").getJSONObject(0)
         assertFalse("Do not silently alter provider UDP defaults",
             defaults.has("udp_relay_mode"))
@@ -106,7 +110,7 @@ class SingBoxBridgeConfigTest {
 
     @Test fun tuicSupportsUdpOverStreamOnlyWhenExplicitlySelected() {
         val config = JSONObject(SingBoxBridgeConfig.fromShareLink(
-            tuic.substringBefore('?') + "?udp_over_stream=1", 39121))
+            tuic.substringBefore('?') + "?udp_over_stream=1", 39121, bridgePassword = "fixture"))
         assertTrue(config.getJSONArray("outbounds").getJSONObject(0)
             .getBoolean("udp_over_stream"))
     }
@@ -114,11 +118,11 @@ class SingBoxBridgeConfigTest {
     @Test fun tuicRejectsMutuallyExclusiveUdpModes() {
         assertThrows(Exception::class.java) {
             SingBoxBridgeConfig.fromShareLink(
-                tuic.substringBefore('?') + "?udp_relay_mode=quic&udp_over_stream=true", 39121)
+                tuic.substringBefore('?') + "?udp_relay_mode=quic&udp_over_stream=true", 39121, bridgePassword = "fixture")
         }
         assertThrows(Exception::class.java) {
             SingBoxBridgeConfig.fromShareLink(
-                tuic.substringBefore('?') + "?udp_relay_mode=invalid", 39121)
+                tuic.substringBefore('?') + "?udp_relay_mode=invalid", 39121, bridgePassword = "fixture")
         }
     }
 
