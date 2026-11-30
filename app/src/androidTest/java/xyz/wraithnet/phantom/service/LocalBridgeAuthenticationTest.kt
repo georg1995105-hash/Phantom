@@ -36,11 +36,8 @@ class LocalBridgeAuthenticationTest {
         }
     }
 
-    private fun otherUid(port: Int, packet: ByteArray, udp: Boolean) {
-        // Generated octal escapes only: no profile, key or arbitrary text enters a shell command.
-        val escaped = packet.joinToString("") { "\\%03o".format(it.toInt() and 255) }
-        shell("sh -c 'printf \"$escaped\" | toybox nc ${if (udp) "-u " else ""}-w 2 -W 2 127.0.0.1 $port'")
-    }
+    private fun otherUid(port: Int, packet: ByteArray, udp: Boolean): ByteArray =
+        ShellSocketProbe.exchange("127.0.0.1", port, packet, udp, timeoutSeconds = 2)
 
     private fun allowedTcp(port: Int, password: String) {
         Socket("127.0.0.1", port).use { socket ->
@@ -70,6 +67,20 @@ class LocalBridgeAuthenticationTest {
         val bridge = SingBoxBridge(context)
         try {
             val port = bridge.start(peer)
+            // Prove the SAME independent UID and byte-writing helper can reach
+            // the real origin when given a valid encrypted frame. Neither the
+            // bridge key nor plaintext credentials enter a shell command.
+            val shellTcp = otherUid(port,
+                AeadBridgeFixture.tcp(bridge.bridgePassword, 34301, payload = request), false)
+            val shellHttp = AeadBridgeFixture.readTcp(shellTcp.inputStream(), bridge.bridgePassword)
+            assertTrue("Independent shell UID failed authenticated TCP positive control",
+                shellHttp.toString(Charsets.US_ASCII).contains("204"))
+            val shellPayload = "shell-udp-positive-control".toByteArray()
+            val shellUdp = otherUid(port,
+                AeadBridgeFixture.udp(bridge.bridgePassword, 34305, shellPayload), true)
+            val decoded = AeadBridgeFixture.readUdp(shellUdp, bridge.bridgePassword)
+            assertArrayEquals("Independent shell UID failed authenticated UDP positive control",
+                shellPayload, decoded.copyOfRange(7, decoded.size))
             allowedTcp(port, bridge.bridgePassword)
             DatagramSocket(0, InetAddress.getByName("127.0.0.1")).use { udp ->
                 udp.soTimeout = 6_000

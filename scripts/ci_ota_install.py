@@ -7,6 +7,8 @@ permission and returns with Back. `resume-fixture` seeds only an already
 downloaded, persisted operation; it does NOT prove network/delta delivery.
 `fresh-full` downloads the public full APK on the host and opens that exact file
 in Android Files, including the ordinary source permission and installer UI.
+The requested phone/tablet/TV profile is verified from actual display/features;
+TV actions use D-pad focus and Center, including Settings and the installer.
 No HTTPS interception, app test hooks, private-key signing or version bypasses.
 """
 import argparse
@@ -31,6 +33,8 @@ APP_DATA = "/data/user/0/" + PACKAGE
 OFFICIAL_ABIS = {"arm64-v8a", "armeabi-v7a", "x86", "x86_64"}
 INSTALLERS = {"com.android.packageinstaller", "com.google.android.packageinstaller",
               "com.android.permissioncontroller", "com.google.android.permissioncontroller"}
+SETTINGS_PACKAGES = {"com.android.settings", "com.android.tv.settings", "com.google.android.tv.settings"}
+FILES_PACKAGES = {"com.android.documentsui", "com.google.android.documentsui"}
 FIXTURE_NAME = "OtaKeepCheck"
 
 
@@ -59,6 +63,8 @@ def installed():
 def apk_info(path, sdk):
     assert certificate(path, sdk) == OFFICIAL_CERT, "APK is not officially signed"
     badging = command(str(sdk / "aapt"), "dump", "badging", str(path))
+    package = re.search(r"^package: name='([^']+)'", badging, re.MULTILINE)
+    assert package and package.group(1) == PACKAGE, "APK has the wrong application ID"
     version = re.search(r"\bversionName='([^']+)'", badging).group(1)
     code = int(re.search(r"\bversionCode='(\d+)'", badging).group(1))
     with zipfile.ZipFile(path) as archive:
@@ -104,6 +110,8 @@ def bind_release(info, release):
 class Ui:
     def __init__(self, evidence):
         self.evidence = evidence
+        self.remote = False
+        self.remote_actions = []
         evidence.mkdir(parents=True, exist_ok=True)
 
     def tree(self):
@@ -135,9 +143,93 @@ class Ui:
         raise AssertionError("Missing visible UI element: " + name)
 
     @staticmethod
-    def tap_node(item):
-        bounds = list(map(int, re.findall(r"\d+", item.get("bounds", ""))))
-        assert len(bounds) == 4 and bounds[2] > bounds[0] and bounds[3] > bounds[1]
+    def visible_bounds(item):
+        match = re.fullmatch(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", item.get("bounds", ""))
+        if match is None:
+            return None
+        bounds = tuple(map(int, match.groups()))
+        return bounds if (bounds[0] >= 0 and bounds[1] >= 0 and
+                          bounds[2] > bounds[0] and bounds[3] > bounds[1]) else None
+
+    @staticmethod
+    def bounds(item):
+        bounds = Ui.visible_bounds(item)
+        assert bounds is not None, "UI target has no visible bounds"
+        return bounds
+
+    @staticmethod
+    def focused(tree):
+        items = [node for node in tree.iter("node") if node.get("focused") == "true"
+                 and Ui.visible_bounds(node) is not None]
+
+        def area(node):
+            left, top, right, bottom = Ui.bounds(node)
+            return (right - left) * (bottom - top)
+
+        # Ignore the containing Android root when a real child owns focus.
+        return min(items, key=area) if items else None
+
+    @staticmethod
+    def has_target_focus(focused, target):
+        if focused is None:
+            return False
+        outer, inner = Ui.bounds(focused), Ui.bounds(target)
+        return (focused is target or outer == inner or
+                (focused.get("clickable") == "true" and
+                 outer[0] <= inner[0] and outer[1] <= inner[1] and
+                 outer[2] >= inner[2] and outer[3] >= inner[3]))
+
+    def remote_focus(self, template):
+        selector = {key: template.get(key) for key in ("text", "content-desc", "resource-id") if template.get(key)}
+        assert selector, "TV target has no stable accessible label or resource ID"
+        anchor = self.bounds(template)
+        tried = {}
+        last_direction = "DPAD_DOWN"
+        for _ in range(48):
+            tree = self.tree()
+            matches = [node for node in tree.iter("node")
+                       if node.get("package") == template.get("package")
+                       and node.get("enabled", "true") == "true"
+                       and self.visible_bounds(node) is not None
+                       and all(node.get(key) == value for key, value in selector.items())]
+            focused = self.focused(tree)
+            target = min(matches, key=lambda node: sum(abs(a - b) for a, b in zip(self.bounds(node), anchor))) if matches else None
+            if target is not None and self.has_target_focus(focused, target):
+                return tree, focused, target
+            if focused is None:
+                direction = "DPAD_DOWN"
+            elif target is None:
+                direction = {"DPAD_DOWN": "DPAD_UP", "DPAD_UP": "DPAD_DOWN",
+                             "DPAD_LEFT": "DPAD_RIGHT", "DPAD_RIGHT": "DPAD_LEFT"}[last_direction]
+            else:
+                box, goal = self.bounds(focused), self.bounds(target)
+                dx, dy = goal[0] + goal[2] - box[0] - box[2], goal[1] + goal[3] - box[1] - box[3]
+                horizontal = "DPAD_RIGHT" if dx >= 0 else "DPAD_LEFT"
+                vertical = "DPAD_DOWN" if dy >= 0 else "DPAD_UP"
+                preferred = [horizontal, vertical] if abs(dx) >= abs(dy) else [vertical, horizontal]
+                choices = preferred + ["DPAD_DOWN", "DPAD_UP", "DPAD_RIGHT", "DPAD_LEFT"]
+                identity = (focused.get("bounds"), focused.get("text"), focused.get("content-desc"), target.get("bounds"))
+                used = tried.setdefault(identity, set())
+                direction = next((choice for choice in choices if choice not in used), None)
+                assert direction is not None, "D-pad cannot reach the visible target: " + repr(selector)
+                used.add(direction)
+            adb("shell", "input", "keyevent", "KEYCODE_" + direction)
+            last_direction = direction
+            time.sleep(.12)
+        self.capture("remote-focus-failure")
+        raise AssertionError("D-pad did not focus the actual target: " + repr(selector))
+
+    def tap_node(self, item):
+        if self.remote:
+            tree, focused, target = self.remote_focus(item)
+            action = {"target": target.get("text") or target.get("content-desc") or target.get("resource-id"),
+                      "package": target.get("package"), "focused_bounds": focused.get("bounds"),
+                      "key": "DPAD_CENTER"}
+            self.remote_actions.append(action)
+            self.capture(f"remote-action-{len(self.remote_actions):02d}", tree)
+            adb("shell", "input", "keyevent", "KEYCODE_DPAD_CENTER")
+            return
+        bounds = self.bounds(item)
         adb("shell", "input", "tap", str((bounds[0] + bounds[2]) // 2),
             str((bounds[1] + bounds[3]) // 2))
 
@@ -145,6 +237,20 @@ class Ui:
         self.tap_node(self.wait(name))
 
     def scroll_to(self, name, max_swipes=14):
+        if self.remote:
+            # Native TV lists and Phantom's grid scroll with focus. Never
+            # substitute a swipe/touch after a failed remote-navigation check.
+            directions = (["DPAD_RIGHT"] + ["DPAD_DOWN"] * (max_swipes * 2) +
+                          ["DPAD_UP"] * (max_swipes * 2) + ["DPAD_LEFT"] + ["DPAD_DOWN"] * max_swipes)
+            for direction in directions:
+                tree = self.tree()
+                found = self.named(tree, name)
+                if found is not None:
+                    return found
+                adb("shell", "input", "keyevent", "KEYCODE_" + direction)
+                time.sleep(.12)
+            self.capture("unreachable-remote-element", tree)
+            raise AssertionError("TV action is not reachable with D-pad: " + name)
         for _ in range(max_swipes + 1):
             tree = self.tree()
             found = self.named(tree, name)
@@ -227,23 +333,53 @@ def seed_ui_data(ui):
     return selection()
 
 
+def source_switch(tree, source):
+    switches = [item for item in tree.iter("node") if item.get("package") in SETTINGS_PACKAGES
+                and item.get("checkable") == "true"]
+    # Some TV Settings versions show every source instead of a single-app
+    # page. Match the requested source's own row, never the first switch.
+    names = {"phantom"} if source == PACKAGE else {"files", "файлы", "documents", "документы"}
+    if len(switches) == 1 and (switches[0].get("package") == "com.android.settings" or
+            any(node.get("package") in SETTINGS_PACKAGES and node.get("text", "").casefold() in names
+                for node in tree.iter("node"))):
+        return switches[0]
+    parents = {child: parent for parent in tree.iter() for child in parent}
+    for label in tree.iter("node"):
+        if label.get("package") not in SETTINGS_PACKAGES or label.get("text", "").casefold() not in names:
+            continue
+        if label in switches:
+            return label
+        row = label
+        while row in parents:
+            row = parents[row]
+            children = [item for item in row.iter("node") if item in switches]
+            if len(children) == 1:
+                return children[0]
+            if len(children) > 1:
+                break
+    return None
+
+
+def system_action(tree, labels):
+    choices = {label.casefold() for label in labels}
+    return next((node for node in tree.iter("node")
+                 if node.get("package") in INSTALLERS and node.get("enabled", "true") == "true"
+                 and node.get("text", "").casefold() in choices), None)
+
+
 def wait_unknown_source(ui, deadline, receipt, allow_settings_button=False):
     last_stage = None
     stages = []
     while time.monotonic() < deadline:
         tree = ui.tree()
-        switches = [item for item in tree.iter("node")
-                    if item.get("package") == "com.android.settings"
-                    and item.get("checkable") == "true"]
-        if len(switches) == 1:
-            assert switches[0].get("checked") == "false", "Source permission was not revoked"
+        switch = source_switch(tree, receipt["install_source"])
+        if switch is not None:
+            assert switch.get("checked") == "false", "Source permission was not revoked"
             ui.capture("install-source-permission-denied", tree)
             receipt["observed_download_stages"] = stages
             return
         if allow_settings_button:
-            button = next((ui.named(tree, label, INSTALLERS)
-                           for label in ("Settings", "Настройки")
-                           if ui.named(tree, label, INSTALLERS) is not None), None)
+            button = system_action(tree, ("Settings", "Настройки"))
             if button is not None:
                 ui.capture("android-source-permission-request", tree)
                 ui.tap_node(button)
@@ -261,16 +397,14 @@ def wait_unknown_source(ui, deadline, receipt, allow_settings_button=False):
 
 def grant_source_and_back(ui, receipt):
     tree = ui.tree()
-    switches = [item for item in tree.iter("node")
-                if item.get("package") == "com.android.settings" and item.get("checkable") == "true"]
-    assert len(switches) == 1 and switches[0].get("checked") == "false"
-    ui.tap_node(switches[0])
+    switch = source_switch(tree, receipt["install_source"])
+    assert switch is not None and switch.get("checked") == "false"
+    ui.tap_node(switch)
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         tree = ui.tree()
-        checked = [item for item in tree.iter("node") if item.get("package") == "com.android.settings"
-                   and item.get("checkable") == "true" and item.get("checked") == "true"]
-        if len(checked) == 1:
+        checked = source_switch(tree, receipt["install_source"])
+        if checked is not None and checked.get("checked") == "true":
             ui.capture("install-source-permission-granted", tree)
             receipt["permission_back_at"] = time.monotonic()
             adb("shell", "input", "keyevent", "KEYCODE_BACK")
@@ -295,13 +429,16 @@ def finish_system_install(ui, info, receipt):
             assert len(paths) == 1 and paths[0].startswith("package:")
             assert adb("shell", "sha256sum", paths[0].removeprefix("package:")).split()[0] == info["sha256"]
             receipt["installed_apk_sha256"] = info["sha256"]
+            if ui.remote:
+                result_action = system_action(ui.tree(), ("Open", "Открыть", "Done", "Готово"))
+                if result_action is not None:
+                    receipt["installer_result_remote_action"] = result_action.get("text")
+                    ui.tap_node(result_action)
             return
         tree = ui.tree()
         # The app's own "Обновить" button is never a fallback. Permission
         # return must reach the genuine Android installer without a second tap.
-        button = next((ui.named(tree, label, INSTALLERS)
-                       for label in ("Install", "Update", "Установить", "Обновить")
-                       if ui.named(tree, label, INSTALLERS) is not None), None)
+        button = system_action(tree, ("Install", "Update", "Установить", "Обновить"))
         if button is not None and confirmed_at is None:
             ui.capture("android-install-confirmation", tree)
             confirmed_at = time.monotonic()
@@ -377,10 +514,33 @@ def verify_retained_ui(ui, selected):
     ui.capture("retained-theme")
 
 
+def device_form_factor(requested):
+    features = adb("shell", "pm", "list", "features")
+    television = "android.software.leanback" in features
+    size, density = adb("shell", "wm", "size"), adb("shell", "wm", "density")
+    assert "Override" not in size and "Override" not in density, "Use a real AVD profile, not a resized phone"
+    dimensions = re.search(r"Physical size:\s*(\d+)x(\d+)", size)
+    dpi = re.search(r"Physical density:\s*(\d+)", density)
+    assert dimensions and dpi, "Cannot verify emulator display geometry"
+    short_dp = min(map(int, dimensions.groups())) * 160 / int(dpi.group(1))
+    actual = "tv" if television else "tablet" if short_dp >= 600 else "phone"
+    assert actual == requested, f"Requested {requested} proof is running on an actual {actual} AVD"
+    return {"form_factor": actual, "leanback": television,
+            "physical_size": dimensions.group(0), "physical_density": int(dpi.group(1)),
+            "smallest_width_dp": short_dp}
+
+
+def files_directory_intent():
+    return ("-a", "android.intent.action.VIEW", "-t", "vnd.android.document/directory",
+            "-d", "content://com.android.externalstorage.documents/document/primary%3ADownload")
+
+
 def run(args, receipt, ui, folder):
     assert adb("shell", "getprop", "ro.kernel.qemu") == "1", "Only disposable CI emulators are allowed"
     assert int(adb("shell", "getprop", "ro.build.version.sdk")) >= 26
     receipt["disposable_emulator_verified"] = True
+    geometry = device_form_factor(args.form_factor)
+    ui.remote = args.form_factor == "tv"
     adb("root")
     adb("wait-for-device")
     assert adb("shell", "id", "-u") == "0", "This evidence scenario requires a standard root-enabled AVD"
@@ -388,10 +548,18 @@ def run(args, receipt, ui, folder):
         ("sdk", "ro.build.version.sdk"), ("release", "ro.build.version.release"),
         ("fingerprint", "ro.build.fingerprint"), ("abis", "ro.product.cpu.abilist"))}
     receipt["device"]["page_size"] = adb("shell", "getconf", "PAGE_SIZE")
+    receipt["device"].update(geometry)
     sdk = Path(os.environ["ANDROID_HOME"]) / "build-tools/35.0.0"
     info = apk_info(args.target, sdk)
     assert info["sha256"] == args.target_sha256, "Target is not the accepted exact signed candidate"
     receipt["target"] = info
+    if args.mode == "fresh-full":
+        resolver = adb("shell", "cmd", "package", "resolve-activity", "--brief", *files_directory_intent())
+        components = [line for line in resolver.splitlines() if re.fullmatch(r"[\w.]+/[\w.$]+", line)]
+        assert len(components) == 1 and components[0].split("/", 1)[0] in FILES_PACKAGES, (
+            "This image has no supported Android Files entry for a normal first APK installation; "
+            "ADB install is not a substitute for this user-facing proof")
+        receipt["files_activity"] = components[0]
     if installed() is not None:
         assert args.reset_fixture, "Use a fresh AVD or explicitly allow disposable fixture replacement"
         adb("uninstall", PACKAGE)
@@ -406,11 +574,10 @@ def run(args, receipt, ui, folder):
         adb("push", str(full), destination)
         receipt["adb_transport_seconds"] = time.monotonic() - started
         assert adb("shell", "sha256sum", destination).split()[0] == info["sha256"]
-        adb("shell", "am", "start", "-W", "-a", "android.intent.action.VIEW", "-t", "vnd.android.document/directory",
-            "-d", "content://com.android.externalstorage.documents/document/primary%3ADownload")
+        adb("shell", "am", "start", "-W", *files_directory_intent())
         entry = ui.wait("Phantom-public-full.apk")
         source = entry.get("package")
-        assert source in {"com.android.documentsui", "com.google.android.documentsui"}
+        assert source in FILES_PACKAGES
         adb("shell", "appops", "set", source, "REQUEST_INSTALL_PACKAGES", "deny")
         receipt["install_source"] = source
         receipt["operation_started"] = time.monotonic()
@@ -424,6 +591,7 @@ def run(args, receipt, ui, folder):
         receipt["updater_under_test"] = previous
         stage_previous(args.previous, previous, receipt)
         selected = seed_ui_data(ui)
+        receipt["install_source"] = PACKAGE
         adb("shell", "appops", "set", PACKAGE, "REQUEST_INSTALL_PACKAGES", "deny")
         patch = None
         if args.mode == "published":
@@ -480,6 +648,8 @@ def main():
     parser.add_argument("--target", required=True, type=Path)
     parser.add_argument("--target-sha256", required=True)
     parser.add_argument("--previous", type=Path)
+    parser.add_argument("--form-factor", choices=("phone", "tablet", "tv"), default="phone",
+                        help="actual AVD profile; TV uses verified D-pad focus for every UI action")
     parser.add_argument("--reset-fixture", action="store_true")
     parser.add_argument("--kill-before-return", action="store_true")
     parser.add_argument("--timeout", type=int, default=600)
@@ -507,6 +677,10 @@ def main():
         # preference contents are included in the evidence bundle.
         receipt.pop("operation_started", None)
         receipt.pop("permission_back_at", None)
+        receipt["input_mode"] = "dpad" if ui.remote else "touch"
+        if ui.remote:
+            receipt["verified_remote_center_actions"] = len(ui.remote_actions)
+            (ui.evidence / "remote-actions.json").write_text(json.dumps(ui.remote_actions, indent=2, ensure_ascii=False) + "\n")
         (ui.evidence / "result.json").write_text(json.dumps(receipt, indent=2, ensure_ascii=False) + "\n")
         print("PHANTOM_OTA_UI " + json.dumps(receipt, ensure_ascii=False), flush=True)
         if receipt.get("disposable_emulator_verified"):

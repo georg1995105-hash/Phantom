@@ -101,6 +101,8 @@ jobs:
     if: needs.resolve.outputs.ota_mode == 'none'
     runs-on: ubuntu-24.04
     timeout-minutes: 55
+    env:
+      APK_DIGEST: ${{ needs.resolve.outputs.digest }}
     strategy:
       fail-fast: false
       matrix:
@@ -248,6 +250,8 @@ jobs:
             timeout 8s adb shell dumpsys activity exit-info xyz.wraithnet.phantom > "$evidence/phantom-exit-info.txt" 2>&1
             timeout 8s adb shell dumpsys window > "$evidence/window.txt" 2>&1
             timeout 8s adb shell dumpsys input > "$evidence/input.txt" 2>&1
+            timeout 8s adb shell ip -6 addr > "$evidence/ipv6-addresses.txt" 2>&1
+            timeout 8s adb shell ip -6 route show table all > "$evidence/ipv6-routes.txt" 2>&1
             timeout 8s adb shell dumpsys package xyz.wraithnet.phantom > "$evidence/package.txt" 2>&1
             timeout 12s adb shell uiautomator dump /sdcard/phantom-final-ui.xml > "$evidence/ui-dump-result.txt" 2>&1
             timeout 8s adb shell cat /sdcard/phantom-final-ui.xml > "$evidence/ui.xml" 2>&1
@@ -277,6 +281,8 @@ jobs:
             phone-api37)
               test "$sdk" = 37
               python3 scripts/ci_upgrade.py previous.apk app/build/outputs/apk/release/phantom-universal-release.apk 2>&1 | tee "$evidence/scenario.log"
+              python3 scripts/ci_endpoint_proof.py --apk signed/Phantom.apk --expected-apk-sha256 "${APK_DIGEST#sha256:}" --fixture tuic-fallback-v4 2>&1 | tee "$evidence/endpoint-v4.log"
+              python3 scripts/ci_endpoint_proof.py --apk signed/Phantom.apk --expected-apk-sha256 "${APK_DIGEST#sha256:}" --fixture tuic-fallback-v6 2>&1 | tee "$evidence/endpoint-v6.log"
               ;;
             tablet-api37)
               test "$sdk" = 37
@@ -356,7 +362,6 @@ jobs:
             theme-screens/*.png
             modern-device-diagnostics/
             ${{ runner.temp }}/phantom-endpoint-fixture/dns.log
-            endpoint-screens/
           retention-days: 7
           if-no-files-found: warn
 
@@ -364,10 +369,37 @@ jobs:
     needs: resolve
     if: github.event_name == 'workflow_dispatch' && needs.resolve.outputs.ota_mode != 'none'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - device: phone
+            api: 35
+            target: default
+            arch: x86_64
+            profile: pixel_6
+            ram: 4096M
+            memory: 4096
+          - device: tablet
+            api: 35
+            target: default
+            arch: x86_64
+            profile: pixel_c
+            ram: 4096M
+            memory: 4096
+          - device: tv
+            api: 30
+            target: android-tv
+            arch: x86
+            profile: tv_1080p
+            ram: 3072M
+            memory: 3072
     env:
       OTA_MODE: ${{ needs.resolve.outputs.ota_mode }}
       APK_DIGEST: ${{ needs.resolve.outputs.digest }}
+      OTA_DEVICE: ${{ matrix.device }}
+      OTA_API: ${{ matrix.api }}
     steps:
       - name: Checkout exact signed APK source without write credentials
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -437,6 +469,19 @@ jobs:
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs previous-0.3.47.apk | grep -Fx 'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
           "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging previous-0.3.47.apk | grep -E "^package: name='xyz.wraithnet.phantom' versionCode='74' versionName='0.3.47' "
 
+      - name: Install verified Android TV image for system installer proof
+        if: matrix.device == 'tv'
+        run: |
+          set -euo pipefail
+          archive=$(mktemp "$RUNNER_TEMP/android-tv-ota.XXXXXX.zip")
+          trap 'rm -f "$archive"' EXIT
+          curl -fsSL --max-time 120 -o "$archive" https://dl.google.com/android/repository/sys-img/android-tv/x86-30_r04.zip
+          printf '%s  %s\n' da16c0dbf88fecbc4b64912c184bc0d6c955c9483a5894cca47f55f6744c02d3 "$archive" | sha256sum -c -
+          image_root="$ANDROID_HOME/system-images/android-30/android-tv"
+          mkdir -p "$image_root"
+          unzip -oq "$archive" -d "$image_root"
+          sdkmanager --list_installed | grep -F 'system-images;android-30;android-tv;x86'
+
       - name: Prepare one OTA scenario with failure evidence
         run: |
           set -euo pipefail
@@ -464,9 +509,9 @@ jobs:
           }
           test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
           trap collect_evidence EXIT
-          test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 35
+          test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = "$OTA_API"
           adb shell df -k /data > "$evidence/data-before.txt"
-          args=("$OTA_MODE" --target signed/Phantom.apk --target-sha256 "${APK_DIGEST#sha256:}" --reset-fixture)
+          args=("$OTA_MODE" --form-factor "$OTA_DEVICE" --target signed/Phantom.apk --target-sha256 "${APK_DIGEST#sha256:}" --reset-fixture)
           case "$OTA_MODE" in
             resume-fixture|published) args+=(--previous previous-0.3.47.apk --kill-before-return) ;;
             fresh-full) ;;
@@ -476,17 +521,17 @@ jobs:
           SH
           bash -n "$RUNNER_TEMP/ota-ui-check.sh"
 
-      - name: Exercise the selected OTA UI path on a rootable Android 15 emulator
+      - name: Exercise the exact APK through the system installer on ${{ matrix.device }}
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
-          api-level: 35
-          target: default
-          arch: x86_64
-          profile: pixel_6
-          ram-size: 4096M
-          avd-name: phantom-ota-ui
+          api-level: ${{ matrix.api }}
+          target: ${{ matrix.target }}
+          arch: ${{ matrix.arch }}
+          profile: ${{ matrix.profile }}
+          ram-size: ${{ matrix.ram }}
+          avd-name: phantom-ota-${{ matrix.device }}
           disk-size: 6144M
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -memory 4096
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -memory ${{ matrix.memory }}
           disable-animations: true
           script: bash "$RUNNER_TEMP/ota-ui-check.sh"
 
@@ -494,7 +539,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: signed-ota-ui-${{ needs.resolve.outputs.ota_mode }}
+          name: signed-ota-ui-${{ needs.resolve.outputs.ota_mode }}-${{ matrix.device }}
           path: ota-install-evidence/
           retention-days: 7
           if-no-files-found: warn

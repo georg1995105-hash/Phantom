@@ -364,8 +364,13 @@ jobs:
             }
           fi
           tag="v$version"
-          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" >/dev/null 2>&1; then
+          if release_headers=$(gh api --include --silent "repos/$GITHUB_REPOSITORY/releases/tags/$tag"); then
             echo "::error::Release $tag already exists"; exit 1
+          else
+            read -r protocol status remainder <<< "$release_headers"
+            if [[ "$protocol" != HTTP/* || "$status" != 404 ]]; then
+              echo "::error::Could not establish whether release $tag exists"; exit 1
+            fi
           fi
           previous=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
           gh api "repos/$GITHUB_REPOSITORY/contents/app/build.gradle.kts?ref=$previous" \
@@ -411,6 +416,47 @@ jobs:
           CHANNEL: ${{ inputs.release_channel }}
         run: |
           set -euo pipefail
+          # Keep this validator in the trusted workflow, not candidate source.
+          # matching-refs returns [] for a missing tag; any API/auth/network
+          # failure must stop publication instead of being treated as absence.
+          cat > "$RUNNER_TEMP/verify-release-tag.sh" <<'BASH'
+          set -euo pipefail
+          tag="$1"
+          expected="$2"
+          presence="$3"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[1-9][0-9]*)?$ ]]
+          [[ "$expected" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$presence" == allow-missing || "$presence" == required ]]
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" |
+            jq -c --arg name "refs/tags/$tag" '
+              if type != "array" then error("Expected Git reference array")
+              elif (all(.[]; type == "object" and (.ref | type) == "string" and
+                (.object | type) == "object") | not) then error("Malformed Git reference")
+              else [.[] | select(.ref == $name)] |
+                if length > 1 then error("Ambiguous Git tag") else .[0] // null end
+              end')
+          if [[ "$ref" == null ]]; then
+            if [[ "$presence" == allow-missing ]]; then exit 0; fi
+            echo "::error::Published release tag $tag is missing"; exit 1
+          fi
+          object=$(jq -ce '.object | select(type == "object")' <<< "$ref")
+          for depth in {1..16}; do
+            kind=$(jq -er '.type | select(. == "commit" or . == "tag")' <<< "$object")
+            sha=$(jq -er '.sha | select(type == "string")' <<< "$object")
+            [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
+            if [[ "$kind" == commit ]]; then
+              if [[ "$sha" != "$expected" ]]; then
+                echo "::error::Tag $tag resolves to $sha, expected $expected"; exit 1
+              fi
+              echo "Verified release tag $tag -> $sha"
+              exit 0
+            fi
+            object=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" |
+              jq -ce '.object | select(type == "object")')
+          done
+          echo "::error::Tag $tag has an unsupported annotation chain"; exit 1
+          BASH
+          bash "$RUNNER_TEMP/verify-release-tag.sh" "$TAG" "$SOURCE_SHA" allow-missing
           flags=(--latest)
           if [[ "$CHANNEL" == beta ]]; then flags=(--prerelease --latest=false); fi
           files=(release-assets/phantom-universal-release.apk)
@@ -424,11 +470,13 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
           TAG: ${{ steps.meta.outputs.tag }}
           CHANNEL: ${{ inputs.release_channel }}
           PREVIOUS_STABLE: ${{ steps.meta.outputs.previous_stable }}
         run: |
           set -euo pipefail
+          bash "$RUNNER_TEMP/verify-release-tag.sh" "$TAG" "$SOURCE_SHA" required
           sha="sha256:$(sha256sum release-assets/phantom-universal-release.apk | cut -d' ' -f1)"
           expected_beta=false
           if [[ "$CHANNEL" == beta ]]; then expected_beta=true; fi

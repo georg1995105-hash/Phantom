@@ -12,6 +12,7 @@ import android.os.Process
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import xyz.wraithnet.phantom.BuildConfig
 
 /**
  * A started AND bound Android service in the dedicated :singbox process.
@@ -35,12 +36,9 @@ class SingBoxWorkerService : VpnService() {
     // release an orphan if the controlling process never comes back.
     private val orphanCleanup = Runnable {
         if (!destroyed && !boundClient) {
-            val orphan = activeSessionId
-            if (orphan != null) submit {
-                if (!boundClient && activeSessionId == orphan) {
-                    retireProcess("управляющий процесс не переподключился")
-                }
-            }
+            // Never queue retirement behind the native operation whose owner
+            // disappeared. Main remains responsive even if Go startup hangs.
+            retireProcess("управляющий процесс не переподключился")
         }
     }
     @Volatile private var destroyed = false
@@ -88,6 +86,7 @@ class SingBoxWorkerService : VpnService() {
      * No reusable Go state crosses a session boundary.
      */
     private fun retireProcess(reason: String) {
+        destroyed = true
         lastStopReason = reason
         activeSessionId = null
         leaseStartIds.clear()
@@ -110,6 +109,8 @@ class SingBoxWorkerService : VpnService() {
                     val requestedBridgePort = message.data.getInt(KEY_BRIDGE_PORT, 0).takeIf { it != 0 }
                     val bridgePassword = message.data.getString(KEY_BRIDGE_PASSWORD).orEmpty()
                     val resolvedServerIp = message.data.getString(KEY_RESOLVED_SERVER_IP)
+                    val testDelay = if (BuildConfig.DEBUG)
+                        message.data.getLong(KEY_TEST_START_DELAY_MS).coerceIn(0L, 60_000L) else 0L
                     val recipient = message.replyTo
                     if (!submit {
                         try {
@@ -124,6 +125,8 @@ class SingBoxWorkerService : VpnService() {
                             // Publish ownership BEFORE JNI; STOP remains able to end a stuck start.
                             activeSessionId = id
                             val raw = VpnProfileSnapshotStore.read(this@SingBoxWorkerService, profileRef)
+                            runCatching { recipient?.send(Message.obtain(null, MSG_STARTING, 0, Process.myPid())) }
+                            if (testDelay > 0) Thread.sleep(testDelay)
                             val port = backend.start(raw, requestedBridgePort = requestedBridgePort,
                                 bridgePassword = bridgePassword, resolvedServerIp = resolvedServerIp)
                             lastStopReason = "запущен"
@@ -241,10 +244,12 @@ class SingBoxWorkerService : VpnService() {
         const val MSG_PING = 5
         const val MSG_PONG = 6
         const val MSG_STOPPED = 7
+        const val MSG_STARTING = 8
         const val KEY_PROFILE_REF = "profile_ref"
         const val KEY_BRIDGE_PORT = "bridge_port"
         const val KEY_BRIDGE_PASSWORD = "bridge_password"
         const val KEY_RESOLVED_SERVER_IP = "resolved_server_ip"
+        const val KEY_TEST_START_DELAY_MS = "test_start_delay_ms"
         const val KEY_SESSION = "session"
         const val KEY_ERROR = "error"
         const val KEY_STOP_REASON = "stop_reason"

@@ -37,8 +37,11 @@ class VpnRecoveryAndLabelTest {
             }
         }
         val probes = xyz.wraithnet.phantom.data.ConnectivityProbePlan.forConfig("{\"outbounds\":[]}")
-        assertTrue("Sparse reconnect must not turn into a long polling burst",
+        assertTrue("Primary egress proof has a finite HTTP budget",
             probes.sumOf { it.timeoutMs.toLong() + it.pauseBeforeMs } <= 13_000L)
         assertEquals(4, probes.size)
+        val alternate = xyz.wraithnet.phantom.data.ConnectivityProbePlan.forEndpointCandidate("{\"outbounds\":[]}")
+        assertEquals("A quiet tick may check only one alternate using two sites", 2, alternate.size)
+        assertTrue(alternate.sumOf { it.timeoutMs.toLong() + it.pauseBeforeMs } <= 7_000L)
     }
 }

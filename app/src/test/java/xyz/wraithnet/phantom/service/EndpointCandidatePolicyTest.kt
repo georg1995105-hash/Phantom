@@ -37,4 +37,24 @@ class EndpointCandidatePolicyTest {
             listOf("192.0.2.1", "192.0.2.1", "192.0.2.2", "192.0.2.3"),
             setOf("192.0.2.2"), "192.0.2.1"))
     }
+
+    @Test fun quietTickRevisitsFormerlyFailedAddressWithoutResettingFastBudget() {
+        val addresses = (1..4).map { "192.0.2.$it" }
+        val exhausted = addresses.toSet()
+        assertTrue(EndpointCandidatePolicy.remaining(addresses, exhausted, addresses[0]).isEmpty())
+        var previous: String? = null
+        val ticks = (1..4).map {
+            EndpointCandidatePolicy.nextQuiet(addresses, addresses[0], previous).also { previous = it }
+        }
+        assertEquals(listOf("192.0.2.2", "192.0.2.3", "192.0.2.4", "192.0.2.2"), ticks)
+        assertTrue("A quiet probe must not replenish the fast burst",
+            EndpointCandidatePolicy.remaining(addresses, exhausted, addresses[0]).isEmpty())
+    }
+
+    @Test fun quietDnsRefreshUsesNewAddressesAndNeverReprobesActivePin() {
+        assertEquals("2001:db8::2", EndpointCandidatePolicy.nextQuiet(
+            listOf("192.0.2.1", "2001:db8::2"), "192.0.2.1", "192.0.2.99"))
+        assertNull(EndpointCandidatePolicy.nextQuiet(emptyList(), "192.0.2.1", null))
+        assertNull(EndpointCandidatePolicy.nextQuiet(listOf("192.0.2.1"), "192.0.2.1", null))
+    }
 }

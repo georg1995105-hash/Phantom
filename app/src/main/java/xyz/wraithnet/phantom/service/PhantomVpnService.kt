@@ -100,6 +100,7 @@ class PhantomVpnService : VpnService() {
     private var singBoxResolvedServerIp: String? = null
     @Volatile private var endpointFallbackJob: Job? = null
     private val endpointAttempts = linkedSetOf<String>()
+    private var endpointQuietLast: String? = null
     private var endpointHealthySince = 0L
     private var singBoxRecoveryJob: Job? = null
     private var singBoxRecoveryAttempts = 0
@@ -202,6 +203,7 @@ class PhantomVpnService : VpnService() {
                         endpointFallbackJob?.cancel()
                         endpointFallbackJob = null
                         endpointAttempts.clear()
+                        endpointQuietLast = null
                         endpointHealthySince = 0L
                         reconcileAttempts = 0
                         reconcileJob?.cancel()
@@ -769,10 +771,12 @@ class PhantomVpnService : VpnService() {
                 if (quietOnly) {
                     // The 15-minute continuation is verification-only. A core
                     // dying during this wait gets its own crash-budget path;
-                    // this task must never become another native START.
+                    // this task must never become a full START/TUN replacement.
+                    // A separately proven alternate endpoint may replace only
+                    // sing-box after this live-path verification fails.
                     if (running && controller != null && vpnInterface != null &&
                         (singBoxPinnedPort == null || singBoxSession != null) && state != STATUS_CONNECTED)
-                        verifyCurrentTunnel()
+                        verifyCurrentTunnel(quietEndpointCheck = true)
                     return@withLock
                 }
                 if (!running) {
@@ -789,12 +793,12 @@ class PhantomVpnService : VpnService() {
     }
 
     /** Invalidate previous proof and verify through the live TUN's local route. */
-    private fun verifyCurrentTunnel() {
+    private fun verifyCurrentTunnel(quietEndpointCheck: Boolean = false) {
         val target = verificationTarget ?: return
         val session = Any()
         verificationSession = session
         scheduleVerification(session, target.config, target.port, target.password,
-            target.singBoxPort, commandEpoch.get())
+            target.singBoxPort, commandEpoch.get(), quietEndpointCheck)
     }
 
     /**
@@ -813,6 +817,7 @@ class PhantomVpnService : VpnService() {
         password: String,
         singBoxPort: Int?,
         epoch: Long,
+        quietEndpointCheck: Boolean,
     ) {
         verificationJob?.cancel()
         verificationJob = ioScope.launch {
@@ -876,7 +881,7 @@ class PhantomVpnService : VpnService() {
                 }
                 updateNotification(if (verified) "VPN подключён" else "VPN · связь не подтверждена")
                 if (!verified) {
-                    scheduleEndpointFallback()
+                    scheduleEndpointFallback(quiet = quietEndpointCheck)
                     scheduleReconciliation()
                 }
             }
@@ -888,19 +893,24 @@ class PhantomVpnService : VpnService() {
      * does not fall through its A/AAAA list after a failed QUIC handshake.
      * Probe at most four addresses of this exact hostname in the isolated
      * latency worker, then replace only sing-box after positive HTTPS proof.
+     * A long outage permits one alternate per 15-minute quiet tick, with fresh
+     * DNS and round-robin selection; it never refills the fast four-address burst.
      * A failed control website alone never retires a potentially healthy core.
      */
-    private fun scheduleEndpointFallback(refresh: Boolean = false) {
+    private fun scheduleEndpointFallback(refresh: Boolean = false, quiet: Boolean = false) {
         if (endpointFallbackJob?.isActive == true || !running || !requested || destroyed ||
             singBoxSession == null || singBoxRecoveryJob?.isActive == true) return
         val raw = singBoxRaw ?: return
         val uri = runCatching { ShareLinkCodec.endpointUri(raw) }.getOrNull() ?: return
         val host = uri.host?.removeSurrounding("[", "]") ?: return
         if (!uri.scheme.equals("tuic", true) || ':' in host || host.all { it.isDigit() || it == '.' }) return
-        if (SingBoxRecoveryPolicy.attemptsAfterHealthyPeriod(endpointAttempts.size,
-                endpointHealthySince, SystemClock.elapsedRealtime()) == 0) endpointAttempts.clear()
+        if (endpointHealthySince > 0 && SingBoxRecoveryPolicy.attemptsAfterHealthyPeriod(1,
+                endpointHealthySince, SystemClock.elapsedRealtime()) == 0) {
+            endpointAttempts.clear()
+            endpointQuietLast = null
+        }
         endpointHealthySince = 0L
-        if (!refresh && endpointAttempts.size >= EndpointCandidatePolicy.MAX_ATTEMPTS) return
+        if (!refresh && !quiet && endpointAttempts.size >= EndpointCandidatePolicy.MAX_ATTEMPTS) return
         val target = verificationTarget ?: return
         val currentWorker = singBoxSession ?: return
         val route = runCatching { physicalRoute() }.getOrNull() ?: return
@@ -917,6 +927,8 @@ class PhantomVpnService : VpnService() {
                 if (!isActive) return@search
                 val candidates = mutex.withLock {
                     if (!current()) return@withLock emptyList<String?>()
+                    if (quiet) return@withLock listOfNotNull(EndpointCandidatePolicy.nextQuiet(
+                        addresses, singBoxResolvedServerIp, endpointQuietLast))
                     val addressesToTry = EndpointCandidatePolicy.remaining(addresses,
                         endpointAttempts, singBoxResolvedServerIp)
                     // A network change must remove an earlier numeric pin once
@@ -924,11 +936,12 @@ class PhantomVpnService : VpnService() {
                     if (refresh && singBoxResolvedServerIp != null) listOf<String?>(null) + addressesToTry
                     else addressesToTry
                 }
-                val checks = ConnectivityProbePlan.forConfig(target.config).take(2)
+                val checks = ConnectivityProbePlan.forEndpointCandidate(target.config)
                 for (candidate in candidates) {
                     val mayProbe = mutex.withLock {
                         if (!current()) false
                         else if (candidate == null) true
+                        else if (quiet) { endpointQuietLast = candidate; true }
                         else if (candidate in endpointAttempts ||
                             endpointAttempts.size >= EndpointCandidatePolicy.MAX_ATTEMPTS) false
                         else { endpointAttempts.add(candidate); true }
@@ -1034,6 +1047,7 @@ class PhantomVpnService : VpnService() {
         endpointFallbackJob?.cancel()
         endpointFallbackJob = null
         endpointAttempts.clear()
+        endpointQuietLast = null
         endpointHealthySince = 0L
         singBoxResolvedServerIp = null
         singBoxPinnedPort = null

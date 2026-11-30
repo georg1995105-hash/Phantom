@@ -65,7 +65,7 @@ class XrayCancellationAndroidTest {
     }
 
     private fun sendPhysicalPacket() {
-        shell("""sh -c 'printf "guard-probe" | toybox nc -w 2 -W 2 10.0.2.2 34304'""")
+        ShellSocketProbe.exchange("10.0.2.2", 34304, "guard-probe".toByteArray(), timeoutSeconds = 2)
     }
 
     private fun assertBlocked() {
@@ -77,7 +77,9 @@ class XrayCancellationAndroidTest {
     private fun assertTunTransfer() {
         // This address has no direct route to the origin. Only the XHTTP fixture
         // rewrites it to the HTTP responder, so HTTP success proves real TUN IO.
-        val response = shell("""sh -c 'printf "GET /XrayCancellation HTTP/1.1\r\nHost: 198.18.0.1:34301\r\nConnection: close\r\n\r\n" | toybox nc -w 5 -W 8 198.18.0.1 34301'""")
+        val response = ShellSocketProbe.exchange("198.18.0.1", 34301,
+            "GET /XrayCancellation HTTP/1.1\r\nHost: 198.18.0.1:34301\r\nConnection: close\r\n\r\n".toByteArray(),
+            timeoutSeconds = 8).toString(Charsets.US_ASCII)
         assertTrue("Second UID did not transfer TCP through the Android TUN", Regex("HTTP/1\\.[01] 204\\b").containsMatchIn(response))
     }
 

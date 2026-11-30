@@ -124,7 +124,12 @@ internal class SingBoxBridge(
             val binder = remote ?: error("Процесс sing-box не подключён")
             val receiver = Messenger(object : Handler(Looper.getMainLooper()) {
                 override fun handleMessage(message: Message) {
+                    if (stopping || cancelled) return
                     when (message.what) {
+                        SingBoxWorkerService.MSG_STARTING -> {
+                            workerPid = message.arg2
+                            return
+                        }
                         SingBoxWorkerService.MSG_STARTED -> {
                             port.set(message.arg1)
                             workerPid = message.arg2

@@ -24,4 +24,12 @@ internal object EndpointCandidatePolicy {
     fun remaining(answers: List<String>, attempted: Set<String>, active: String?): List<String> =
         ordered(answers).filter { it != active && it !in attempted }
             .take((MAX_ATTEMPTS - attempted.size).coerceAtLeast(0))
+
+    /** Exactly one alternate per quiet tick, including previously failed peers. */
+    fun nextQuiet(answers: List<String>, active: String?, previous: String?): String? {
+        val candidates = ordered(answers).filter { it != active }
+        if (candidates.isEmpty()) return null
+        val before = previous?.let { candidates.indexOf(it) } ?: -1
+        return candidates[(before + 1) % candidates.size]
+    }
 }

@@ -65,28 +65,33 @@ class TuicEndpointFallbackAndroidTest {
     }
 
     private fun assertTunTraffic() {
-        val response = shell("""sh -c 'printf "GET /EndpointFallback HTTP/1.1\r\nHost: 198.18.0.1:34301\r\nConnection: close\r\n\r\n" | toybox nc -w 5 -W 8 198.18.0.1 34301'""")
+        val response = ShellSocketProbe.exchange("198.18.0.1", 34301,
+            "GET /EndpointFallback HTTP/1.1\r\nHost: 198.18.0.1:34301\r\nConnection: close\r\n\r\n".toByteArray(),
+            timeoutSeconds = 8)
         assertTrue("TCP did not pass through the unchanged Android TUN",
             Regex("HTTP/1\\.[01] 204\\b").containsMatchIn(response.toString(Charsets.US_ASCII)))
         val query = byteArrayOf(0x61, 0x42, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
             5) + "entry".toByteArray() + byteArrayOf(7) + "phantom".toByteArray() +
             byteArrayOf(4) + "test".toByteArray() + byteArrayOf(0, 0, 1, 0, 1)
-        val escaped = query.joinToString("") { "\\%03o".format(it.toInt() and 255) }
-        val dns = shell("sh -c 'printf \"$escaped\" | toybox nc -u -w 4 -W 5 198.18.0.1 34303'")
+        val dns = ShellSocketProbe.exchange("198.18.0.1", 34303, query, udp = true, timeoutSeconds = 5)
         assertTrue("UDP DNS did not pass through the unchanged Android TUN", dns.size >= 12)
         assertEquals(0x61, dns[0].toInt() and 255)
         assertEquals(0x42, dns[1].toInt() and 255)
         assertEquals(0x80, dns[2].toInt() and 0x80)
+        assertEquals("DNS returned a resolver error", 0, dns[3].toInt() and 15)
+        assertEquals(0, dns[6].toInt() and 255)
         assertEquals(1, dns[7].toInt() and 255)
+        assertArrayEquals("UDP DNS returned a different answer",
+            byteArrayOf(10, 0, 2, 2), dns.takeLast(4).toByteArray())
     }
 
     private fun verify(case: String, host: String, family6: Boolean) = runBlocking {
         val assets = instrumentation.context.assets
         assumeTrue("Requires disposable CI protocol peers", "peers.json" in assets.list("").orEmpty())
         val peers = JSONObject(assets.open("peers.json").bufferedReader().use { it.readText() })
-        // The IPv6 case is an explicit separate gate only on a runner/AVD with
-        // real IPv6 transport. Its omission is recorded as not tested, not passed.
-        assumeTrue("No $case endpoint fixture was provisioned", peers.has(case))
+        // CI provisions both families. Missing IPv6 transport or fixture must
+        // remain an explicit failed gate instead of silently turning green.
+        assertTrue("Required $case endpoint fixture was not provisioned", peers.has(case))
         val raw = peers.getString(case) + "#Germany-TUIC-Fallback"
         val prefs = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
         val oldMode = prefs.getString("app_route_mode", null)
@@ -111,7 +116,10 @@ class TuicEndpointFallbackAndroidTest {
             val xray = pid("xray")
             val firstWorker = pid("singbox")
             val tun = tunIndex()
-            val since = VpnRuntimeBridge.snapshot(context).connectedSince
+            val initial = VpnRuntimeBridge.snapshot(context)
+            assertNotEquals("Initial blackholed path was incorrectly declared Connected",
+                PhantomVpnService.STATUS_CONNECTED, initial.status)
+            val since = initial.connectedSince
             await(100_000, "A blackholed first DNS address prevented automatic same-node recovery") {
                 assertEquals("Address recovery replaced the live Xray process", xray, pid("xray"))
                 assertEquals("Address recovery replaced the Android TUN", tun, tunIndex())
