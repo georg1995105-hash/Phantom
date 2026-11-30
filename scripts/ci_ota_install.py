@@ -440,11 +440,29 @@ def seed_ui_data(ui, baseline_version, inspect_private=True):
         tree = ui.tree()
         row = ui.named(tree, "Выбрать сервер " + chosen, {PACKAGE})
         assert row is not None
-        left, top, right, bottom = ui.bounds(row)
-        favorites = [node for node in tree.iter("node")
-                     if node.get("package") == PACKAGE and node.get("content-desc") == "В избранное"
-                     and (box := ui.visible_bounds(node)) is not None
-                     and left <= box[0] < box[2] <= right and top <= box[1] < box[3] <= bottom]
+        # The authenticated .47 TV layout exposes the favorite as a sibling
+        # of the server-selection node, not a descendant inside its bounds.
+        # Find the smallest actual enclosing row with exactly this one server.
+        parents = {child: parent for parent in tree.iter() for child in parent}
+        owner = row
+        favorites = []
+        while owner in parents:
+            owner = parents[owner]
+            selectors = [node for node in owner.iter("node")
+                         if node.get("package") == PACKAGE
+                         and node.get("content-desc", "").startswith("Выбрать сервер ")]
+            if selectors != [row]:
+                break
+            bounds = ui.visible_bounds(owner)
+            if bounds is None:
+                continue
+            left, top, right, bottom = bounds
+            favorites = [node for node in owner.iter("node")
+                         if node.get("package") == PACKAGE and node.get("content-desc") == "В избранное"
+                         and (box := ui.visible_bounds(node)) is not None
+                         and left <= box[0] < box[2] <= right and top <= box[1] < box[3] <= bottom]
+            if favorites:
+                break
         assert len(favorites) == 1, "The chosen TV server must expose its own favorite action"
         ui.tap_node(favorites[0])
     ui.tap("Настройки")
@@ -1000,8 +1018,14 @@ def verify_geo_assets_after_ui_start(ui, apk, version_code, *, legacy):
                 ui.capture(f"geo-{version_code}-vpn-permission", tree)
                 ui.tap_node(consent)
                 continue
-            if any(ui.named(tree, name, {PACKAGE}) is not None
-                   for name in ("Отменить подключение", "Отключить VPN")):
+            # .47 phone ConnectionPage has a disabled spinner and the exact
+            # visible status "Подключение…" rather than .49's cancel action.
+            # Only the pinned legacy baseline may use that observed START state;
+            # verify_runtime_assets still checks both actual installed-file hashes.
+            start_names = ("Отменить подключение", "Отключить VPN")
+            if legacy and version_code == 74:
+                start_names += ("Подключение…",)
+            if any(ui.named(tree, name, {PACKAGE}) is not None for name in start_names):
                 ui.capture(f"geo-{version_code}-ordinary-start", tree)
                 break
             time.sleep(.25)
@@ -1015,12 +1039,33 @@ def verify_geo_assets_after_ui_start(ui, apk, version_code, *, legacy):
         raise
     finally:
         try:
-            tree = ui.tree()
-            stop = next((node for name in ("Отменить подключение", "Отключить VPN")
-                         if (node := ui.named(tree, name, {PACKAGE})) is not None), None)
-            if stop is not None:
-                ui.tap_node(stop)
-            ui.wait("Отключено", seconds=45, packages={PACKAGE})
+            if legacy and version_code == 74:
+                # The .47 spinner is intentionally disabled while connecting.
+                # Wait for the normal STOP control or terminal connection error
+                # from the reserved endpoint; never use force-stop as a pass.
+                deadline = time.monotonic() + 45
+                while True:
+                    tree = ui.tree()
+                    stop = ui.named(tree, "Отключить VPN", {PACKAGE})
+                    if stop is not None:
+                        ui.tap_node(stop)
+                        ui.wait("Отключено", seconds=45, packages={PACKAGE})
+                        break
+                    if any(ui.named(tree, name, {PACKAGE}) is not None
+                           for name in ("Отключено", "Соединение не установлено")):
+                        links = adb("shell", "ip", "-o", "link", "show", timeout=8)
+                        if not re.search(r"(?m)^\d+:\s+tun\d+(?:@[^:]+)?:", links):
+                            ui.capture("geo-74-legacy-terminal-no-tun", tree)
+                            break
+                    assert time.monotonic() < deadline, "Legacy geo START did not reach STOP or a terminal no-TUN state"
+                    time.sleep(.25)
+            else:
+                tree = ui.tree()
+                stop = next((node for name in ("Отменить подключение", "Отключить VPN")
+                             if (node := ui.named(tree, name, {PACKAGE})) is not None), None)
+                if stop is not None:
+                    ui.tap_node(stop)
+                ui.wait("Отключено", seconds=45, packages={PACKAGE})
         except Exception as stop_error:
             # Cleanup only this disposable app after a failed UI STOP. This
             # never turns a failed check into a successful proof.
