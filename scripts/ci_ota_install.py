@@ -43,6 +43,7 @@ INSTALLERS = {"com.android.packageinstaller", "com.google.android.packageinstall
               "com.android.permissioncontroller", "com.google.android.permissioncontroller"}
 SETTINGS_PACKAGES = {"com.android.settings", "com.android.tv.settings", "com.google.android.tv.settings"}
 FILES_PACKAGES = {"com.android.documentsui", "com.google.android.documentsui"}
+TV_SOURCE_PACKAGE = "xyz.wraithnet.otatestfiles"
 FIXTURE_NAME = "OtaKeepCheck"
 
 
@@ -480,7 +481,8 @@ def source_switch(tree, source):
                 and item.get("checkable") == "true"]
     # Some TV Settings versions show every source instead of a single-app
     # page. Match the requested source's own row, never the first switch.
-    names = {"phantom"} if source == PACKAGE else {"files", "файлы", "documents", "документы"}
+    names = ({"phantom"} if source == PACKAGE else {"ota test files"} if source == TV_SOURCE_PACKAGE
+             else {"files", "файлы", "documents", "документы"})
     if len(switches) == 1 and (switches[0].get("package") == "com.android.settings" or
             any(node.get("package") in SETTINGS_PACKAGES and node.get("text", "").casefold() in names
                 for node in tree.iter("node"))):
@@ -763,7 +765,8 @@ def wait_unknown_source(ui, deadline, receipt, allow_settings_button=False):
 
 def verify_install_source_permission(ui, receipt):
     source = receipt["install_source"]
-    assert source == PACKAGE or source in FILES_PACKAGES, "Unexpected installation source"
+    assert (source == PACKAGE or source in FILES_PACKAGES or
+            (source == TV_SOURCE_PACKAGE and receipt.get("tv_test_file_source") is True)), "Unexpected installation source"
     # Read the effective operation for the exact user/package that opened the
     # APK. The only grant is the preceding user-facing Settings action.
     output = adb("shell", "appops", "get", "--user", "0", source, "REQUEST_INSTALL_PACKAGES")
@@ -1169,10 +1172,17 @@ def run(args, receipt, ui, folder):
     if args.mode == "fresh-full":
         resolver = adb("shell", "cmd", "package", "resolve-activity", "--brief", *files_directory_intent())
         components = [line for line in resolver.splitlines() if re.fullmatch(r"[\w.]+/[\w.$]+", line)]
-        assert len(components) == 1 and components[0].split("/", 1)[0] in FILES_PACKAGES, (
-            "This image has no supported Android Files entry for a normal first APK installation; "
-            "ADB install is not a substitute for this user-facing proof")
-        receipt["files_activity"] = components[0]
+        stock_files = len(components) == 1 and components[0].split("/", 1)[0] in FILES_PACKAGES
+        if stock_files:
+            receipt["files_activity"] = components[0]
+        else:
+            assert ui_only_tv and args.tv_test_file_source, (
+                "This image has no supported Android Files entry for a normal first APK installation; "
+                "ADB install is not a substitute for this user-facing proof")
+            receipt["tv_test_file_source"] = True
+            receipt["stock_files_available"] = False
+            receipt["delivery_verification_scope"] = (
+                "public APK host download; disposable read-only file-source activity, real D-pad and Android permission/installer; not stock Files")
     if installed() is not None:
         assert args.reset_fixture, "Use a fresh AVD or explicitly allow disposable fixture replacement"
         adb("uninstall", PACKAGE)
@@ -1182,16 +1192,27 @@ def run(args, receipt, ui, folder):
         receipt["public_full_host_download_seconds"] = download(
             asset["browser_download_url"], full, info["bytes"], info["sha256"])
         assert apk_info(full, sdk) == info
-        destination = "/sdcard/Download/Phantom-public-full.apk"
-        started = time.monotonic()
-        adb("push", str(full), destination)
-        receipt["adb_transport_seconds"] = time.monotonic() - started
-        assert adb("shell", "sha256sum", destination).split()[0] == info["sha256"]
-        adb("shell", "am", "start", "-W", *files_directory_intent())
-        entry = ui.wait("Phantom-public-full.apk")
-        source = entry.get("package")
-        assert source in FILES_PACKAGES
-        adb("shell", "appops", "set", source, "REQUEST_INSTALL_PACKAGES", "deny")
+        if receipt.get("tv_test_file_source"):
+            from ci_tv_install_source import prepare_source
+            # This installs ONLY the small file-source fixture via ADB. The
+            # actual Phantom target is opened through its ordinary visible
+            # file entry and installed only by the genuine system installer.
+            receipt["file_source_fixture"] = prepare_source(full, info["sha256"], sdk, adb)
+            source = TV_SOURCE_PACKAGE
+            adb("shell", "appops", "set", source, "REQUEST_INSTALL_PACKAGES", "deny")
+            adb("shell", "am", "start", "-W", "-n", source + "/.OpenActivity")
+            entry = ui.wait("Phantom-public-full.apk", packages={source})
+        else:
+            destination = "/sdcard/Download/Phantom-public-full.apk"
+            started = time.monotonic()
+            adb("push", str(full), destination)
+            receipt["adb_transport_seconds"] = time.monotonic() - started
+            assert adb("shell", "sha256sum", destination).split()[0] == info["sha256"]
+            adb("shell", "am", "start", "-W", *files_directory_intent())
+            entry = ui.wait("Phantom-public-full.apk")
+            source = entry.get("package")
+            assert source in FILES_PACKAGES
+            adb("shell", "appops", "set", source, "REQUEST_INSTALL_PACKAGES", "deny")
         receipt["install_source"] = source
         receipt["operation_started"] = ui.tap_node(entry)
         wait_unknown_source(ui, time.monotonic() + 45, receipt, allow_settings_button=True)
@@ -1363,11 +1384,14 @@ def main():
     parser.add_argument("--kill-before-return", action="store_true")
     parser.add_argument("--verify-geo-assets", action="store_true",
                         help="verify old/new geo files through ordinary START/STOP on official .47 to .49 published phone OTA")
+    parser.add_argument("--tv-test-file-source", action="store_true",
+                        help="explicit alternate fresh TV proof when stock Files is absent; not a stock Files PASS")
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--evidence", type=Path, default=Path("ota-install-evidence"))
     args = parser.parse_args()
     assert re.fullmatch(r"[a-f0-9]{64}", args.target_sha256)
     assert 30 <= args.timeout <= 1200
+    assert not args.tv_test_file_source or (args.mode, args.form_factor) == ("fresh-full", "tv")
     ui = Ui(args.evidence / args.mode)
     receipt = {"schema": 1, "mode": args.mode, "success": False,
                "scope": "persisted operation + Android permission/installer; network/delta not exercised"

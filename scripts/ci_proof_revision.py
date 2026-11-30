@@ -16,7 +16,7 @@ ALLOWED = {
     "scripts/ci_endpoint_fixture.sh",
     "scripts/ci_geo_assets_proof.py",
     "scripts/ci_upgrade_support.py", "scripts/test_ci_upgrade_support.py",
-    "scripts/ci_lockdown_proof.py",
+    "scripts/ci_lockdown_proof.py", "scripts/ci_tv_install_source.py",
 }
 
 

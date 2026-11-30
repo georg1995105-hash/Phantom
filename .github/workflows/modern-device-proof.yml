@@ -25,6 +25,10 @@ on:
         type: choice
         default: all
         options: [all, phone-api26, phone-api35-ui, phone-api35-lockdown, phone-api37, phone-api37-ui, phone-api37-core, phone-api37-late-ip, phone-api36-16k, tablet-api37, tv-api36, phone, tablet, tv]
+      tv_test_file_source:
+        description: 'Explicit alternate fresh TV system installer proof if stock Files is absent'
+        type: boolean
+        default: false
       baseline_tag:
         description: 'Authenticated previous release for OTA; the normal device matrix keeps its own upgrade baseline'
         type: choice
@@ -539,6 +543,7 @@ jobs:
         include: ${{ fromJSON(needs.resolve.outputs.ota_matrix) }}
     env:
       OTA_MODE: ${{ needs.resolve.outputs.ota_mode }}
+      TV_TEST_FILE_SOURCE: ${{ inputs.tv_test_file_source }}
       APK_DIGEST: ${{ needs.resolve.outputs.digest }}
       OTA_DEVICE: ${{ matrix.device }}
       OTA_API: ${{ matrix.api }}
@@ -704,6 +709,9 @@ jobs:
           esac
           if [[ "$OTA_MODE" == published && "$OTA_DEVICE" == phone && "$BASELINE_TAG" == v0.3.47 ]]; then
             args+=(--verify-geo-assets)
+          fi
+          if [[ "$OTA_MODE" == fresh-full && "$OTA_DEVICE" == tv && "$TV_TEST_FILE_SOURCE" == true ]]; then
+            args+=(--tv-test-file-source)
           fi
           python3 -u scripts/ci_ota_install.py "${args[@]}" 2>&1 | tee "$evidence/scenario.log"
           SH
