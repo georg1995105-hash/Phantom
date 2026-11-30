@@ -289,7 +289,7 @@ class Ui:
     def tap(self, name):
         return self.tap_node(self.wait(name))
 
-    def scroll_to(self, name, max_swipes=14):
+    def scroll_to(self, name, max_swipes=14, obstruction=None):
         if self.remote:
             # Native TV lists and Phantom's grid scroll with focus. Never
             # substitute a swipe/touch after a failed remote-navigation check.
@@ -297,6 +297,8 @@ class Ui:
                           ["DPAD_UP"] * (max_swipes * 2) + ["DPAD_LEFT"] + ["DPAD_DOWN"] * max_swipes)
             for direction in directions:
                 tree = self.tree()
+                if obstruction is not None and obstruction(tree):
+                    continue
                 found = self.named(tree, name)
                 if found is not None:
                     return found
@@ -306,6 +308,8 @@ class Ui:
             raise AssertionError("TV action is not reachable with D-pad: " + name)
         for _ in range(max_swipes + 1):
             tree = self.tree()
+            if obstruction is not None and obstruction(tree):
+                continue
             found = self.named(tree, name)
             if found is not None:
                 return found
@@ -378,13 +382,45 @@ def stage_previous(path, info, receipt):
         adb("shell", "rm", "-f", staged)
 
 
-def seed_ui_data(ui, inspect_private=True):
+def seed_ui_data(ui, baseline_version, inspect_private=True):
+    launcher_recovered = False
+
+    def dismiss_baseline_launcher_anr(tree):
+        nonlocal launcher_recovered
+        if launcher_recovered:
+            return False
+        titles = [n for n in tree.iter("node") if n.get("package") == "android" and
+                  n.get("text") == "Quickstep isn't responding"]
+        buttons = [n for n in tree.iter("node") if n.get("package") == "android" and
+                   n.get("text") == "Close app" and n.get("class") == "android.widget.Button" and
+                   n.get("enabled") == "true" and n.get("clickable") == "true"]
+        if len(titles) != 1 or len(buttons) != 1:
+            return False
+        windows = adb("shell", "dumpsys", "window", timeout=10)
+        focused_anr = re.search(
+            r"(?m)^\s*mCurrentFocus=Window\{[^\n}]* Application Not Responding: com\.android\.launcher3\}\s*$",
+            windows)
+        at_fault = re.search(
+            r"(?m)^\s*Application at fault: ActivityRecord\{[^\n}]* "
+            r"com\.android\.launcher3/\.uioverrides\.QuickstepLauncher(?:\s|$)", windows)
+        if focused_anr is None or at_fault is None:
+            return False
+        assert installed() == baseline_version, "Launcher recovery is confined to the authenticated baseline"
+        ui.capture("baseline-launcher-anr", tree)
+        (ui.evidence / "baseline-launcher-anr-window.txt").write_text(windows)
+        ui.tap_node(buttons[0])
+        launcher_recovered = True
+        print("Dismissed the observed baseline Quickstep ANR via Close app; continuing the existing import", flush=True)
+        return True
+
     network(False)
     for name, port in ((FIXTURE_NAME, 443), ("OtaOtherOwner", 8443)):
         uri = f"vless://00000000-0000-4000-8000-000000000001@192.0.2.1:{port}#{name}"
         adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY,
                                 "-a", "android.intent.action.VIEW", "-d", uri]))
-        ui.scroll_to(name)
+        # Dismiss at most one verified launcher obstruction within the existing
+        # iteration budget; never reimport or restart the already seeded app.
+        ui.scroll_to(name, obstruction=dismiss_baseline_launcher_anr)
     ui.tap("Главная")
     chosen = FIXTURE_NAME if inspect_private else "OtaOtherOwner"
     # The UI-only TV proof deliberately picks the second owner, so an OTA
@@ -1095,7 +1131,8 @@ def run(args, receipt, ui, folder):
             assert (previous["version"], previous["version_code"]) == ("0.3.47", 74)
         receipt["updater_under_test"] = previous
         stage_previous(args.previous, previous, receipt)
-        selected = seed_ui_data(ui, inspect_private=not ui_only_tv)
+        selected = seed_ui_data(ui, (previous["version"], previous["version_code"]),
+                                inspect_private=not ui_only_tv)
         if ui_only_tv:
             receipt["public_backup_before"] = verify_tv_public_backup(
                 ui, selected, "before-update-public-backup")

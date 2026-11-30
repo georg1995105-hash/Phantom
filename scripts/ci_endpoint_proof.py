@@ -292,6 +292,37 @@ def late_endpoint_change_scenario(ui, anchor, expected_profile, raw, receipt):
                 "dns_answers": dns, "traffic_attempt_offsets_seconds": LATE_ENDPOINT_ATTEMPT_SECONDS,
                 "traffic_attempts": [], "session_observations": []}
     receipt["late_endpoint_change"] = evidence
+    diagnostics = {"scheduled_attempts": []}
+    evidence["diagnostics"] = diagnostics
+    began = None
+
+    def clock_sample():
+        monotonic = time.monotonic()
+        return {"monotonic_seconds": monotonic, "wall_time_unix_seconds": time.time(),
+                **({"elapsed_seconds": monotonic - began} if began is not None else {})}
+
+    def diagnostic_state():
+        snapshot = {"read_started_at": clock_sample()}
+        try:
+            snapshot.update(status=persisted_state()["status"], singbox_pid=processes().get("singbox"))
+        except Exception as error:
+            # Observability must not replace the existing session assertions.
+            snapshot["read_error"] = type(error).__name__
+        snapshot["read_finished_at"] = clock_sample()
+        return snapshot
+
+    def timed_probe(probe, name, observations):
+        item = {"protocol": name, "before": diagnostic_state()}
+        observations.append(item)
+        item["started_at"] = clock_sample()
+        try:
+            result = probe()
+            item["result"] = result
+            return result
+        finally:
+            item["finished_at"] = clock_sample()
+            item["after"] = diagnostic_state()
+
     marker = "phantom-late-ip-" + secrets.token_hex(8)
     # Match original destination in conntrack: the .201 -> .200 DNAT flow must
     # remain allowed while the app's old numerical .200 pin is really dropped.
@@ -321,9 +352,13 @@ def late_endpoint_change_scenario(ui, anchor, expected_profile, raw, receipt):
             assert absent.returncode == 1, "Could not prove the endpoint rule is new and owned"
             subprocess.run([*command, "-I", "OUTPUT", "1", *rule], check=True, capture_output=True, timeout=10)
             installed.append((table, rule))
+            if table == "filter":
+                diagnostics["old_pin_drop_applied_at"] = clock_sample()
         evidence["alternate_positive_control"] = linux_endpoint_control(raw, "192.0.2.201", ui, "late-ip-alternate")
         evidence["status"] = "app_observing"
         began = time.monotonic()
+        diagnostics["observation_anchor"] = {"monotonic_seconds": began,
+                                             "wall_time_unix_seconds": time.time()}
         print("PHANTOM_LATE_ENDPOINT fixture verified: same DNS, healthy alternate .201, old pin .200 blocked", flush=True)
         for offset in LATE_ENDPOINT_ATTEMPT_SECONDS:
             while time.monotonic() < began + offset:
@@ -332,7 +367,10 @@ def late_endpoint_change_scenario(ui, anchor, expected_profile, raw, receipt):
                     "status": state["status"], "singbox_pid": state.get("singbox")})
                 time.sleep(min(1, max(0, began + offset - time.monotonic())))
             observe("late-ip-attempt-" + str(offset))
-            tcp, udp = tcp_probe(), udp_dns_probe()
+            attempt = {"scheduled_offset_seconds": offset, "probes": []}
+            diagnostics["scheduled_attempts"].append(attempt)
+            tcp = timed_probe(tcp_probe, "tcp_204", attempt["probes"])
+            udp = timed_probe(udp_dns_probe, "udp_dns_a", attempt["probes"])
             state = observe()
             evidence["traffic_attempts"].append({"elapsed_seconds": time.monotonic() - began,
                 "tcp_204": tcp, "udp_dns_a": udp, "status": state["status"], "singbox_pid": state.get("singbox")})
@@ -345,8 +383,20 @@ def late_endpoint_change_scenario(ui, anchor, expected_profile, raw, receipt):
                 break
         if evidence["status"] != "recovered":
             evidence["status"] = "app_recovery_failed"
+            diagnostics["gate_failure_decided_at"] = clock_sample()
             evidence["final"] = observe("late-ip-no-recovery")
             ui.capture("late-ip-no-recovery")
+            # The original gate has already failed. This fresh pair can show
+            # whether its last flows overlapped worker replacement, but can
+            # never turn that failure into success or add an acceptance attempt.
+            post_failure = {"acceptance_effect": "none", "probes": []}
+            diagnostics["post_failure"] = post_failure
+            for name, probe in (("tcp_204", tcp_probe), ("udp_dns_a", udp_dns_probe)):
+                try:
+                    timed_probe(probe, name, post_failure["probes"])
+                except Exception as error:
+                    post_failure.setdefault("errors", []).append({"protocol": name,
+                                                                  "error": type(error).__name__})
             raise AssertionError("A proven healthy alternate A did not restore TCP/UDP after a Connected numeric pin failed on the unchanged network")
     except BaseException as error:
         if evidence["status"] == "fixture_preparing":
@@ -356,6 +406,14 @@ def late_endpoint_change_scenario(ui, anchor, expected_profile, raw, receipt):
         evidence["error"] = type(error).__name__ + ": " + str(error)
         raise
     finally:
+        try:
+            # Read only the application's sanitized native event tag. Logcat's
+            # epoch timestamps use the device clock; probe stamps use the host.
+            events = adb("logcat", "-d", "-v", "epoch", "-s", "PhantomTransport:I", "*:S", timeout=5)
+            (ui.evidence / "late-ip-native-events.txt").write_text(events)
+            diagnostics["native_events_captured_at"] = clock_sample()
+        except Exception as error:
+            diagnostics["native_events_read_error"] = type(error).__name__
         counters = {}
         cleanup_errors = []
         for table, rule in reversed(installed):
