@@ -89,12 +89,22 @@ def apk_info(path, sdk):
             "abis": sorted(abis)}
 
 
+class NoMetadataRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # The host token belongs only to the fixed GitHub metadata endpoint.
+        return None
+
+
 def public_release(tag="latest"):
     endpoint = "latest" if tag == "latest" else "tags/" + tag
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "Phantom-CI-UI-OTA"}
+    token = os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = "Bearer " + token
     request = urllib.request.Request(
         f"https://api.github.com/repos/{REPO}/releases/{endpoint}",
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "Phantom-CI-UI-OTA"})
-    with urllib.request.urlopen(request, timeout=30) as response:
+        headers=headers)
+    with urllib.request.build_opener(NoMetadataRedirect()).open(request, timeout=30) as response:
         raw = response.read(2 * 1024 * 1024 + 1)
     assert len(raw) <= 2 * 1024 * 1024
     release = json.loads(raw)
@@ -281,8 +291,29 @@ class Ui:
 
 
 def network(enabled):
-    for medium in ("wifi", "data"):
+    features = {line.split("=", 1)[0] for line in adb("shell", "pm", "list", "features").splitlines()}
+    mediums = ("wifi", "data") if "feature:android.hardware.telephony" in features else ("wifi",)
+    for medium in mediums:
         adb("shell", "svc", medium, "enable" if enabled else "disable")
+
+
+def require_root(receipt):
+    response = adb("root", timeout=15)
+    receipt["adb_root_response"] = response
+    adb("wait-for-device", timeout=15)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            uid = adb("shell", "id", "-u", timeout=3)
+            receipt["adb_root_uid"] = uid
+            if uid == "0":
+                return
+        except subprocess.SubprocessError as error:
+            receipt["adb_root_wait_error"] = str(error)
+        if "cannot run as root" in response.lower():
+            break
+        time.sleep(.25)
+    raise AssertionError("This evidence scenario requires a standard root-enabled AVD")
 
 
 def read_prefs(name):
@@ -554,14 +585,13 @@ def run(args, receipt, ui, folder):
     receipt["disposable_emulator_verified"] = True
     geometry = device_form_factor(args.form_factor)
     ui.remote = args.form_factor == "tv"
-    adb("root")
-    adb("wait-for-device")
-    assert adb("shell", "id", "-u") == "0", "This evidence scenario requires a standard root-enabled AVD"
     receipt["device"] = {key: adb("shell", "getprop", prop) for key, prop in (
         ("sdk", "ro.build.version.sdk"), ("release", "ro.build.version.release"),
-        ("fingerprint", "ro.build.fingerprint"), ("abis", "ro.product.cpu.abilist"))}
+        ("fingerprint", "ro.build.fingerprint"), ("abis", "ro.product.cpu.abilist"),
+        ("build_type", "ro.build.type"), ("debuggable", "ro.debuggable"))}
     receipt["device"].update(page_size())
     receipt["device"].update(geometry)
+    require_root(receipt)
     sdk = Path(os.environ["ANDROID_HOME"]) / "build-tools/35.0.0"
     info = apk_info(args.target, sdk)
     assert info["sha256"] == args.target_sha256, "Target is not the accepted exact signed candidate"
@@ -686,6 +716,16 @@ def main():
                 pass
         raise
     finally:
+        cleanup_failure = None
+        if receipt.get("disposable_emulator_verified"):
+            try:
+                network(True)
+            except Exception as error:
+                receipt["cleanup_error"] = str(error)
+                receipt["success"] = False
+                if "error" not in receipt:
+                    receipt["error"] = "Failed to restore the emulator network: " + str(error)
+                    cleanup_failure = error
         # Public fixture only: no profile stores, backup archives or private
         # preference contents are included in the evidence bundle.
         receipt.pop("operation_started", None)
@@ -696,8 +736,8 @@ def main():
             (ui.evidence / "remote-actions.json").write_text(json.dumps(ui.remote_actions, indent=2, ensure_ascii=False) + "\n")
         (ui.evidence / "result.json").write_text(json.dumps(receipt, indent=2, ensure_ascii=False) + "\n")
         print("PHANTOM_OTA_UI " + json.dumps(receipt, ensure_ascii=False), flush=True)
-        if receipt.get("disposable_emulator_verified"):
-            network(True)
+        if cleanup_failure is not None:
+            raise cleanup_failure
 
 
 if __name__ == "__main__":

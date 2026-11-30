@@ -8,6 +8,7 @@ import json
 import re
 import shlex
 import subprocess
+import sys
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -20,7 +21,11 @@ EVIDENCE = Path("modern-device-diagnostics")
 
 
 def adb(*args):
-    return subprocess.check_output(["adb", *args], text=True, stderr=subprocess.STDOUT, timeout=45).strip()
+    try:
+        return subprocess.check_output(["adb", *args], text=True, stderr=subprocess.STDOUT, timeout=45).strip()
+    except subprocess.CalledProcessError as error:
+        print(error.output or "ADB failed without diagnostic output", file=sys.stderr, flush=True)
+        raise
 
 
 def nodes():
@@ -61,11 +66,21 @@ def worker_pid():
     return reply.stdout.strip() if reply.returncode == 0 else ""
 
 
+def tunnels():
+    # The API 26 image's `ip link show` exits 1 even though its address/route
+    # commands work. Read the kernel's interface list without elevating UID;
+    # verify a real table and loopback so an unreadable file cannot pass STOP.
+    raw = adb("shell", "cat", "/proc/net/dev")
+    assert "Inter-|" in raw and "face |" in raw, "Android 8 did not expose network interfaces"
+    names = set(re.findall(r"(?m)^\s*([^:\s]+):(?:\s+\d+){16}\s*$", raw))
+    assert "lo" in names, "Android 8 returned an incomplete interface table"
+    return {name for name in names if re.fullmatch(r"tun\d+", name)}
+
+
 def wait_stopped():
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
-        if not worker_pid() and not re.search(r"(?m)^\d+:\s+tun\d+(?:@[^:]+)?:",
-                                             adb("shell", "ip", "link", "show")):
+        if not worker_pid() and not tunnels():
             return
         time.sleep(.15)
     raise AssertionError("Android 8 teardown retained the native Xray process or TUN")
@@ -82,6 +97,7 @@ def tun_round_trip():
                                   capture_output=True, timeout=8)
         if re.match(rb"HTTP/1\.[01] 204\b", response.stdout):
             assert worker_pid(), "TUN transferred without the owned Xray worker"
+            assert len(tunnels()) == 1, "The real Android 8 TUN was not present during TCP transfer"
             return
         time.sleep(.25)
     raise AssertionError("Android 8 did not transfer real TCP through TUN/Xray/XHTTP")

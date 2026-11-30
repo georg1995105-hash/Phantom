@@ -205,7 +205,7 @@ def prepare_visible_quick_tile():
         ours = next((item for item in entries if PACKAGE in item and "PhantomQuickTileService" in item), None)
         if ours:
             ordered = [ours] + [item for item in entries if item and item != ours]
-            adb("shell", "settings", "put", "secure", "sysui_qs_tiles", ",".join(ordered))
+            adb("shell", shlex.join(["settings", "put", "secure", "sysui_qs_tiles", ",".join(ordered)]))
             return
         time.sleep(.25)
     raise AssertionError("Android did not add the Phantom Quick Settings tile")
