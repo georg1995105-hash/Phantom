@@ -20,6 +20,11 @@ on:
         type: choice
         default: none
         options: [none, resume-fixture, published, fresh-full]
+      device_filter:
+        description: "Run all applicable devices, or repeat one failed device without retesting passed APK evidence"
+        type: choice
+        default: all
+        options: [all, phone-api26, phone-api37, tablet-api37, tv-api36, phone, tablet, tv]
 
 # Acceptance is explicitly dispatched with a signed candidate (or published
 # stable). A PR trigger has no candidate identity and would repeatedly retest
@@ -43,6 +48,8 @@ jobs:
       tag: ${{ steps.resolve.outputs.tag }}
       digest: ${{ steps.resolve.outputs.digest }}
       ota_mode: ${{ steps.resolve.outputs.ota_mode }}
+      device_matrix: ${{ steps.resolve.outputs.device_matrix }}
+      ota_matrix: ${{ steps.resolve.outputs.ota_matrix }}
     steps:
       - name: Resolve exact candidate or official stable release
         id: resolve
@@ -52,6 +59,7 @@ jobs:
           RUN_ID: ${{ inputs.quick_run_id }}
           EXPECTED_APK_SHA256: ${{ inputs.expected_apk_sha256 }}
           OTA_MODE: ${{ inputs.ota_mode }}
+          DEVICE_FILTER: ${{ inputs.device_filter }}
         run: |
           set -euo pipefail
           mode=${OTA_MODE:-none}
@@ -95,6 +103,23 @@ jobs:
             test "$published_digest" = "$digest"
           fi
           printf 'source=%s\ndigest=%s\nota_mode=%s\n' "$source" "$digest" "$mode" >> "$GITHUB_OUTPUT"
+          python3 - <<'PYMATRIX'
+          import json, os
+          devices = [{"device": "phone-api26", "api": 26, "target": "google_apis", "arch": "x86_64", "profile": "pixel_2", "ram": "2048M"}, {"device": "phone-api37", "api": "37.0", "target": "google_apis", "arch": "x86_64", "profile": "pixel_6", "ram": "4096M"}, {"device": "tablet-api37", "api": "37.0", "target": "google_apis", "arch": "x86_64", "profile": "pixel_c", "ram": "4096M"}, {"device": "tv-api36", "api": 36, "target": "google-tv", "arch": "x86", "profile": "tv_1080p", "ram": "3072M"}]
+          ota = [{"device": "phone", "api": 35, "target": "default", "arch": "x86_64", "profile": "pixel_6", "ram": "4096M", "memory": 4096}, {"device": "tablet", "api": 35, "target": "default", "arch": "x86_64", "profile": "pixel_c", "ram": "4096M", "memory": 4096}, {"device": "tv", "api": 30, "target": "android-tv", "arch": "x86", "profile": "tv_1080p", "ram": "3072M", "memory": 3072}]
+          selected = os.environ.get("DEVICE_FILTER") or "all"
+          if selected != "all":
+              matrix = devices if (os.environ.get("OTA_MODE") or "none") == "none" else ota
+              filtered = [item for item in matrix if item["device"] == selected]
+              assert len(filtered) == 1, "Device filter does not match the requested proof mode"
+              if (os.environ.get("OTA_MODE") or "none") == "none":
+                  devices = filtered
+              else:
+                  ota = filtered
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write("device_matrix=" + json.dumps(devices, separators=(",", ":")) + "\n")
+              output.write("ota_matrix=" + json.dumps(ota, separators=(",", ":")) + "\n")
+          PYMATRIX
 
   device:
     needs: resolve
@@ -103,40 +128,49 @@ jobs:
     timeout-minutes: 55
     env:
       APK_DIGEST: ${{ needs.resolve.outputs.digest }}
+      PROOF_AVD_NAME: phantom-${{ matrix.device }}
+      PROOF_API_LEVEL: ${{ matrix.api }}
+      PROOF_EVIDENCE_DIR: modern-device-diagnostics
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - device: phone-api26
-            api: 26
-            target: google_apis
-            arch: x86_64
-            profile: pixel_2
-            ram: 2048M
-          - device: phone-api37
-            api: '37.0'
-            target: google_apis
-            arch: x86_64
-            profile: pixel_6
-            ram: 4096M
-          - device: tablet-api37
-            api: '37.0'
-            target: google_apis
-            arch: x86_64
-            profile: pixel_c
-            ram: 4096M
-          - device: tv-api36
-            api: 36
-            target: google-tv
-            arch: x86
-            profile: tv_1080p
-            ram: 3072M
+        include: ${{ fromJSON(needs.resolve.outputs.device_matrix) }}
     steps:
-      - name: Checkout the exact source of the signed APK
+      - name: Checkout reviewed proof code for the exact signed application
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ needs.resolve.outputs.source }}
+          ref: ${{ github.sha }}
           persist-credentials: false
+
+      - name: Verify test-only proof revision preserves signed application source
+        env:
+          SOURCE: ${{ needs.resolve.outputs.source }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE" =~ ^[0-9a-f]{40}$ ]]
+          if ! git cat-file -e "$SOURCE^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$SOURCE"
+          fi
+          mkdir -p "$PROOF_EVIDENCE_DIR"
+          python3 scripts/ci_proof_revision.py --source "$SOURCE" --proof "$GITHUB_SHA" | tee "$PROOF_EVIDENCE_DIR/proof-revision.json"
+
+      - name: Pin Android command-line tools for valid API37 AVD metadata
+        run: |
+          set -euo pipefail
+          tool_root="$ANDROID_HOME/cmdline-tools"
+          "$tool_root/latest/bin/sdkmanager" --install "cmdline-tools;22.0"
+          test -x "$tool_root/22.0/bin/sdkmanager"
+          python3 - "$tool_root/22.0/source.properties" <<'PYTOOLS'
+          from pathlib import Path
+          import sys
+          properties = {key.strip(): value.strip() for line in Path(sys.argv[1]).read_text().splitlines() if "=" in line for key, value in [line.split("=", 1)]}
+          assert properties["Pkg.Revision"].strip() in ("22.0", "22.0.0")
+          PYTOOLS
+          if [ "$(readlink -f "$tool_root/latest")" != "$(readlink -f "$tool_root/22.0")" ]; then
+            mv "$tool_root/latest" "$RUNNER_TEMP/cmdline-tools-before-proof"
+            ln -s 22.0 "$tool_root/latest"
+          fi
+          printf '%s\n' "$tool_root/latest/bin" >> "$GITHUB_PATH"
 
       - name: Download signed candidate without rebuilding
         if: needs.resolve.outputs.run_id != ''
@@ -168,12 +202,12 @@ jobs:
           DIGEST: ${{ needs.resolve.outputs.digest }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(cat signed/source-commit.txt)" = "$SOURCE"
           test -s signed/Phantom.apk
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           printf '%s  signed/Phantom.apk\n' "${DIGEST#sha256:}" | sha256sum -c -
-          SDKMGR=$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | head -1)
+          SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           "$SDKMGR" --install "build-tools;35.0.0" "platform-tools"
           signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
           "$signer" verify --print-certs signed/Phantom.apk | grep -Fx 'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
@@ -261,13 +295,14 @@ jobs:
           # The emulator action executes each input line in a separate shell.
           # One wrapper retains EXIT and pipefail for the entire device check.
           trap collect_evidence EXIT
+          python3 scripts/ci_device_ready.py --evidence "$evidence"
           {
             printf 'Device scenario: %s\n' "$device"
             adb shell getprop ro.build.version.sdk
             adb shell getprop ro.build.version.release
             adb shell getprop ro.build.fingerprint
             adb shell getprop ro.product.cpu.abilist
-            adb shell getconf PAGE_SIZE
+            cat "$evidence/framework-readiness.json"
             adb shell wm size
             adb shell wm density
           } | tee "$evidence/device.txt"
@@ -311,7 +346,7 @@ jobs:
           # partition before PackageInstaller could stage even the old APK.
           disk-size: 6144M
           emulator-options: ${{ matrix.device != 'tablet-api37' && '-dns-server 127.0.0.1' || '' }} -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -memory 4096 -camera-back imagefile:${{ runner.temp }}/phantom-subscription.png
-          pre-emulator-launch-script: bash scripts/ci_qr_camera.sh
+          pre-emulator-launch-script: bash scripts/ci_avd_preflight.sh
           disable-animations: true
           script: bash "$RUNNER_TEMP/modern-device-check.sh" "${{ matrix.device }}"
 
@@ -327,6 +362,7 @@ jobs:
           avd-name: phantom-${{ matrix.device }}
           disk-size: 3072M
           emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -memory 2048
+          pre-emulator-launch-script: bash scripts/ci_avd_preflight.sh
           disable-animations: true
           script: bash "$RUNNER_TEMP/modern-device-check.sh" "${{ matrix.device }}"
 
@@ -342,6 +378,7 @@ jobs:
           avd-name: phantom-${{ matrix.device }}
           disk-size: 3072M
           emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim
+          pre-emulator-launch-script: bash scripts/ci_avd_preflight.sh
           disable-animations: true
           script: bash "$RUNNER_TEMP/modern-device-check.sh" "${{ matrix.device }}"
 
@@ -373,39 +410,51 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - device: phone
-            api: 35
-            target: default
-            arch: x86_64
-            profile: pixel_6
-            ram: 4096M
-            memory: 4096
-          - device: tablet
-            api: 35
-            target: default
-            arch: x86_64
-            profile: pixel_c
-            ram: 4096M
-            memory: 4096
-          - device: tv
-            api: 30
-            target: android-tv
-            arch: x86
-            profile: tv_1080p
-            ram: 3072M
-            memory: 3072
+        include: ${{ fromJSON(needs.resolve.outputs.ota_matrix) }}
     env:
       OTA_MODE: ${{ needs.resolve.outputs.ota_mode }}
       APK_DIGEST: ${{ needs.resolve.outputs.digest }}
       OTA_DEVICE: ${{ matrix.device }}
       OTA_API: ${{ matrix.api }}
+      PROOF_AVD_NAME: phantom-ota-${{ matrix.device }}
+      PROOF_API_LEVEL: ${{ matrix.api }}
+      PROOF_EVIDENCE_DIR: ota-install-evidence/device
     steps:
-      - name: Checkout exact signed APK source without write credentials
+      - name: Checkout reviewed OTA proof without write credentials
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ needs.resolve.outputs.source }}
+          ref: ${{ github.sha }}
           persist-credentials: false
+
+      - name: Verify test-only proof revision preserves signed application source
+        env:
+          SOURCE: ${{ needs.resolve.outputs.source }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE" =~ ^[0-9a-f]{40}$ ]]
+          if ! git cat-file -e "$SOURCE^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$SOURCE"
+          fi
+          mkdir -p "$PROOF_EVIDENCE_DIR"
+          python3 scripts/ci_proof_revision.py --source "$SOURCE" --proof "$GITHUB_SHA" | tee "$PROOF_EVIDENCE_DIR/proof-revision.json"
+
+      - name: Pin Android command-line tools for valid API37 AVD metadata
+        run: |
+          set -euo pipefail
+          tool_root="$ANDROID_HOME/cmdline-tools"
+          "$tool_root/latest/bin/sdkmanager" --install "cmdline-tools;22.0"
+          test -x "$tool_root/22.0/bin/sdkmanager"
+          python3 - "$tool_root/22.0/source.properties" <<'PYTOOLS'
+          from pathlib import Path
+          import sys
+          properties = {key.strip(): value.strip() for line in Path(sys.argv[1]).read_text().splitlines() if "=" in line for key, value in [line.split("=", 1)]}
+          assert properties["Pkg.Revision"].strip() in ("22.0", "22.0.0")
+          PYTOOLS
+          if [ "$(readlink -f "$tool_root/latest")" != "$(readlink -f "$tool_root/22.0")" ]; then
+            mv "$tool_root/latest" "$RUNNER_TEMP/cmdline-tools-before-proof"
+            ln -s 22.0 "$tool_root/latest"
+          fi
+          printf '%s\n' "$tool_root/latest/bin" >> "$GITHUB_PATH"
 
       - name: Download exact signed candidate without rebuilding
         if: needs.resolve.outputs.run_id != ''
@@ -434,11 +483,11 @@ jobs:
           SOURCE: ${{ needs.resolve.outputs.source }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(cat signed/source-commit.txt)" = "$SOURCE"
           [[ "$APK_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           printf '%s  signed/Phantom.apk\n' "${APK_DIGEST#sha256:}" | sha256sum -c -
-          SDKMGR=$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | head -1)
+          SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           "$SDKMGR" --install "build-tools;35.0.0" "platform-tools"
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs signed/Phantom.apk | grep -Fx 'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
           "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging signed/Phantom.apk > "$RUNNER_TEMP/ota-apk-badging.txt"
@@ -480,7 +529,7 @@ jobs:
           image_root="$ANDROID_HOME/system-images/android-30/android-tv"
           mkdir -p "$image_root"
           unzip -oq "$archive" -d "$image_root"
-          sdkmanager --list_installed | grep -F 'system-images;android-30;android-tv;x86'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --list_installed | grep -F 'system-images;android-30;android-tv;x86'
 
       - name: Prepare one OTA scenario with failure evidence
         run: |
@@ -509,6 +558,7 @@ jobs:
           }
           test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
           trap collect_evidence EXIT
+          python3 scripts/ci_device_ready.py --evidence "$evidence"
           test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = "$OTA_API"
           adb shell df -k /data > "$evidence/data-before.txt"
           args=("$OTA_MODE" --form-factor "$OTA_DEVICE" --target signed/Phantom.apk --target-sha256 "${APK_DIGEST#sha256:}" --reset-fixture)
@@ -532,6 +582,7 @@ jobs:
           avd-name: phantom-ota-${{ matrix.device }}
           disk-size: 6144M
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -memory ${{ matrix.memory }}
+          pre-emulator-launch-script: bash scripts/ci_avd_preflight.sh
           disable-animations: true
           script: bash "$RUNNER_TEMP/ota-ui-check.sh"
 

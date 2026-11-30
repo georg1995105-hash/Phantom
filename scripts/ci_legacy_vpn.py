@@ -64,10 +64,11 @@ def worker_pid():
 def wait_stopped():
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
-        if not worker_pid():
+        if not worker_pid() and not re.search(r"(?m)^\d+:\s+tun\d+(?:@[^:]+)?:",
+                                             adb("shell", "ip", "link", "show")):
             return
         time.sleep(.15)
-    raise AssertionError("Android 8 STOP retained the native Xray process")
+    raise AssertionError("Android 8 teardown retained the native Xray process or TUN")
 
 
 def tun_round_trip():
@@ -131,10 +132,20 @@ finally:
     assert adb("shell", "settings", "get", "secure", "always_on_vpn_app") in ("null", "")
 
 adb("shell", "am", "start", "-W", "-n", ACTIVITY)
+# Android 8 setAlwaysOnPackage(null) prepares LEGACY_VPN, which resets the
+# interface and revokes the previous service. Observe that real system revoke
+# before starting a fresh user-requested session; keeping the old connection
+# alive after this Settings action would be the wrong platform expectation.
+find("Отключено", 25)
+wait_stopped()
+capture("api26-always-on-revoked")
+find("Germany-XHTTP-Legacy")
+tap("Подключить VPN")
 find("Подключено", 25)
 find("Germany-XHTTP-Legacy")
+tun_round_trip()
 tap("Отключить VPN")
 find("Отключено")
 wait_stopped()
 capture("api26-stopped")
-print("Android 8 signed APK: cold start, native ELF, encrypted last profile, system Always-on, TUN TCP and STOP passed", flush=True)
+print("Android 8 signed APK: cold start, native ELF, encrypted last profile, system Always-on, system revoke, fresh UI START, TUN TCP and STOP passed", flush=True)

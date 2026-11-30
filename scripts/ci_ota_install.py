@@ -26,6 +26,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from ci_prepare_ota_proof import OFFICIAL_CERT, REPO, certificate, digest, download
+from ci_device_ready import page_size
 
 PACKAGE = "xyz.wraithnet.phantom"
 ACTIVITY = PACKAGE + "/.MainActivity"
@@ -58,6 +59,18 @@ def installed():
     version = re.search(r"\bversionName=(\S+)", text)
     code = re.search(r"\bversionCode=(\d+)", text)
     return (version.group(1), int(code.group(1))) if version and code else None
+
+
+def installed_app_uid():
+    packages = adb("shell", "pm", "list", "packages", "--user", "0", "-U", PACKAGE)
+    matches = re.findall(r"^package:" + re.escape(PACKAGE) + r" uid:(\d+)$",
+                         packages, re.MULTILINE)
+    assert len(matches) == 1, "Expected exactly one installed Phantom UID for user 0"
+    uid = matches[0]
+    assert int(uid) >= 10000, "Phantom must have an application UID"
+    owner = adb("shell", "stat", "-c", "%u", APP_DATA)
+    assert owner == uid, "Installed package UID does not own Phantom's private data"
+    return uid
 
 
 def apk_info(path, sdk):
@@ -453,7 +466,7 @@ def seed_pending_operation(target, info, directory):
     # The app is stopped while its narrowly scoped synthetic fixture is
     # written. Production signature/hash/version checks remain intact.
     adb("shell", "am", "force-stop", PACKAGE)
-    app_uid = re.search(r"\buserId=(\d+)", adb("shell", "dumpsys", "package", PACKAGE)).group(1)
+    app_uid = installed_app_uid()
     cache = f"{APP_DATA}/cache/updates"
     name = f"phantom-{info['version']}-{info['sha256']}.apk"
     record = {"version": info["version"], "sha256": info["sha256"], "size": info["bytes"], "beta": False}
@@ -547,7 +560,7 @@ def run(args, receipt, ui, folder):
     receipt["device"] = {key: adb("shell", "getprop", prop) for key, prop in (
         ("sdk", "ro.build.version.sdk"), ("release", "ro.build.version.release"),
         ("fingerprint", "ro.build.fingerprint"), ("abis", "ro.product.cpu.abilist"))}
-    receipt["device"]["page_size"] = adb("shell", "getconf", "PAGE_SIZE")
+    receipt["device"].update(page_size())
     receipt["device"].update(geometry)
     sdk = Path(os.environ["ANDROID_HOME"]) / "build-tools/35.0.0"
     info = apk_info(args.target, sdk)
