@@ -8,6 +8,8 @@ GitHub release check/download/delta, then grants Android's per-source install
 permission and observes Android's automatic return or returns with Back while
 Settings is still visible. `resume-fixture` seeds only an already
 downloaded, persisted operation; it does NOT prove network/delta delivery.
+`published-full` starts the ordinary updater in official .44, which has no
+matching delta in latest, and measures the public full download on Android.
 `fresh-full` downloads the public full APK on the host and opens that exact file
 in Android Files, including the ordinary source permission and installer UI.
 The requested phone/tablet/TV profile is verified from actual display/features;
@@ -578,6 +580,105 @@ class OtaPhaseObserver:
         return result
 
 
+class FullOtaPhaseObserver(OtaPhaseObserver):
+    """Observe the unchanged .44 full path using only file sizes/publication.
+
+    .44 uses the same e931b595 updater as .45/.46/.47. Reaching the expected
+    .part length precedes SHA/package/certificate verification and rename.
+    A missed complete-part sample yields a combined interval, never invented
+    network/verification timings. The inherited polling/deadline is unchanged.
+    """
+    def __init__(self, info, timeout):
+        version, sha, self.size = info["version"], info["sha256"], info["bytes"]
+        assert re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", version)
+        assert re.fullmatch(r"[a-f0-9]{64}", sha) and self.size > 1024
+        assert 0 < timeout <= 1200
+        cache = APP_DATA + "/cache"
+        directory = cache + "/updates"
+        self.paths = {"part": f"{directory}/phantom-{version}-{sha[:12]}.part",
+                      "apk": f"{directory}/phantom-{version}-{sha}.apk"}
+        part, apk = (shlex.quote(self.paths[key]) for key in ("part", "apk"))
+        self.script = (
+            f'[ "$(id -u)" = 0 ] && [ -r {shlex.quote(cache)} ] && [ -x {shlex.quote(cache)} ] || exit 70; '
+            f'if [ -e {shlex.quote(directory)} ]; then '
+            f'[ -d {shlex.quote(directory)} ] && [ -r {shlex.quote(directory)} ] && '
+            f'[ -x {shlex.quote(directory)} ] || exit 71; fi; '
+            f'if [ -L {part} ]; then exit 72; '
+            f'elif [ -f {part} ]; then stat -c %s {part} 2>/dev/null || '
+            f'{{ [ ! -e {part} ] && printf "%s\\n" -1; }} || exit 74; '
+            f'elif [ -e {part} ]; then exit 73; else printf "%s\\n" -1; fi; '
+            f'if [ -L {apk} ]; then exit 72; '
+            f'elif [ -f {apk} ]; then printf "1\\n"; '
+            f'elif [ -e {apk} ]; then exit 73; else printf "0\\n"; fi'
+        )
+        self.timeout, self.samples, self.error = timeout, [], None
+        self.stop = threading.Event()
+        self.thread = None
+
+    def snapshot(self):
+        started = time.monotonic()
+        output = subprocess.check_output(["adb", "shell", self.script], text=True,
+                                         stderr=subprocess.STDOUT, timeout=self.ADB_TIMEOUT)
+        finished = time.monotonic()
+        values = output.splitlines()
+        assert len(values) == 2 and re.fullmatch(r"-1|[0-9]+", values[0]) and values[1] in ("0", "1"), (
+            "Malformed read-only full OTA observation")
+        length, published = int(values[0]), values[1] == "1"
+        assert -1 <= length <= self.size, "Full OTA partial exceeds the authenticated asset size"
+        self.samples.append({"started": started, "finished": finished,
+                             "part": length >= 0, "part_bytes": length, "apk": published,
+                             "received": length == self.size or published})
+
+    def finish(self, activated_at):
+        self.stop.set()
+        if self.thread is not None:
+            self.thread.join(self.ADB_TIMEOUT + 1)
+            assert not self.thread.is_alive(), "The bounded full OTA observer did not retire"
+        result = {
+            "status": "incomplete", "clock": "host monotonic; ADB read intervals",
+            "precision": "bounded intervals only; no exact network or verification point estimates",
+            "scope": "Android full APK acquisition then SHA/package/certificate verification; no reconstruction; excludes permission/installer",
+            "poll_interval_seconds": self.POLL_SECONDS, "adb_timeout_seconds": self.ADB_TIMEOUT,
+            "snapshot_count": len(self.samples), "partial_file_seen": any(s["part"] for s in self.samples),
+            "complete_partial_file_seen": any(s["part_bytes"] == self.size for s in self.samples),
+            "distinct_partial_sizes": len({s["part_bytes"] for s in self.samples if s["part"]}),
+            "payload_identity_verified": False,
+        }
+        if self.error or activated_at is None:
+            result["reason"] = self.error or "Update action was not dispatched successfully"
+            return result
+
+        def boundary(key):
+            first = next((i for i, sample in enumerate(self.samples) if sample[key]), None)
+            if first is None or first == 0 or any(not sample[key] for sample in self.samples[first:]):
+                return None
+            absent, present = self.samples[first - 1], self.samples[first]
+            if present["finished"] <= activated_at:
+                return None
+            return {"lower_seconds": max(0, absent["started"] - activated_at),
+                    "upper_seconds": present["finished"] - activated_at}
+
+        apk = boundary("apk")
+        if apk is None:
+            result["reason"] = "Missing or non-monotonic verified APK publication boundary"
+            return result
+        result["full_download_and_verification"] = apk
+        if not result["complete_partial_file_seen"]:
+            result.update({"status": "combined_only", "reason": "Complete .part was renamed between observations; phases cannot be separated"})
+            return result
+        received = boundary("received")
+        if received is None or apk["upper_seconds"] < received["lower_seconds"]:
+            result["reason"] = "Missing or inconsistent full acquisition boundary"
+            return result
+        verification = {"lower_seconds": max(0, apk["lower_seconds"] - received["upper_seconds"]),
+                        "upper_seconds": apk["upper_seconds"] - received["lower_seconds"]}
+        for bounds in (received, verification, apk):
+            bounds["uncertainty_seconds"] = bounds["upper_seconds"] - bounds["lower_seconds"]
+        result.update({"status": "bounded" if verification["lower_seconds"] > 0 else "overlapping_bounds",
+                       "full_apk_acquisition": received, "apk_verification": verification})
+        return result
+
+
 def wait_unknown_source(ui, deadline, receipt, allow_settings_button=False):
     last_stage = None
     stages = []
@@ -724,7 +825,7 @@ def seed_pending_operation(target, info, directory):
         adb("shell", "rm", "-f", staged, staged_xml)
 
 
-def verify_prepared_ota(info, patch, receipt):
+def verify_prepared_ota(info, patch, receipt, require_full=False):
     record = json.loads(read_prefs("phantom_ota_install")["permission_request"])
     assert record["version"] == info["version"] and record["sha256"] == info["sha256"]
     assert record["size"] == info["bytes"] and record["beta"] is False
@@ -743,6 +844,18 @@ def verify_prepared_ota(info, patch, receipt):
         receipt["verified_delta_asset_bytes"] = patch["size"]
         receipt["verified_delta_asset_sha256"] = patch_sha
         receipt["download_byte_scope"] = "verified payload size; excludes HTTP/TLS headers and retransmission"
+    if require_full:
+        assert patch is None
+        events = json.loads(read_prefs("phantom_diagnostics").get("recent_events", "[]"))
+        messages = [item.get("reason", "") for item in events]
+        expected = f"APK {info['bytes'] // 1048576} МиБ; средняя скорость "
+        assert any(message.startswith(expected) for message in messages), "No successful ordinary full APK download event"
+        assert not any(message.startswith("Delta OTA:") or "Delta недоступна" in message or
+                       "Delta пропущена" in message for message in messages), (
+            "The nominal full scenario unexpectedly attempted a delta")
+        receipt["verified_full_asset_bytes"] = info["bytes"]
+        receipt["verified_full_asset_sha256"] = info["sha256"]
+        receipt["download_byte_scope"] = "verified Android full payload size; excludes HTTP/TLS headers and retransmission"
 
 
 def verify_retained_ui(ui, selected, inspect_private=True):
@@ -910,6 +1023,8 @@ def run(args, receipt, ui, folder):
     assert int(adb("shell", "getprop", "ro.build.version.sdk")) >= 26
     receipt["disposable_emulator_verified"] = True
     geometry = device_form_factor(args.form_factor)
+    if args.mode == "published-full":
+        assert args.form_factor == "phone", "Full Android acquisition proof is scoped to the rooted phone AVD"
     ui.remote = args.form_factor == "tv"
     receipt["device"] = {key: adb("shell", "getprop", prop) for key, prop in (
         ("sdk", "ro.build.version.sdk"), ("release", "ro.build.version.release"),
@@ -972,6 +1087,10 @@ def run(args, receipt, ui, folder):
         previous = apk_info(args.previous, sdk)
         bind_release(previous, public_release("v" + previous["version"]))
         assert info["version_code"] > previous["version_code"], "A real newer signed version is required"
+        if args.mode == "published-full":
+            assert (previous["version"], previous["version_code"], previous["sha256"]) == (
+                "0.3.44", 71, "8fe1be621bdb2a7acf50180db4ba3df32ff0f7a23efdb417cd8c105f444028e5"), (
+                "Full proof requires the pinned official .44 updater without a matching latest delta")
         if args.verify_geo_assets:
             assert (previous["version"], previous["version_code"]) == ("0.3.47", 74)
         receipt["updater_under_test"] = previous
@@ -988,11 +1107,21 @@ def run(args, receipt, ui, folder):
         receipt["install_source"] = PACKAGE
         adb("shell", "appops", "set", PACKAGE, "REQUEST_INSTALL_PACKAGES", "deny")
         patch = None
-        if args.mode == "published":
+        if args.mode in ("published", "published-full"):
             release = public_release()
-            bind_release(info, release)
-            patch = release_asset(release, f"phantom-delta-from-v{previous['version']}.apkdelta")
-            assert 92 <= patch["size"] < info["bytes"] * .8, "Published delta is not eligible for the normal app path"
+            full_asset = bind_release(info, release)
+            delta_name = f"phantom-delta-from-v{previous['version']}.apkdelta"
+            if args.mode == "published-full":
+                assert not any(asset["name"] == delta_name for asset in release["assets"]), (
+                    "The ordinary updater would select a matching delta; this is not a full-download scenario")
+                receipt["public_full_delivery"] = {
+                    "source": "ordinary Android updater; no target/payload staging",
+                    "url": full_asset["browser_download_url"], "digest": full_asset["digest"],
+                    "bytes": full_asset["size"], "absent_delta_asset": delta_name,
+                }
+            else:
+                patch = release_asset(release, delta_name)
+                assert 92 <= patch["size"] < info["bytes"] * .8, "Published delta is not eligible for the normal app path"
             ui.tap("Настройки")
             ui.tap_node(ui.scroll_to("О приложении"))
             network(True)
@@ -1001,18 +1130,23 @@ def run(args, receipt, ui, folder):
             ui.wait("Версия " + info["version"])
             ui.capture("official-update-offer")
             update_button = ui.wait("Обновить")
-            observer = (OtaPhaseObserver(info, patch, args.timeout)
+            observer = (FullOtaPhaseObserver(info, args.timeout) if args.mode == "published-full" else
+                        OtaPhaseObserver(info, patch, args.timeout)
                         if args.form_factor == "phone" and previous["version"] in ("0.3.45", "0.3.46", "0.3.47")
                         else None)
+            phase_key = "android_full_phase_bounds" if args.mode == "published-full" else "android_delta_phase_bounds"
             try:
                 if observer is not None:
                     observer.start()
+                    if args.mode == "published-full":
+                        assert observer.error is None, "Full download requires a confirmed cold Android cache: " + str(observer.error)
+                        receipt["public_full_delivery"]["cold_cache_verified"] = True
                 receipt["operation_started"] = ui.tap_node(update_button)
                 wait_unknown_source(ui, time.monotonic() + args.timeout, receipt)
                 permission_reached_at = time.monotonic()
             finally:
                 if observer is not None:
-                    receipt["android_delta_phase_bounds"] = observer.finish(receipt.get("operation_started"))
+                    receipt[phase_key] = observer.finish(receipt.get("operation_started"))
         else:
             seed_pending_operation(args.target, info, folder)
             adb("shell", "am", "start", "-W", "-n", ACTIVITY)
@@ -1029,9 +1163,13 @@ def run(args, receipt, ui, folder):
                 receipt["published_expected_delta_bytes"] = patch["size"]
                 receipt["published_expected_delta_sha256"] = patch["digest"].removeprefix("sha256:")
         else:
-            verify_prepared_ota(info, patch, receipt)
+            verify_prepared_ota(info, patch, receipt, require_full=args.mode == "published-full")
             if "android_delta_phase_bounds" in receipt:
                 receipt["android_delta_phase_bounds"]["payload_identity_verified"] = True
+            if "android_full_phase_bounds" in receipt:
+                receipt["android_full_phase_bounds"]["payload_identity_verified"] = True
+                assert receipt["android_full_phase_bounds"]["status"] in ("bounded", "overlapping_bounds", "combined_only"), (
+                    "The cold full download did not produce valid Android acquisition observations")
         if args.kill_before_return:
             adb("shell", "am", "kill", PACKAGE)
             deadline = time.monotonic() + 10
@@ -1069,7 +1207,7 @@ def run(args, receipt, ui, folder):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("published", "resume-fixture", "fresh-full"))
+    parser.add_argument("mode", choices=("published", "published-full", "resume-fixture", "fresh-full"))
     parser.add_argument("--target", required=True, type=Path)
     parser.add_argument("--target-sha256", required=True)
     parser.add_argument("--previous", type=Path)

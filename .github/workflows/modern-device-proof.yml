@@ -16,10 +16,10 @@ on:
         type: string
         required: false
       ota_mode:
-        description: 'Separate OTA UI proof only; published/fresh-full require this exact APK in latest'
+        description: 'OTA UI proof; published/full/fresh require this exact APK in latest; published-full uses .44 phone only'
         type: choice
         default: none
-        options: [none, resume-fixture, published, fresh-full]
+        options: [none, resume-fixture, published, published-full, fresh-full]
       device_filter:
         description: "Run all applicable devices, or repeat one failed device without retesting passed APK evidence"
         type: choice
@@ -29,7 +29,7 @@ on:
         description: 'Authenticated previous release for OTA; the normal device matrix keeps its own upgrade baseline'
         type: choice
         default: v0.3.47
-        options: [v0.3.45, v0.3.46, v0.3.47]
+        options: [v0.3.44, v0.3.45, v0.3.46, v0.3.47]
 
 # Acceptance is explicitly dispatched with a signed candidate (or published
 # stable). A PR trigger has no candidate identity and would repeatedly retest
@@ -65,10 +65,17 @@ jobs:
           EXPECTED_APK_SHA256: ${{ inputs.expected_apk_sha256 }}
           OTA_MODE: ${{ inputs.ota_mode }}
           DEVICE_FILTER: ${{ inputs.device_filter }}
+          BASELINE_TAG: ${{ inputs.baseline_tag }}
         run: |
           set -euo pipefail
           mode=${OTA_MODE:-none}
-          case "$mode" in none|resume-fixture|published|fresh-full) ;; *) exit 1 ;; esac
+          case "$mode" in none|resume-fixture|published|published-full|fresh-full) ;; *) exit 1 ;; esac
+          if [[ "$mode" == published-full ]]; then
+            test "$BASELINE_TAG" = v0.3.44
+            test "$DEVICE_FILTER" = phone
+          elif [[ "$mode" == published || "$mode" == resume-fixture ]]; then
+            test "$BASELINE_TAG" != v0.3.44
+          fi
           if [[ -n "$EXPECTED_APK_SHA256" ]]; then
             [[ "$EXPECTED_APK_SHA256" =~ ^[0-9a-f]{64}$ ]]
           fi
@@ -95,7 +102,7 @@ jobs:
             fi
             printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
           fi
-          if [[ "$mode" == published || "$mode" == fresh-full ]]; then
+          if [[ "$mode" == published || "$mode" == published-full || "$mode" == fresh-full ]]; then
             # These are post-publication proofs. A pre-release dispatch cannot
             # accidentally install whatever other version happens to be latest.
             release=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest")
@@ -622,6 +629,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$BASELINE_TAG" in
+            v0.3.44) expected=8fe1be621bdb2a7acf50180db4ba3df32ff0f7a23efdb417cd8c105f444028e5; code=71 ;;
             v0.3.45) expected=0e73ad74bb533cbc4da85f9c50dae041c9c523df930053d459f4075483343250; code=72 ;;
             v0.3.46) expected=e12bb66c98095c67502ffa82c948c980798c860bd1e4f8f248949694a073d538; code=73 ;;
             v0.3.47) expected=ac8670b1ec773d9c5ebcf2ee2e308b51d8172c908b13e964b3d4394f0b434be4; code=74 ;;
@@ -677,7 +685,7 @@ jobs:
           adb shell df -k /data > "$evidence/data-before.txt"
           args=("$OTA_MODE" --form-factor "$OTA_DEVICE" --target signed/Phantom.apk --target-sha256 "${APK_DIGEST#sha256:}" --reset-fixture)
           case "$OTA_MODE" in
-            resume-fixture|published) args+=(--previous previous-ota.apk --kill-before-return) ;;
+            resume-fixture|published|published-full) args+=(--previous previous-ota.apk --kill-before-return) ;;
             fresh-full) ;;
             *) printf 'Refusing unspecified OTA scenario: %s\n' "$OTA_MODE" >&2; exit 1 ;;
           esac
