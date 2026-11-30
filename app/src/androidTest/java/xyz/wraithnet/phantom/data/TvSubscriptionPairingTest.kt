@@ -8,10 +8,12 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.IOException
 
 @RunWith(AndroidJUnit4::class)
 class TvSubscriptionPairingTest {
@@ -60,6 +62,30 @@ class TvSubscriptionPairingTest {
         } finally {
             listener.close()
         }
+    }
+
+    @Test fun incompletePacketFromAnActivePeerStillReportsAnIoFailure() = runBlocking {
+        val listener = TvSubscriptionPairing.listen(context)
+        val address = android.net.Uri.parse(listener.qrCode)
+        try {
+            supervisorScope {
+                val receiving = async(Dispatchers.IO) {
+                    listener.receive { _, _ -> error("An incomplete packet must never import") }
+                }
+                java.net.Socket(address.getQueryParameter("ip"),
+                    address.getQueryParameter("port")!!.toInt()).use { client ->
+                    val output = java.io.DataOutputStream(client.getOutputStream())
+                    output.writeInt(100)
+                    output.writeByte(1)
+                    output.flush()
+                    client.shutdownOutput()
+                    val failure = withTimeout(2000) {
+                        try { receiving.await(); null } catch (error: IOException) { error }
+                    }
+                    assertNotNull("A peer EOF must not become cancellation or successful import", failure)
+                }
+            }
+        } finally { listener.close() }
     }
 
     @Test fun selectedSubscriptionIsEncryptedTransferredAndAcknowledgedAfterSave() = runBlocking {

@@ -58,6 +58,18 @@ class ProtocolPeerIntegrationTest {
         val assets = instrumentation.context.assets
         org.junit.Assume.assumeTrue("Requires CI protocol peers", "peers.json" in assets.list("").orEmpty())
         val cases = JSONObject(assets.open("peers.json").bufferedReader().use { it.readText() })
+        val requiredTransports = setOf(
+            "VLESS-TCP", "VLESS-WS", "VLESS-gRPC", "VLESS-XHTTP", "VLESS-HTTPUpgrade",
+            "VLESS-mKCP", "VLESS-Vision-REALITY", "VLESS-XHTTP-REALITY", "VLESS-XHTTP-H3",
+            "VLESS-TCP-HTTP", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls"
+        )
+        val caseNames = cases.keys().asSequence().toSet()
+        assertTrue("Missing ordinary transport peers: ${requiredTransports - caseNames}",
+            caseNames.containsAll(requiredTransports))
+        // These two peers deliberately return an unreachable first DNS address.
+        // TuicEndpointFallbackAndroidTest exercises their real coordinator/TUN
+        // recovery; a direct native latency measurement has no such coordinator.
+        val endpointFaults = setOf("tuic-fallback-v4", "tuic-fallback-v6")
         val context = instrumentation.targetContext
         // An authorized app is required for the real sing-box socket protect()
         // callback, even when this test omits the Android TUN inbound.
@@ -67,7 +79,7 @@ class ProtocolPeerIntegrationTest {
         org.junit.Assert.assertNull("VPN consent was not granted", android.net.VpnService.prepare(context))
         XrayEnvironment.initialize(context)
         val failures = mutableListOf<String>()
-        for (name in cases.keys()) {
+        for (name in caseNames - endpointFaults) {
             var bridge: SingBoxBridge? = null
             try {
                 val server = SubscriptionParser.parse(cases.getString(name)).servers.single()

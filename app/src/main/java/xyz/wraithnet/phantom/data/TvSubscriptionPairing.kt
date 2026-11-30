@@ -9,12 +9,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.IOException
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -208,7 +211,15 @@ object TvSubscriptionPairing {
             val cancellation = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
                 try { awaitCancellation() } finally { close() }
             }
-            try { operation() } finally { cancellation.cancel(); close() }
+            try {
+                operation()
+            } catch (error: IOException) {
+                // Closing an owned socket wakes blocking IO with SocketException.
+                // Preserve cooperative cancellation instead of failing its parent;
+                // a live operation must still report the original IO failure.
+                currentCoroutineContext().ensureActive()
+                throw error
+            } finally { cancellation.cancel(); close() }
         }
 
     suspend fun listen(context: Context): Listener {
