@@ -237,10 +237,15 @@ def scroll_home_actions_to_end(evidence_name, min_control_pixels):
         actions = []
         for label in labels:
             matches = [n for n in app_nodes if n.get("content-desc") == label]
-            assert len(matches) == 1, "Missing final Home action: " + label
-            actions.append(tile_bounds(matches[0]))
+            assert len(matches) <= 1, "Duplicate final Home action: " + label
+            # UIAutomator omits an off-screen QR while the taller import CTA
+            # may already expose its first pixels. Finish the bounded scroll
+            # before requiring both controls; neither may be absent at the end.
+            if not matches:
+                assert attempt < 6, "Missing final Home action: " + label
+            actions.append(tile_bounds(matches[0]) if matches else None)
         geometry = tuple(actions)
-        if geometry == previous:
+        if all(bounds is not None for bounds in actions) and geometry == previous:
             for label, bounds in zip(labels, actions):
                 assert viewport[0] <= bounds[0] < bounds[2] <= viewport[2]
                 assert viewport[1] <= bounds[1] < bounds[3] <= min(viewport[3], navigation_top), (
