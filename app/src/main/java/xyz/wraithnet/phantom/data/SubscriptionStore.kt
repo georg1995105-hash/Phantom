@@ -111,6 +111,7 @@ class SubscriptionStore(context: Context) {
     /** Roll back reported settings/write failures; recovery never deletes existing keys. */
     internal fun restoreBackup(incoming: JSONArray, deviceId: String?,
         recoverUnreadableStore: Boolean = false,
+        exportSettings: JSONObject = JSONObject(),
         saveSettings: () -> Unit): List<Subscription> = synchronized(lock) {
         val before = mapOf(CURRENT to prefs.getString(CURRENT, null),
             PREVIOUS to prefs.getString(PREVIOUS, null), "device_id" to prefs.getString("device_id", null))
@@ -121,6 +122,7 @@ class SubscriptionStore(context: Context) {
             emptyList()
         }
         val merged = PhantomBackup.merge(JSONArray(current.map(::toJson)), incoming)
+        PhantomBackupArchive.requireExportable(merged, exportSettings, deviceId ?: before["device_id"])
         val decoded = decode(merged.toString())
         // Preserve the exact old bytes before the user-selected recovery creates
         // a separate key. No existing alias is deleted or reset.

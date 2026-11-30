@@ -210,6 +210,16 @@ object PhantomBackup {
         val knownKeys = textKeys + booleanKeys + setKeys + TIMEOUT_KEY
         val keys = knownKeys + oldSettings.keys.filter { it.startsWith(EXPANSION_PREFIX) } +
             snapshot.settings.keys().asSequence().filter { it.startsWith(EXPANSION_PREFIX) }.toList()
+        val exportedSettings = captureSettings(context)
+        if (snapshot.version >= 2) {
+            knownKeys.filterNot(snapshot.settings::has).forEach { exportedSettings.remove(it) }
+            for (index in 0 until snapshot.count) {
+                val key = EXPANSION_PREFIX + snapshot.subscriptions.getJSONObject(index).getString("id")
+                if (!snapshot.settings.has(key)) exportedSettings.remove(key)
+            }
+        }
+        for (key in keys) if (snapshot.settings.has(key)) exportedSettings.put(key, snapshot.settings.get(key))
+        verifySettings(exportedSettings)
         fun restorePreviousSettings() {
             val rollback = settings.edit()
             for (key in keys) {
@@ -224,7 +234,7 @@ object PhantomBackup {
             check(rollback.commit()) { "Не удалось откатить настройки" }
         }
         val restored = SubscriptionStore(context).restoreBackup(snapshot.subscriptions, snapshot.deviceId,
-            recoverUnreadableStore = recoverUnreadableStore) {
+            recoverUnreadableStore = recoverUnreadableStore, exportSettings = exportedSettings) {
             val edit = settings.edit()
             // v2 captures all supported preferences; missing values mean defaults.
             // v1 lacked some keys: preserve current values for backward compatibility.

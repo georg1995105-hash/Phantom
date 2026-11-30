@@ -39,7 +39,7 @@ internal object VpnProfileSnapshotStore {
             // All writers of one digest have identical plaintext; a rename is atomic.
             check(temp.renameTo(target)) { "Не удалось сохранить профиль VPN" }
             val directoryFd = android.system.Os.open(dir.absolutePath,
-                android.system.OsConstants.O_RDONLY or android.system.OsConstants.O_DIRECTORY, 0)
+                android.system.OsConstants.O_RDONLY, 0)
             try { android.system.Os.fsync(directoryFd) } finally { android.system.Os.close(directoryFd) }
         } finally {
             temp.delete()

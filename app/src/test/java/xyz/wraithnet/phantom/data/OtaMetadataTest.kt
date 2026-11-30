@@ -37,5 +37,10 @@ class OtaMetadataTest {
         assertFalse(PhantomUpdates.retryDeltaAfter(full))
         assertFalse(PhantomUpdates.transientUpdateFailure(full))
         assertFalse(PhantomUpdates.retryDeltaAfter(OtaStorageBudget.InsufficientSpace(100, 10)))
+        for (failure in listOf(FileSystemException(java.io.File("verified.apk"), reason = "rename failed"),
+            java.io.SyncFailedException("sync failed"), java.io.FileNotFoundException("Permission denied"))) {
+            assertFalse(PhantomUpdates.retryDeltaAfter(failure))
+            assertFalse(PhantomUpdates.transientUpdateFailure(failure))
+        }
     }
 }

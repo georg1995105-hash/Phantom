@@ -10,10 +10,11 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 import urllib.request
-from ci_verify_installed_native import install_apk, verify_native
+from ci_verify_installed_native import verify_native
 
 PACKAGE = "xyz.wraithnet.phantom"
 ACTIVITY = PACKAGE + "/.MainActivity"
+TILE_COMPONENT = PACKAGE + "/.service.PhantomQuickTileService"
 
 
 def adb(*args):
@@ -151,6 +152,117 @@ def screenshot(name):
     (path / (name + ".png")).write_bytes(subprocess.check_output(["adb", "exec-out", "screencap", "-p"]))
 
 
+def measured_full_install(apk, *flags):
+    """Separate ADB transport from a local full PackageManager install, never incremental."""
+    path = Path(apk)
+    with path.open("rb") as source:
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+    staged = "/data/local/tmp/phantom-upgrade-" + digest[:16] + ".apk"
+    transfer_started = time.monotonic()
+    try:
+        adb("push", str(path), staged)
+        transfer_seconds = time.monotonic() - transfer_started
+        assert adb("shell", "sha256sum", staged).split()[0] == digest, "APK changed in ADB transport"
+        install_started = time.monotonic()
+        output = adb("shell", "pm", "install", *flags, staged)
+        install_seconds = time.monotonic() - install_started
+        assert "Success" in output.splitlines(), "Local full APK installation failed: " + output
+    except subprocess.CalledProcessError as error:
+        # These commands contain only an official APK path, never profiles.
+        # Preserve PackageManager's concrete reason (including ENOSPC).
+        print(error.output or str(error), file=sys.stderr, flush=True)
+        raise
+    finally:
+        subprocess.run(["adb", "shell", "rm", "-f", staged], capture_output=True, check=False)
+    record = {"apk_sha256": digest, "apk_bytes": path.stat().st_size, "flags": list(flags),
+              "adb_transfer_seconds": transfer_seconds, "package_manager_seconds": install_seconds}
+    target = Path("upgrade-screens/install-timings.json")
+    target.parent.mkdir(exist_ok=True)
+    records = json.loads(target.read_text()) if target.exists() else []
+    target.write_text(json.dumps(records + [record], indent=2) + "\n")
+    print(f"Full APK install ({'+'.join(flags) or 'fresh'}): ADB transport={transfer_seconds:.2f}s, "
+          f"PackageManager={install_seconds:.2f}s, bytes={record['apk_bytes']}, SHA256={digest}", flush=True)
+
+
+def shade_snapshot(name):
+    adb("shell", "uiautomator", "dump", "/sdcard/phantom-shade.xml")
+    xml = adb("shell", "cat", "/sdcard/phantom-shade.xml")
+    path = Path("upgrade-screens")
+    path.mkdir(exist_ok=True)
+    (path / (name + ".xml")).write_text(xml, encoding="utf-8")
+    return ET.fromstring(xml)
+
+
+def prepare_visible_quick_tile():
+    adb("shell", "cmd", "statusbar", "add-tile", TILE_COMPONENT)
+    # Arrange this disposable emulator's QS like a user dragging Phantom to
+    # the first page. The assertion below still reads the real SystemUI view.
+    for _ in range(12):
+        entries = adb("shell", "settings", "get", "secure", "sysui_qs_tiles").strip().split(",")
+        ours = next((item for item in entries if PACKAGE in item and "PhantomQuickTileService" in item), None)
+        if ours:
+            ordered = [ours] + [item for item in entries if item and item != ours]
+            adb("shell", "settings", "put", "secure", "sysui_qs_tiles", ",".join(ordered))
+            return
+        time.sleep(.25)
+    raise AssertionError("Android did not add the Phantom Quick Settings tile")
+
+
+def assert_quick_tile_primary(expected_label, full_name, connected, evidence_name):
+    adb("shell", "cmd", "statusbar", "expand-settings")
+    try:
+        for _ in range(12):
+            root = shade_snapshot(evidence_name)
+            matches = []
+            for item in root.iter("node"):
+                if item.get("package") != "com.android.systemui":
+                    continue
+                description = item.get("content-desc", "")
+                if "Phantom" not in description or (full_name and full_name not in description):
+                    continue
+                # AOSP exposes the TextView's actual primary text followed by
+                # ", secondary text" in AccessibilityNodeInfo.text. Do NOT
+                # accept contentDescription or subtitle as the visible label.
+                text = item.get("text", "")
+                primary = text.split(", ", 1)[0].split("\n", 1)[0].strip()
+                if primary != expected_label:
+                    continue
+                bounds = list(map(int, re.findall(r"\d+", item.get("bounds", ""))))
+                if len(bounds) != 4 or bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
+                    continue
+                state = "Подключено" if connected else "Отключено"
+                if state in description:
+                    matches.append(item)
+            if matches:
+                screenshot(evidence_name)
+                print(f"Visible SystemUI primary tile: {expected_label}; connected={connected}", flush=True)
+                return
+            time.sleep(.25)
+        screenshot(evidence_name + "-failure")
+        raise AssertionError("SystemUI did not visibly display the expected primary tile label: " + expected_label)
+    finally:
+        adb("shell", "cmd", "statusbar", "collapse")
+
+
+def assert_vpn_notification(full_name, evidence_name):
+    adb("shell", "cmd", "statusbar", "expand-notifications")
+    try:
+        for _ in range(10):
+            root = shade_snapshot(evidence_name)
+            texts = [item.get("text", "") for item in root.iter("node")
+                     if item.get("package") == "com.android.systemui"]
+            if "Phantom" in texts and any(full_name in text for text in texts) and any(
+                    "VPN" in text and ("подключ" in text.lower() or "работает" in text.lower()) for text in texts):
+                screenshot(evidence_name)
+                print("Visible SystemUI notification: Phantom, full active server and connection state", flush=True)
+                return
+            time.sleep(.25)
+        screenshot(evidence_name + "-failure")
+        raise AssertionError("SystemUI did not display Phantom's full active server and connection state")
+    finally:
+        adb("shell", "cmd", "statusbar", "collapse")
+
+
 def installed_version():
     dump = adb("shell", "dumpsys", "package", PACKAGE)
     code = re.search(r"\bversionCode=(\d+)", dump).group(1)
@@ -162,10 +274,10 @@ old, new = sys.argv[1:]
 # Native smoke installs a debug package on this disposable emulator.
 if PACKAGE in adb("shell", "pm", "list", "packages", PACKAGE):
     adb("uninstall", PACKAGE)
-install_apk(old, "-g")
+measured_full_install(old, "-g")
 previous_code, previous_name = installed_version()
 assert previous_code == 55 and previous_name == "0.3.28", (
-    f"OTA must test the currently published 0.3.28 (55), got {previous_code}/{previous_name}"
+    f"Legacy in-place upgrade must start at 0.3.28 (55), got {previous_code}/{previous_name}"
 )
 adb("shell", "svc", "wifi", "disable")
 adb("shell", "svc", "data", "disable")
@@ -178,12 +290,12 @@ tap("Светлая")
 adb("shell", "input", "keyevent", "4")
 node("Светлая")
 tap("Главная")
-# The published 0.3.28 already uses the unified Home server list.
-# Assert that its persisted favorite survives the 0.3.29 in-place upgrade.
+# The historical 0.3.28 already uses the unified Home server list.
+# Assert that its persisted favorite survives this in-place upgrade.
 visible_after_scroll("В избранное", max_swipes=10)
 tap("В избранное")
 tap("Главная")
-install_apk(new, "-r")
+measured_full_install(new, "-r")
 verify_native(new, PACKAGE)
 current_code, current_name = installed_version()
 # The workflow checks the official baseline APK SHA-256 and production signer.
@@ -201,6 +313,7 @@ assert current_code > previous_code, (
 )
 print(f"Full-file upgrade: {previous_name} ({previous_code}) → {current_name} ({current_code})",
       flush=True)
+prepare_visible_quick_tile()
 adb("shell", "am", "start", "-W", "-n", ACTIVITY)
 visible_after_scroll("UpgradeCheck")
 node("Отключено")
@@ -247,23 +360,25 @@ adb("shell", "svc", "wifi", "enable")
 adb("shell", "svc", "data", "enable")
 peers = json.loads(Path("app/src/androidTest/assets/peers.json").read_text())
 profiles = [
-    peers["tuic"] + "#AndroidCheckA",
+    peers["tuic"] + "#Germany-TUIC-v5",
     "vless://00000000-0000-4000-8000-000000000001@10.0.2.2:34304#BareTcp",
     peers["hysteria2"] + "#QuicProbe",
-    peers["anytls"] + "#AndroidCheckB",
+    peers["anytls"] + "#Sweden-AnyTLS",
     peers["VLESS-XHTTP"] + "#XhttpProbe",
 ]
 payload = json.dumps(profiles, separators=(",", ":"))
 adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY, "-a", "android.intent.action.SEND",
                         "-t", "text/plain", "--es", "android.intent.extra.TEXT", payload]))
-tap_in_list("Раскрыть подписку AndroidCheckA")
-tap_in_list("Выбрать сервер AndroidCheckA")
+tap_in_list("Раскрыть подписку Germany-TUIC-v5")
+tap_in_list("Выбрать сервер Germany-TUIC-v5")
 tap("Главная")
-node("AndroidCheckA")
+node("Germany-TUIC-v5")
 adb("shell", "appops", "set", PACKAGE, "ACTIVATE_VPN", "allow")
 tap("Подключить VPN")
 node("Подключено")
 screenshot("forest-home-connected")
+assert_quick_tile_primary("🇩🇪 Германия", "Germany-TUIC-v5", True, "tile-germany-connected")
+assert_vpn_notification("Germany-TUIC-v5", "notification-germany-connected")
 adb("shell", "input", "keyevent", "KEYCODE_SLEEP")
 time.sleep(4)
 adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
@@ -283,8 +398,8 @@ subprocess.run(["adb", "shell", "-T", "toybox", "nc", "-w", "2", "-W", "2", "10.
                input=b"via-tun", capture_output=True, timeout=8)
 assert entry_counts()[1] == payloads, "Control UID unexpectedly reached the physical TCP entry"
 # The per-owner ping control is now visible directly on its card.
-visible_after_scroll("Проверить пинг AndroidCheckA", max_swipes=14)
-tap("Проверить пинг AndroidCheckA")
+visible_after_scroll("Проверить пинг Germany-TUIC-v5", max_swipes=14)
+tap("Проверить пинг Germany-TUIC-v5")
 # Three TCP peers already worked before this change. TUIC has no TCP listener,
 # so a fourth number must come from its isolated QUIC/HTTPS latency probe.
 # Hysteria2 TCP SYN is intentionally not converted into a synthetic UDP RTT.
@@ -299,17 +414,20 @@ assert count > before and sent == payloads, "Phantom did not open a fresh physic
 print("TCP handshake on the physical network with another TUIC node active; zero application bytes", flush=True)
 tap("Главная")
 node("Подключено")
-node("AndroidCheckA")
+node("Germany-TUIC-v5")
 show_servers()
 screenshot("forest-servers")
-tap_in_list("Выбрать сервер AndroidCheckB")
+tap_in_list("Выбрать сервер Sweden-AnyTLS")
 tap("Главная")
-node("AndroidCheckB")
+node("Sweden-AnyTLS")
 node("Подключено")
+assert_quick_tile_primary("🇸🇪 Швеция", "Sweden-AnyTLS", True, "tile-sweden-after-switch")
+assert_vpn_notification("Sweden-AnyTLS", "notification-sweden-after-switch")
 tap("Отключить VPN")
 node("Отключено")
+assert_quick_tile_primary("Phantom", "", False, "tile-disconnected")
 show_servers()
-tap_in_list("Свернуть подписку AndroidCheckA")
+tap_in_list("Свернуть подписку Germany-TUIC-v5")
 tap("Главная")
 
 # Import the same provider JSON used by the native routing test. The first
@@ -350,6 +468,7 @@ try:
                 raise
             time.sleep(1)
     node("Подключено")
+    assert_quick_tile_primary("Автовыбор", "Автовыбор", True, "tile-provider-after-recovery")
     print("Provider DNS and TUN transfer recovered after loss and return of Wi-Fi", flush=True)
 finally:
     adb("shell", "svc", "data", "enable")
@@ -375,13 +494,14 @@ tap_in_list("com.android.settings · Система")
 tap("Применить")
 node("Туннелирование")
 tap("Главная")
-component = PACKAGE + "/.service.PhantomQuickTileService"
+component = TILE_COMPONENT
 adb("shell", "cmd", "statusbar", "add-tile", component)
 adb("shell", "cmd", "statusbar", "expand-settings")
 time.sleep(1)
 adb("shell", "cmd", "statusbar", "click-tile", component)
 adb("shell", "cmd", "statusbar", "collapse")
 node("Подключено", attempts=20)
+assert_quick_tile_primary("Автовыбор", "Автовыбор", True, "tile-started-from-shade")
 def app_uid(package):
     packages = adb("shell", "pm", "list", "packages", "-U", package)
     return re.search(r"package:" + re.escape(package) + r" uid:(\d+)", packages).group(1)
@@ -404,6 +524,7 @@ time.sleep(1)
 adb("shell", "cmd", "statusbar", "click-tile", component)
 adb("shell", "cmd", "statusbar", "collapse")
 node("Отключено")
+assert_quick_tile_primary("Phantom", "", False, "tile-stopped-from-shade")
 
 # Scan the public HTTPS subscription through the actual Android camera.
 adb("shell", "pm", "grant", PACKAGE, "android.permission.CAMERA")

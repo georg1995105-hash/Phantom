@@ -108,7 +108,7 @@ jobs:
           chmod +x gradlew
           # One application package, one ABI-universal APK, no Beta variant.
           ./gradlew --no-daemon --max-workers=1 --stacktrace \
-            :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
+            :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin :app:lintRelease :app:assembleRelease
           test -s app/build/outputs/apk/release/app-release-unsigned.apk
 
       - name: Generate disposable CI signing key (no release secrets)

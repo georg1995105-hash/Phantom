@@ -12,10 +12,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.net.DatagramPacket
 import java.net.DatagramSocket
-import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.Socket
-import java.net.URL
 
 /** Real libbox TCP/UDP forwarding and an unauthorised independent Android UID. */
 @RunWith(AndroidJUnit4::class)
@@ -27,13 +25,15 @@ class LocalBridgeAuthenticationTest {
         instrumentation.uiAutomation.executeShellCommand(command)).bufferedReader().use { it.readText() }
 
     private fun counts(): List<Int> {
-        val connection = URL("http://10.0.2.2:34301/BridgeAuthCounts").openConnection() as HttpURLConnection
-        connection.connectTimeout = 2_000
-        connection.readTimeout = 2_000
-        return try {
-            val json = JSONArray(connection.inputStream.bufferedReader().use { it.readText() })
+        return Socket().use { socket ->
+            socket.connect(java.net.InetSocketAddress("10.0.2.2", 34301), 2_000)
+            socket.soTimeout = 2_000
+            socket.getOutputStream().write("GET /BridgeAuthCounts HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n".toByteArray())
+            val response = socket.getInputStream().bufferedReader().readText()
+            check(response.startsWith("HTTP/1.0 200") || response.startsWith("HTTP/1.1 200"))
+            val json = JSONArray(response.substringAfter("\r\n\r\n"))
             listOf(json.getInt(0), json.getInt(1))
-        } finally { connection.disconnect() }
+        }
     }
 
     private fun otherUid(port: Int, packet: ByteArray, udp: Boolean) {

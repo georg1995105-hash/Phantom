@@ -36,6 +36,13 @@ internal object PhantomDelta {
         return digest.digest()
     }
 
+    /** Android/Linux rename replaces atomically; never delete a prior file first. */
+    internal fun publishVerifiedFile(source: File, target: File) {
+        if (!source.renameTo(target)) {
+            throw FileSystemException(source, target, "Не удалось сохранить проверенный APK или патч")
+        }
+    }
+
     /** All bounds are validated before allocating or writing each block. */
     fun reconstruct(
         installedApk: File,
@@ -59,7 +66,20 @@ internal object PhantomDelta {
             it.toInt(16).toByte()
         }.toByteArray()
         val outputPart = File(targetFile.parentFile, targetFile.name + ".rebuild")
-        outputPart.delete()
+        ensureActive()
+        // A verified reconstruction can survive a failed rename or process death.
+        // Its independently expected target hash is sufficient to reuse the bytes.
+        if (outputPart.isFile && outputPart.length() == expectedTargetLength &&
+            sha256(outputPart).contentEquals(expectedHash)) {
+            ensureActive()
+            publishVerifiedFile(outputPart, targetFile)
+            onProgress(99)
+            return
+        }
+        if (outputPart.exists() && !outputPart.delete()) {
+            throw FileSystemException(outputPart, reason = "Не удалось очистить неполное восстановление APK")
+        }
+        var verifiedOutput = false
         try {
             RandomAccessFile(installedApk, "r").use { base ->
                 DataInputStream(BufferedInputStream(patchFile.inputStream())).use { patch ->
@@ -84,7 +104,8 @@ internal object PhantomDelta {
                     val buffer = ByteArray(bufferSize)
                     val digest = MessageDigest.getInstance("SHA-256")
                     var written = 0L
-                    BufferedOutputStream(FileOutputStream(outputPart)).use { out ->
+                    FileOutputStream(outputPart).use { fileOutput ->
+                        val out = BufferedOutputStream(fileOutput)
                         repeat(operationCount) {
                             ensureActive()
                             val kind = patch.readUnsignedByte()
@@ -115,21 +136,20 @@ internal object PhantomDelta {
                                 onProgress((70L + written * 29L / targetLength).toInt().coerceIn(70, 99))
                             }
                         }
+                        out.flush()
+                        fileOutput.fd.sync()
                     }
                     require(written == targetLength && patch.read() == -1 &&
                         digest.digest().contentEquals(expectedHash)) {
                         "Восстановленный APK не прошёл проверку SHA-256"
                     }
+                    verifiedOutput = true
                 }
             }
-            if (targetFile.exists() && !targetFile.delete()) {
-                throw IOException("Не удалось заменить предыдущий APK")
-            }
-            require(outputPart.renameTo(targetFile)) {
-                "Не удалось сохранить восстановленный APK"
-            }
+            publishVerifiedFile(outputPart, targetFile)
         } finally {
-            outputPart.delete()
+            // Keep fully verified bytes after an operational publish failure.
+            if (!verifiedOutput) outputPart.delete()
         }
     }
 }

@@ -17,6 +17,32 @@ internal object PhantomBackupArchive {
     private const val MAX_ARCHIVE_BYTES = 128L * 1024 * 1024
     private const val MAX_RECORDS = 20_000
 
+    internal class Budget(records: Int) {
+        private var bytes = 0L
+        init { require(records in 0..MAX_RECORDS) { "Слишком большая коллекция для одного архива" } }
+        fun add(entryBytes: Long) {
+            require(entryBytes in 0..PhantomBackup.MAX_SIZE.toLong() &&
+                entryBytes <= MAX_ARCHIVE_BYTES - bytes) {
+                "Архив превышает безопасный размер восстановления"
+            }
+            bytes += entryBytes
+        }
+    }
+
+    private fun manifest(count: Int, settings: JSONObject, device: String?) =
+        JSONObject().put("format", FORMAT).put("version", 1)
+            .put("backupVersion", 2).put("count", count).put("settings", settings)
+            .apply { device?.let { put("deviceId", it) } }
+
+    /** A merge must remain exportable before replacing any confirmed local data. */
+    internal fun requireExportable(records: JSONArray, settings: JSONObject, device: String?) {
+        val budget = Budget(records.length())
+        budget.add(Utf8Size.of(manifest(records.length(), settings, device).toString()))
+        for (index in 0 until records.length()) {
+            budget.add(Utf8Size.of(records.getJSONObject(index).toString()))
+        }
+    }
+
     fun write(context: Context, output: OutputStream) {
         val store = SubscriptionStore(context)
         val (records, device) = store.backupRecords()
@@ -24,11 +50,8 @@ internal object PhantomBackupArchive {
         PhantomBackup.verifySettings(settings)
         // Legacy records beyond the normal collection quota are exported as
         // separate entries; exports no longer have the old 200/5000 ceiling.
-        require(records.size <= MAX_RECORDS) { "Слишком большая коллекция для одного архива" }
-        val manifest = JSONObject().put("format", FORMAT).put("version", 1)
-            .put("backupVersion", 2).put("count", records.size).put("settings", settings)
-            .apply { device?.let { put("deviceId", it) } }
-        var written = 0L
+        val manifest = manifest(records.size, settings, device)
+        val budget = Budget(records.size)
         val borrowed = object : OutputStream() {
             override fun write(value: Int) = output.write(value)
             override fun write(bytes: ByteArray, offset: Int, length: Int) = output.write(bytes, offset, length)
@@ -38,10 +61,7 @@ internal object PhantomBackupArchive {
         ZipOutputStream(borrowed).use { zip ->
             fun entry(name: String, text: String) {
                 val bytes = text.toByteArray(Charsets.UTF_8)
-                written += bytes.size
-                require(bytes.size <= PhantomBackup.MAX_SIZE && written <= MAX_ARCHIVE_BYTES) {
-                    "Архив превышает безопасный размер восстановления"
-                }
+                budget.add(bytes.size.toLong())
                 zip.putNextEntry(ZipEntry(name))
                 zip.write(bytes)
                 zip.closeEntry()

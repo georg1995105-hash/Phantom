@@ -170,7 +170,7 @@ object PhantomUpdates {
     private class AutomaticInstallDeferred : Exception()
 
     internal fun retryDeltaAfter(error: Exception): Boolean = when {
-        isStorageFailure(error) -> false
+        isStorageFailure(error) || isLocalFileFailure(error) -> false
         error is PhantomHttp.HttpStatusException -> error.status == 408 || error.status == 429 || error.status in 500..599
         else -> error is IOException
     }
@@ -180,6 +180,13 @@ object PhantomUpdates {
             (it is android.system.ErrnoException && it.errno == android.system.OsConstants.ENOSPC) ||
             it.message.orEmpty().contains("ENOSPC") ||
             it.message.orEmpty().contains("No space left on device", ignoreCase = true) }
+
+    private fun isLocalFileFailure(error: Throwable): Boolean = generateSequence(error) { it.cause }
+        .any { it is FileSystemException || it is java.io.FileNotFoundException ||
+            it is java.io.SyncFailedException || (it is android.system.ErrnoException &&
+            it.errno in setOf(android.system.OsConstants.EACCES, android.system.OsConstants.EROFS,
+                android.system.OsConstants.EIO, android.system.OsConstants.EDQUOT,
+                android.system.OsConstants.EMFILE, android.system.OsConstants.ENFILE)) }
 
     private fun storageError(context: Context, error: Exception, required: Long): Exception =
         if (isStorageFailure(error)) OtaStorageBudget.InsufficientSpace(required,
@@ -192,6 +199,8 @@ object PhantomUpdates {
         release.delta?.let {
             add("delta-${release.version}-${it.sha256.take(16)}.apkdelta")
             add("delta-${release.version}-${it.sha256.take(16)}.apkdelta.part")
+            add(reconstructedName(release))
+            add(reconstructedName(release) + ".rebuild")
         }
         for (key in listOf("permission_request", "installer_record")) {
             runCatching {
@@ -217,7 +226,7 @@ object PhantomUpdates {
 
     internal fun transientUpdateFailure(error: Exception): Boolean = when (error) {
         is PhantomHttp.HttpStatusException -> error.status == 408 || error.status == 429 || error.status in 500..599
-        is IOException -> !isStorageFailure(error)
+        is IOException -> !isStorageFailure(error) && !isLocalFileFailure(error)
         else -> false
     }
 
@@ -226,6 +235,9 @@ object PhantomUpdates {
         require(release.sha256.matches(Regex("[a-f0-9]{64}")))
         return "phantom-${release.version}-${release.sha256}.apk"
     }
+
+    private fun reconstructedName(release: PhantomRelease) =
+        "delta-rebuilt-${release.version}-${release.sha256.take(16)}.apk"
 
     private fun cachedApk(context: Context, release: PhantomRelease): File =
         File(File(context.cacheDir, "updates").apply { mkdirs() }, cacheName(release))
@@ -434,7 +446,10 @@ object PhantomUpdates {
                     onProgress(100)
                     return cached
                 } catch (cancel: CancellationException) { throw cancel }
-                catch (_: InvalidUpdateArtifact) { cached.delete() }
+                catch (_: InvalidUpdateArtifact) {
+                    if (cached.exists() && !cached.delete())
+                        throw FileSystemException(cached, reason = "Не удалось убрать повреждённый APK")
+                }
             }
             val patch = release.delta
             if (patch != null && hasOfficialSigningCertificate(context) == true) {
@@ -451,6 +466,8 @@ object PhantomUpdates {
                 } catch (error: Exception) {
                     if (isStorageFailure(error)) throw storageError(context, error,
                         storageRequired(context, release, 0L, true))
+                    if (isLocalFileFailure(error)) throw error
+                    if (error !is IllegalArgumentException && error !is IOException) throw error
                     // Never install an unverified patch or require the user to
                     // manually recover; download the signed full APK instead.
                     VpnEventLog.record(context, "update",
@@ -471,7 +488,8 @@ object PhantomUpdates {
             // Hash-qualified cache avoids mixing different version or asset content.
             val temp = File(directory, "phantom-" + release.version + "-" +
                 release.sha256.take(12) + ".part")
-            if (temp.length() > size) temp.delete()
+            if (temp.length() > size && !temp.delete())
+                throw FileSystemException(temp, reason = "Не удалось убрать повреждённую загрузку")
             val required = storageRequired(context, release, (size - temp.length()).coerceAtLeast(0), false)
             OtaStorageBudget.requireAvailable(directory, required)
             val startedAt = SystemClock.elapsedRealtime()
@@ -516,8 +534,10 @@ object PhantomUpdates {
                         throw cancel
                     } catch (error: IOException) {
                         if (isStorageFailure(error)) throw storageError(context, error, required)
+                        if (isLocalFileFailure(error)) throw error
                         if (error is PhantomHttp.HttpStatusException && error.status == 416 && offset > 0L) {
-                            check(temp.delete()) { "Не удалось начать загрузку заново" }
+                            if (!temp.delete()) throw FileSystemException(temp,
+                                reason = "Не удалось начать загрузку заново")
                         }
                         attempts++
                         if (attempt == 3) throw error
@@ -543,12 +563,11 @@ object PhantomUpdates {
                 val hash = actual.digest().joinToString("") {
                     (it.toInt() and 0xff).toString(16).padStart(2, '0')
                 }
-                require(hash == release.sha256) {
+                requireArtifact(hash == release.sha256) {
                     "Контрольная сумма APK не совпадает"
                 }
                 verifyApk(context, temp, release.version)
-                if (target.exists()) target.delete()
-                require(temp.renameTo(target)) { "Не удалось сохранить проверенный APK" }
+                PhantomDelta.publishVerifiedFile(temp, target)
                 onProgress(100)
                 VpnEventLog.record(context, "update",
                     "APK: получено $transferred байт; загрузка ${downloadedAt - startedAt} мс; " +
@@ -557,7 +576,7 @@ object PhantomUpdates {
             } catch (error: Exception) {
                 // On a transport error keep the hash-qualified partial asset
                 // so the next attempt may resume safely using HTTP Range.
-                if (error !is IOException && error !is kotlinx.coroutines.CancellationException) {
+                if (error is InvalidUpdateArtifact) {
                     temp.delete()
                 }
                 VpnEventLog.record(context, "update",
@@ -595,9 +614,31 @@ object PhantomUpdates {
         val patchFile = File(directory,
             "delta-${release.version}-${delta.sha256.take(16)}.apkdelta")
         val patchPart = File(directory, patchFile.name + ".part")
+        val reconstructed = File(directory, reconstructedName(release))
+        val target = cachedApk(context, release)
         val job = currentCoroutineContext()
         val operationStarted = SystemClock.elapsedRealtime()
         var transferredBytes = 0L
+
+        // A verified output may remain after an operational rename failure.
+        // Reuse it before reserving space for another reconstruction or download.
+        for (saved in listOf(reconstructed, File(directory, reconstructed.name + ".rebuild"))) {
+            if (!saved.isFile) continue
+            try {
+                onStatus?.invoke("Проверяем восстановленный APK")
+                verifyReleaseFile(context, saved, release)
+                PhantomDelta.publishVerifiedFile(saved, target)
+                onProgress(100)
+                VpnEventLog.record(context, "update", "Восстановленный APK из кэша: получено 0 байт; " +
+                    "проверка ${SystemClock.elapsedRealtime() - operationStarted} мс")
+                patchFile.delete()
+                patchPart.delete()
+                return target
+            } catch (_: InvalidUpdateArtifact) {
+                if (!saved.delete()) throw FileSystemException(saved,
+                    reason = "Не удалось убрать повреждённое восстановление APK")
+            }
+        }
 
         fun verifiedPatch(file: File): Boolean = file.length() == delta.sizeBytes &&
             PhantomDelta.sha256(file).joinToString("") {
@@ -606,7 +647,7 @@ object PhantomUpdates {
 
         // A complete part can survive process death just before rename.
         if (!patchFile.isFile && verifiedPatch(patchPart)) {
-            check(patchPart.renameTo(patchFile)) { "Не удалось сохранить проверенный патч" }
+            PhantomDelta.publishVerifiedFile(patchPart, patchFile)
         }
         val required = storageRequired(context, release,
             if (verifiedPatch(patchFile)) 0L else (delta.sizeBytes - patchPart.length()).coerceAtLeast(0), true)
@@ -645,18 +686,18 @@ object PhantomUpdates {
                     require(verifiedPatch(patchPart)) {
                         "SHA-256 пакета изменений не совпадает"
                     }
-                    require(patchPart.renameTo(patchFile)) {
-                        "Не удалось сохранить проверенный патч"
-                    }
+                    PhantomDelta.publishVerifiedFile(patchPart, patchFile)
                     lastError = null
                     break
                 } catch (cancel: CancellationException) {
                     throw cancel
                 } catch (error: Exception) {
                     if (isStorageFailure(error)) throw storageError(context, error, required)
+                    if (isLocalFileFailure(error)) throw error
                     lastError = error
                     if (error is PhantomHttp.HttpStatusException && error.status == 416 && offset > 0L) {
-                        check(patchPart.delete()) { "Не удалось начать загрузку патча заново" }
+                        if (!patchPart.delete()) throw FileSystemException(patchPart,
+                            reason = "Не удалось начать загрузку патча заново")
                         if (attempt < 2) continue
                     }
                     if (error !is IOException || patchPart.length() >= delta.sizeBytes) patchPart.delete()
@@ -670,10 +711,9 @@ object PhantomUpdates {
             }
         }
 
-        val reconstructed = File(directory, "delta-rebuilt-${release.version}.apk")
-        val target = cachedApk(context, release)
         val downloadedAt = SystemClock.elapsedRealtime()
         var reconstructedAt = downloadedAt
+        var verifiedReconstruction = false
         try {
             withContext(Dispatchers.IO) {
                 onStatus?.invoke("Восстанавливаем APK из изменений")
@@ -687,14 +727,10 @@ object PhantomUpdates {
                     ensureActive = { job.ensureActive() }
                 )
                 reconstructedAt = SystemClock.elapsedRealtime()
+                verifiedReconstruction = true // PhantomDelta checked the complete SHA and synced the file.
                 onStatus?.invoke("Проверяем APK и официальную подпись")
                 verifyApk(context, reconstructed, release.version)
-                if (target.exists() && !target.delete()) {
-                    throw IOException("Не удалось заменить предыдущий APK")
-                }
-                require(reconstructed.renameTo(target)) {
-                    "Не удалось сохранить APK после проверки"
-                }
+                PhantomDelta.publishVerifiedFile(reconstructed, target)
             }
             onProgress(100)
             VpnEventLog.record(context, "update",
@@ -703,8 +739,11 @@ object PhantomUpdates {
                     "проверка ${SystemClock.elapsedRealtime() - reconstructedAt} мс; SHA-256 и подпись верны")
             patchFile.delete()
             return target
-        } finally {
+        } catch (error: InvalidUpdateArtifact) {
             reconstructed.delete()
+            throw error
+        } finally {
+            if (!verifiedReconstruction) reconstructed.delete()
             patchPart.delete()
         }
     }
@@ -897,6 +936,7 @@ object PhantomUpdates {
                                 }.getOrDefault(false)
                             }
                             if (opened) {
+                                recordInstallerStart(context, release)
                                 clearPendingInstall(context)
                                 return@withContext true
                             }

@@ -16,8 +16,7 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import xyz.wraithnet.phantom.BuildConfig
-import java.net.HttpURLConnection
-import java.net.URL
+import java.net.Socket
 
 /** Fault injection runs only in debug; the same service/TUN/IPC path is used in release. */
 @RunWith(AndroidJUnit4::class)
@@ -55,11 +54,14 @@ class XrayCancellationAndroidTest {
     private fun entryPayloads(): Int {
         // App UID is intentionally excluded from its own TUN. This reads only a
         // local fixture counter; the tested packet originates from shell UID.
-        val connection = URL("http://10.0.2.2:34301/TcpEntryCounts").openConnection() as HttpURLConnection
-        connection.connectTimeout = 2_000
-        connection.readTimeout = 2_000
-        return try { JSONArray(connection.inputStream.bufferedReader().use { it.readText() }).getInt(1) }
-        finally { connection.disconnect() }
+        return Socket().use { socket ->
+            socket.connect(java.net.InetSocketAddress("10.0.2.2", 34301), 2_000)
+            socket.soTimeout = 2_000
+            socket.getOutputStream().write("GET /TcpEntryCounts HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n".toByteArray())
+            val response = socket.getInputStream().bufferedReader().readText()
+            check(response.startsWith("HTTP/1.0 200") || response.startsWith("HTTP/1.1 200"))
+            JSONArray(response.substringAfter("\r\n\r\n")).getInt(1)
+        }
     }
 
     private fun sendPhysicalPacket() {

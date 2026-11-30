@@ -39,7 +39,8 @@ internal object VpnProfilePreflight {
         val withDns = if (scheme == "xray" && dns.mode == VpnDnsSettings.Mode.DEFAULT)
             XrayConfigBuilder.withProviderTunDns(adapted) ?: adapted else adapted
         // Catch malformed inbound/routing adapters before TUN teardown as well.
-        XrayConfigBuilder.withConnectivityCheck(withDns, 18123, "preflight")
+        XrayConfigBuilder.withProxyEgressCheck(
+            XrayConfigBuilder.withConnectivityCheck(withDns, 18123, "preflight"), 18124, "preflight")
         return Prepared(scheme, usesSingBox, if (usesSingBox) null else base)
     }
 }

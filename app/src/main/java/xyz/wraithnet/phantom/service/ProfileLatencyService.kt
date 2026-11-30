@@ -25,11 +25,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 import libv2ray.CoreCallbackHandler
 import libv2ray.Libv2ray
 import okhttp3.Credentials
+import okhttp3.Call
+import okhttp3.Response
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import xyz.wraithnet.phantom.data.TcpEndpoint
 import xyz.wraithnet.phantom.data.XrayConfigBuilder
+import xyz.wraithnet.phantom.data.readCancellable
 import java.io.File
 import java.io.IOException
 import org.json.JSONObject
@@ -39,6 +42,7 @@ import java.net.Proxy
 import java.net.ServerSocket
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -67,6 +71,8 @@ internal data class ProfileTiming(val milliseconds: Long, val tcpPeer: TcpEndpoi
 /** Bound only for a measurement. The VPN's native processes and TUN stay untouched. */
 abstract class ProfileLatencyService(parallelism: Int) : Service() {
     private val worker = Executors.newFixedThreadPool(parallelism)
+    private val activeHttp = ConcurrentHashMap.newKeySet<Call>()
+    @Volatile private var closed = false
     private val inbox = Messenger(Handler(Looper.getMainLooper()) { handleRequest(it) })
 
     @Suppress("DEPRECATION")
@@ -103,15 +109,34 @@ abstract class ProfileLatencyService(parallelism: Int) : Service() {
 
     protected abstract fun measure(config: String, target: String, deadline: Long, networkTimeout: Int): Bundle?
 
+    protected fun measureOwnedHttp(port: Int, password: String, target: String, timeout: Int): Long {
+        check(!closed) { "Измерение отменено" }
+        val call = httpProbeCall(port, password, target, timeout)
+        activeHttp.add(call)
+        if (closed) call.cancel()
+        val started = System.nanoTime()
+        return try { call.execute().use { responseTime(it, 204, started) } }
+        finally { activeHttp.remove(call) }
+    }
+
     override fun onBind(intent: Intent): IBinder = inbox.binder
 
     override fun onDestroy() {
-        worker.shutdown()
+        closed = true
+        activeHttp.forEach(Call::cancel)
+        worker.shutdownNow()
         super.onDestroy()
     }
 }
 
 class XrayLatencyService : ProfileLatencyService(3) {
+    override fun onDestroy() {
+        // The last client unbound: close even a native startup stuck behind an
+        // upstream mutex. This process never owns the live VPN core or TUN.
+        super.onDestroy()
+        android.os.Process.killProcess(android.os.Process.myPid())
+    }
+
     override fun measure(config: String, target: String, deadline: Long, networkTimeout: Int): Bundle? {
         val manager = getSystemService(ConnectivityManager::class.java)
         val underlay = manager.activeNetwork ?: return null
@@ -138,7 +163,7 @@ class XrayLatencyService : ProfileLatencyService(3) {
                 val remaining = (until - SystemClock.elapsedRealtime()).toInt()
                 if (remaining <= 0) return null
                 core.queryAllOutboundTrafficStats()
-                val delay = try { measureHttp(port, password, target, remaining) } catch (_: IOException) { -1L }
+                val delay = try { measureOwnedHttp(port, password, target, remaining) } catch (_: IOException) { -1L }
                 if (delay > 0) {
                     if (manager.activeNetwork != underlay) return null
                     val peer = TcpEndpoint.observed(json, core.queryAllOutboundTrafficStats())
@@ -185,7 +210,7 @@ class SingBoxLatencyService : ProfileLatencyService(1) {
         try {
             val port = core.start(config, password, network)
             if (SystemClock.elapsedRealtime() >= deadline) return@synchronized null
-            reading(measureHttp(port, password, target, networkTimeout))
+            reading(measureOwnedHttp(port, password, target, networkTimeout))
         } finally {
             core.stop()
         }
@@ -197,7 +222,7 @@ private val http = OkHttpClient.Builder()
     .retryOnConnectionFailure(false)
     .build()
 
-internal fun measureHttp(port: Int, password: String, target: String, timeout: Int, expectedStatus: Int = 204): Long {
+private fun httpProbeCall(port: Int, password: String, target: String, timeout: Int): Call {
     val url = target.toHttpUrl()
     val authorization = Credentials.basic("phantom", password)
     val client = http.newBuilder()
@@ -213,13 +238,18 @@ internal fun measureHttp(port: Int, password: String, target: String, timeout: I
         // HTTPS authenticates on CONNECT; never forward local proxy credentials to the origin.
         if (!url.isHttps) header("Proxy-Authorization", authorization)
     }.build()
+    return client.newCall(request)
+}
+
+private fun responseTime(response: Response, expected: Int, started: Long): Long =
+    if (response.code != expected) -1L
+    else TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started).coerceAtLeast(1L)
+
+/** STOP/replacement cancels the actual socket operation, including a slow TLS response. */
+internal suspend fun measureHttp(port: Int, password: String, target: String, timeout: Int, expectedStatus: Int = 204): Long {
     val started = System.nanoTime()
-    return client.newCall(request).execute().use {
-        if (it.code != expectedStatus) {
-            Log.d(LOG_TAG, "Probe HTTP status ${it.code}")
-            -1L
-        }
-        else TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started).coerceAtLeast(1L)
+    return httpProbeCall(port, password, target, timeout).readCancellable {
+        responseTime(it, expectedStatus, started)
     }
 }
 

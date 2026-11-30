@@ -67,6 +67,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - device: phone-api26
+            api: 26
+            target: google_apis
+            arch: x86_64
+            profile: pixel_2
+            ram: 2048M
           - device: phone-api37
             api: '37.0'
             target: google_apis
@@ -217,6 +223,10 @@ jobs:
           adb shell df -k /data | tee "$evidence/data-before.txt"
           sdk=$(adb shell getprop ro.build.version.sdk | tr -d '\r')
           case "$device" in
+            phone-api26)
+              test "$sdk" = 26
+              python3 scripts/ci_legacy_vpn.py 2>&1 | tee "$evidence/scenario.log"
+              ;;
             phone-api37)
               test "$sdk" = 37
               python3 scripts/ci_upgrade.py previous.apk app/build/outputs/apk/release/phantom-universal-release.apk 2>&1 | tee "$evidence/scenario.log"
@@ -235,7 +245,7 @@ jobs:
           bash -n "$RUNNER_TEMP/modern-device-check.sh"
 
       - name: Test modern Android phone or tablet on the real signed APK
-        if: matrix.device != 'tv-api36'
+        if: matrix.device != 'tv-api36' && matrix.device != 'phone-api26'
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: ${{ matrix.api }}
@@ -249,6 +259,21 @@ jobs:
           disk-size: 6144M
           emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -memory 4096 -camera-back imagefile:${{ runner.temp }}/phantom-subscription.png
           pre-emulator-launch-script: bash scripts/ci_qr_camera.sh
+          disable-animations: true
+          script: bash "$RUNNER_TEMP/modern-device-check.sh" "${{ matrix.device }}"
+
+      - name: Test minSdk Android 8 system VPN start on the real signed APK
+        if: matrix.device == 'phone-api26'
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: ${{ matrix.api }}
+          target: ${{ matrix.target }}
+          arch: ${{ matrix.arch }}
+          profile: ${{ matrix.profile }}
+          ram-size: ${{ matrix.ram }}
+          avd-name: phantom-${{ matrix.device }}
+          disk-size: 3072M
+          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -memory 2048
           disable-animations: true
           script: bash "$RUNNER_TEMP/modern-device-check.sh" "${{ matrix.device }}"
 
@@ -274,6 +299,8 @@ jobs:
           name: modern-device-${{ matrix.device }}
           path: |
             upgrade-screens/*.png
+            upgrade-screens/*.xml
+            upgrade-screens/install-timings.json
             tv-screens/*.png
             theme-screens/*.png
             modern-device-diagnostics/

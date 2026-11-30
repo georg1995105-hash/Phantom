@@ -97,6 +97,28 @@ class SubscriptionFailureRecoveryTest {
         assertEquals(1, PhantomBackup.read(ByteArrayInputStream(legacy)).count)
     }
 
+    @Test fun mergingBeyondTheArchiveLimitKeepsConfirmedDataAndSettings() {
+        val context = context()
+        val store = SubscriptionStore(context)
+        val saved = sample()
+        store.write(listOf(saved))
+        val prefs = context.getSharedPreferences("phantom_data", Context.MODE_PRIVATE)
+        val before = prefs.all.toMap()
+        val incoming = JSONArray()
+        val servers = store.backupJson(saved).getJSONArray("servers")
+        repeat(20_000) { index ->
+            incoming.put(JSONObject().put("id", "restored-$index").put("title", "Restored $index")
+                .put("source", "https://example.org/$index").put("servers", servers))
+        }
+        val settingsSaved = AtomicBoolean(false)
+        assertThrows(IllegalArgumentException::class.java) {
+            store.restoreBackup(incoming, null) { settingsSaved.set(true) }
+        }
+        assertFalse(settingsSaved.get())
+        assertEquals(before, prefs.all)
+        assertEquals(listOf(saved), store.read())
+    }
+
     @Test fun explicitRecoveryKeyKeepsPreviousCiphertextReadable() {
         val context = context()
         val cipher = SubscriptionCipher(context)

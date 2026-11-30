@@ -3,6 +3,8 @@ package xyz.wraithnet.phantom.data
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.io.DataOutputStream
 import java.io.File
@@ -52,6 +54,34 @@ class PhantomDeltaTest {
         assertArrayEquals(expected, output.readBytes())
         assertTrue(progress >= 99)
         assertArrayEquals(hash(expected), PhantomDelta.sha256(output))
+    }
+
+    @Test fun publishFailurePreservesVerifiedRebuildAndPreviousDestination() = scenario {
+        old, patch, output, expected ->
+        assertTrue(output.mkdir())
+        val previous = File(output, "confirmed-data").apply { writeText("keep") }
+        assertThrows(FileSystemException::class.java) {
+            PhantomDelta.reconstruct(old, patch, output, hex(hash(expected)), expected.size.toLong())
+        }
+        assertEquals("keep", previous.readText())
+        val saved = File(output.parentFile, output.name + ".rebuild")
+        assertArrayEquals(expected, saved.readBytes())
+        assertTrue(output.deleteRecursively())
+        // Recovery is from the independently verified target bytes, not another
+        // application of the patch or another download.
+        patch.writeText("patch is no longer usable")
+        PhantomDelta.reconstruct(old, patch, output, hex(hash(expected)), expected.size.toLong())
+        assertArrayEquals(expected, output.readBytes())
+        assertFalse(saved.exists())
+    }
+
+    @Test fun sameSizeCorruptSavedRebuildIsNeverTrusted() = scenario {
+        old, patch, output, expected ->
+        val saved = File(output.parentFile, output.name + ".rebuild")
+        saved.writeBytes(ByteArray(expected.size))
+        PhantomDelta.reconstruct(old, patch, output, hex(hash(expected)), expected.size.toLong())
+        assertArrayEquals(expected, output.readBytes())
+        assertFalse(saved.exists())
     }
 
     @Test fun refusesMismatchedSourceAndDoesNotWriteAnApk() = scenario {

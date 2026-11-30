@@ -9,6 +9,23 @@ import org.junit.Test
 class ConfigurationSafetyTest {
     private val link = "vless://00000000-0000-0000-0000-000000000001@example.org:443"
 
+    @Test fun mergedBackupBudgetUsesTheSameByteLimitsAsItsWriter() {
+        val budget = PhantomBackupArchive.Budget(2)
+        budget.add(64L * 1024 * 1024)
+        budget.add(64L * 1024 * 1024)
+        assertThrows(IllegalArgumentException::class.java) { budget.add(1) }
+        assertThrows(IllegalArgumentException::class.java) {
+            PhantomBackupArchive.Budget(1).add(64L * 1024 * 1024 + 1)
+        }
+        assertThrows(IllegalArgumentException::class.java) { PhantomBackupArchive.Budget(20_001) }
+        // Metadata is part of the aggregate; a 128 MiB payload alone cannot
+        // consume space that its mandatory manifest also needs.
+        val withManifest = PhantomBackupArchive.Budget(2)
+        withManifest.add(1024)
+        withManifest.add(64L * 1024 * 1024)
+        assertThrows(IllegalArgumentException::class.java) { withManifest.add(64L * 1024 * 1024) }
+    }
+
     @Test fun collectionBudgetCountsUtf8BytesAndKeepsLegacyDataExportable() {
         for (text in listOf("ascii", "Германия", "日本語", "🇩🇪", "\uD800")) {
             assertEquals(text.toByteArray(Charsets.UTF_8).size.toLong(), Utf8Size.of(text))

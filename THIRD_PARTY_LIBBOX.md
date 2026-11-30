@@ -14,7 +14,7 @@ The reproducible recipe is `scripts/build_libbox_minimal.sh`:
 - SagerNet/gomobile commit `9f03b8f25789099c5c8abef4a02085da783ba923` (v0.1.13).
 - Android NDK `28.0.13004108`, Android API 26; four ABI targets.
 - Build tags: `with_quic,with_utls,badlinkname,tfogo_checklinkname0`.
-- No optional gVisor, WireGuard, Naive, Clash API, USBIP, OpenVPN, OpenConnect or Tailscale. Phantom uses Xray for Android TUN and libbox for the existing TUIC/AnyTLS bridge and latency probes. QUIC, TLS, SOCKS TCP/UDP, HTTP inbound and CommandServer remain available.
+- No optional gVisor, WireGuard, Naive, Clash API, USBIP, OpenVPN, OpenConnect or Tailscale. Phantom uses Xray for Android TUN and libbox for the existing TUIC/AnyTLS bridge and latency probes. QUIC, TLS, Shadowsocks AEAD TCP/UDP, SOCKS, HTTP inbound and CommandServer remain available. The internal loopback bridge uses a per-session AEAD key for both TCP and UDP.
 - `-trimpath`, stripped debug data, empty Go build ID, fixed archive timestamps and sorted ZIP entries.
 - Upstream licenses remain those in the pinned source. This recipe does not modify the protocol registry or upstream source code.
 
