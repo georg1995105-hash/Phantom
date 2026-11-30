@@ -112,5 +112,6 @@ jobs:
           path: |
             app/build/reports/androidTests/
             app/build/outputs/androidTest-results/
+            app/build/outputs/connected_android_test_additional_output/
             theme-screens/
           if-no-files-found: ignore
