@@ -24,7 +24,7 @@ on:
         description: "Run all applicable devices, or repeat one failed device without retesting passed APK evidence"
         type: choice
         default: all
-        options: [all, phone-api26, phone-api37, tablet-api37, tv-api36, phone, tablet, tv]
+        options: [all, phone-api26, phone-api37, phone-api36-16k, tablet-api37, tv-api36, phone, tablet, tv]
       baseline_tag:
         description: 'Authenticated previous release for OTA; the normal device matrix keeps its own upgrade baseline'
         type: choice
@@ -111,6 +111,7 @@ jobs:
           python3 - <<'PYMATRIX'
           import json, os
           devices = [{"device": "phone-api26", "api": 26, "target": "google_apis", "arch": "x86_64", "profile": "pixel_2", "ram": "2048M"}, {"device": "phone-api37", "api": "37.0", "target": "google_apis", "arch": "x86_64", "profile": "pixel_6", "ram": "4096M"}, {"device": "tablet-api37", "api": "37.0", "target": "google_apis", "arch": "x86_64", "profile": "pixel_c", "ram": "4096M"}, {"device": "tv-api36", "api": 36, "target": "google-tv", "arch": "x86", "profile": "tv_1080p", "ram": "3072M"}]
+          devices.append({"device": "phone-api36-16k", "api": 36, "target": "google_apis_ps16k", "arch": "x86_64", "profile": "pixel_6", "ram": "4096M"})
           ota = [{"device": "phone", "api": 35, "target": "default", "arch": "x86_64", "profile": "pixel_6", "ram": "4096M", "memory": 4096}, {"device": "tablet", "api": 35, "target": "default", "arch": "x86_64", "profile": "pixel_c", "ram": "4096M", "memory": 4096}, {"device": "tv", "api": 30, "target": "android-tv", "arch": "x86", "profile": "tv_1080p", "ram": "3072M", "memory": 3072}]
           selected = os.environ.get("DEVICE_FILTER") or "all"
           if selected != "all":
@@ -271,6 +272,15 @@ jobs:
           test -c /dev/kvm
           sudo chmod 666 /dev/kvm
 
+      - name: Prepare visual country proof for compact Android 17 tiles
+        if: matrix.device == 'phone-api37'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng python3-pil
+          tesseract --version | head -n 1
+          python3 -c 'from PIL import Image; print("Pillow ready for actual SystemUI screenshot crops")'
+
       - name: Prepare device checks with evidence captured before emulator shutdown
         run: |
           cat > "$RUNNER_TEMP/modern-device-check.sh" <<'SH'
@@ -320,13 +330,23 @@ jobs:
               ;;
             phone-api37)
               test "$sdk" = 37
-              python3 scripts/ci_upgrade.py previous.apk app/build/outputs/apk/release/phantom-universal-release.apk 2>&1 | tee "$evidence/scenario.log"
-              python3 scripts/ci_endpoint_proof.py --apk signed/Phantom.apk --expected-apk-sha256 "${APK_DIGEST#sha256:}" --fixture tuic-fallback-v4 --healthy-recovery-scenario 2>&1 | tee "$evidence/endpoint-v4.log"
-              python3 scripts/ci_endpoint_proof.py --apk signed/Phantom.apk --expected-apk-sha256 "${APK_DIGEST#sha256:}" --fixture tuic-fallback-v6 2>&1 | tee "$evidence/endpoint-v6.log"
+              upgrade=0; endpoint_v4=0; endpoint_v6=0
+              python3 scripts/ci_upgrade.py previous.apk app/build/outputs/apk/release/phantom-universal-release.apk 2>&1 | tee "$evidence/scenario.log" || upgrade=$?
+              # Each endpoint proof authenticates the installed APK and resets
+              # its own synthetic VPN session through the ordinary UI. A shade
+              # assertion must not conceal independent recovery-test results.
+              python3 scripts/ci_endpoint_proof.py --apk signed/Phantom.apk --expected-apk-sha256 "${APK_DIGEST#sha256:}" --fixture tuic-fallback-v4 --healthy-recovery-scenario 2>&1 | tee "$evidence/endpoint-v4.log" || endpoint_v4=$?
+              python3 scripts/ci_endpoint_proof.py --apk signed/Phantom.apk --expected-apk-sha256 "${APK_DIGEST#sha256:}" --fixture tuic-fallback-v6 2>&1 | tee "$evidence/endpoint-v6.log" || endpoint_v6=$?
+              printf '{"upgrade":%s,"endpoint_v4":%s,"endpoint_v6":%s}\n' "$upgrade" "$endpoint_v4" "$endpoint_v6" > "$evidence/phone-stage-results.json"
+              (( upgrade == 0 && endpoint_v4 == 0 && endpoint_v6 == 0 ))
               ;;
             tablet-api37)
               test "$sdk" = 37
               python3 scripts/ci_tablet.py 2>&1 | tee "$evidence/scenario.log"
+              ;;
+            phone-api36-16k)
+              test "$sdk" = 36
+              python3 scripts/ci_tv.py --16k 2>&1 | tee "$evidence/scenario.log"
               ;;
             tv-api36)
               test "$sdk" = 36
@@ -338,7 +358,7 @@ jobs:
           bash -n "$RUNNER_TEMP/modern-device-check.sh"
 
       - name: Test modern Android phone or tablet on the real signed APK
-        if: matrix.device != 'tv-api36' && matrix.device != 'phone-api26'
+        if: matrix.device == 'phone-api37' || matrix.device == 'tablet-api37'
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: ${{ matrix.api }}
@@ -351,6 +371,22 @@ jobs:
           # partition before PackageInstaller could stage even the old APK.
           disk-size: 6144M
           emulator-options: ${{ matrix.device != 'tablet-api37' && '-dns-server 127.0.0.1' || '' }} -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -memory 4096 -camera-back imagefile:${{ runner.temp }}/phantom-subscription.png
+          pre-emulator-launch-script: bash scripts/ci_avd_preflight.sh
+          disable-animations: true
+          script: bash "$RUNNER_TEMP/modern-device-check.sh" "${{ matrix.device }}"
+
+      - name: Test the exact official APK with real 16 KiB pages and compatibility fallback disabled
+        if: matrix.device == 'phone-api36-16k'
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: ${{ matrix.api }}
+          target: ${{ matrix.target }}
+          arch: ${{ matrix.arch }}
+          profile: ${{ matrix.profile }}
+          ram-size: ${{ matrix.ram }}
+          avd-name: phantom-${{ matrix.device }}
+          disk-size: 6144M
+          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -memory 4096
           pre-emulator-launch-script: bash scripts/ci_avd_preflight.sh
           disable-animations: true
           script: bash "$RUNNER_TEMP/modern-device-check.sh" "${{ matrix.device }}"
@@ -399,7 +435,7 @@ jobs:
           path: |
             upgrade-screens/*.png
             upgrade-screens/*.xml
-            upgrade-screens/install-timings.json
+            upgrade-screens/*.json
             tv-screens/*.png
             theme-screens/*.png
             modern-device-diagnostics/
@@ -579,6 +615,9 @@ jobs:
             fresh-full) ;;
             *) printf 'Refusing unspecified OTA scenario: %s\n' "$OTA_MODE" >&2; exit 1 ;;
           esac
+          if [[ "$OTA_MODE" == published && "$OTA_DEVICE" == phone && "$BASELINE_TAG" == v0.3.47 ]]; then
+            args+=(--verify-geo-assets)
+          fi
           python3 -u scripts/ci_ota_install.py "${args[@]}" 2>&1 | tee "$evidence/scenario.log"
           SH
           bash -n "$RUNNER_TEMP/ota-ui-check.sh"

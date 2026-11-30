@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Exercise the unchanged signed APK through real Android installation UI.
 
-Only disposable, rooted CI emulators are accepted. `published` uses the real
+Only disposable CI emulators are accepted. Synthetic resume/private-cache
+proofs require a standard rooted image. Public TV installation can instead
+use only system UI and public before/after exports, without root. `published` uses the real
 GitHub release check/download/delta, then grants Android's per-source install
 permission and returns with Back. `resume-fixture` seeds only an already
 downloaded, persisted operation; it does NOT prove network/delta delivery.
@@ -13,6 +15,7 @@ No HTTPS interception, app test hooks, private-key signing or version bypasses.
 """
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -138,8 +141,28 @@ class Ui:
         evidence.mkdir(parents=True, exist_ok=True)
 
     def tree(self):
-        adb("shell", "uiautomator", "dump", "/sdcard/phantom-ota-ui.xml", timeout=20)
-        return ET.fromstring(adb("shell", "cat", "/sdcard/phantom-ota-ui.xml"))
+        path = "/sdcard/phantom-ota-ui.xml"
+        for attempt in range(4):
+            # A failed dump must never reuse a previous screen's hierarchy.
+            adb("shell", "rm", "-f", path)
+            output = adb("shell", "uiautomator", "dump", path, timeout=20)
+            try:
+                return ET.fromstring(adb("shell", "cat", path, timeout=5))
+            except subprocess.CalledProcessError as error:
+                if error.returncode != 1 or "No such file or directory" not in error.output:
+                    raise
+                # A cold activity may briefly have no accessibility root.
+                # Retry only the missing dump, without dismissing any dialog
+                # or restarting the app to conceal a crash or an ANR.
+                assert PACKAGE not in adb("logcat", "-b", "crash", "-d", "-t", "100", timeout=5), (
+                    "Phantom crashed while the UI hierarchy was unavailable")
+                assert PACKAGE not in adb("shell", "dumpsys", "activity", "lastanr", timeout=5), (
+                    "Phantom ANR while the UI hierarchy was unavailable")
+                with (self.evidence / "ui-dump-retries.txt").open("a") as evidence:
+                    evidence.write(f"Attempt {attempt + 1}: missing hierarchy; dump output: {output!r}\n")
+                if attempt == 3:
+                    raise AssertionError("Android did not produce a fresh UI hierarchy after four attempts") from error
+                time.sleep(.3)
 
     def capture(self, name, tree=None):
         tree = self.tree() if tree is None else tree
@@ -348,7 +371,7 @@ def stage_previous(path, info, receipt):
         adb("shell", "rm", "-f", staged)
 
 
-def seed_ui_data(ui):
+def seed_ui_data(ui, inspect_private=True):
     network(False)
     for name, port in ((FIXTURE_NAME, 443), ("OtaOtherOwner", 8443)):
         uri = f"vless://00000000-0000-4000-8000-000000000001@192.0.2.1:{port}#{name}"
@@ -356,17 +379,31 @@ def seed_ui_data(ui):
                                 "-a", "android.intent.action.VIEW", "-d", uri]))
         ui.scroll_to(name)
     ui.tap("Главная")
-    # A fresh store chooses the first import. Explicitly select it again after
-    # adding another owner so selection persistence is not an empty default.
+    chosen = FIXTURE_NAME if inspect_private else "OtaOtherOwner"
+    # The UI-only TV proof deliberately picks the second owner, so an OTA
+    # resetting selection to the first imported item cannot pass unnoticed.
     try:
-        row = ui.scroll_to("Выбрать сервер " + FIXTURE_NAME, max_swipes=4)
+        row = ui.scroll_to("Выбрать сервер " + chosen, max_swipes=4)
     except AssertionError:
         ui.tap("Главная")
-        ui.tap_node(ui.scroll_to("Раскрыть подписку " + FIXTURE_NAME))
-        row = ui.scroll_to("Выбрать сервер " + FIXTURE_NAME)
+        ui.tap_node(ui.scroll_to("Раскрыть подписку " + chosen))
+        row = ui.scroll_to("Выбрать сервер " + chosen)
     ui.tap_node(row)
     ui.tap("Главная")
-    ui.tap_node(ui.scroll_to("В избранное"))
+    if inspect_private:
+        ui.tap_node(ui.scroll_to("В избранное"))
+    else:
+        ui.scroll_to("Выбрать сервер " + chosen)
+        tree = ui.tree()
+        row = ui.named(tree, "Выбрать сервер " + chosen, {PACKAGE})
+        assert row is not None
+        left, top, right, bottom = ui.bounds(row)
+        favorites = [node for node in tree.iter("node")
+                     if node.get("package") == PACKAGE and node.get("content-desc") == "В избранное"
+                     and (box := ui.visible_bounds(node)) is not None
+                     and left <= box[0] < box[2] <= right and top <= box[1] < box[3] <= bottom]
+        assert len(favorites) == 1, "The chosen TV server must expose its own favorite action"
+        ui.tap_node(favorites[0])
     ui.tap("Настройки")
     ui.tap("Тема оформления")
     ui.tap_node(ui.scroll_to("Светлая"))
@@ -374,7 +411,7 @@ def seed_ui_data(ui):
     ui.wait("Светлая")
     ui.tap("Главная")
     ui.capture("baseline-fixture")
-    return selection()
+    return selection() if inspect_private else {"server_label": chosen, "theme": "LIGHT"}
 
 
 def source_switch(tree, source):
@@ -544,18 +581,143 @@ def verify_prepared_ota(info, patch, receipt):
         receipt["download_byte_scope"] = "verified payload size; excludes HTTP/TLS headers and retransmission"
 
 
-def verify_retained_ui(ui, selected):
+def verify_retained_ui(ui, selected, inspect_private=True):
     adb("shell", "am", "start", "-W", "-n", ACTIVITY)
     ui.wait("Главная")
     ui.tap("Главная")
     ui.scroll_to(FIXTURE_NAME)
     ui.scroll_to("Убрать из избранного")
     ui.scroll_to("OtaOtherOwner")
-    assert selection() == selected, "OTA changed selection, favorites or theme"
+    if inspect_private:
+        assert selection() == selected, "OTA changed selection, favorites or theme"
     ui.capture("retained-subscriptions-favorite")
     ui.tap("Настройки")
     ui.wait("Светлая")
     ui.capture("retained-theme")
+
+
+def tv_backup_identity(data, suffix, selected):
+    if suffix == ".json":
+        legacy = json.loads(data)
+        assert (legacy["format"], legacy["version"]) == ("phantom-backup", 2)
+        records, settings, device_id = legacy["subscriptions"], legacy["settings"], legacy.get("deviceId")
+    else:
+        assert suffix == ".zip"
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            assert sum(entry.file_size for entry in archive.infolist()) <= 2 * 1024 * 1024
+            assert archive.testzip() is None
+            expected = ["manifest.json", "subscriptions/0.json", "subscriptions/1.json"]
+            assert archive.namelist() == expected, "OTA did not retain both fixture subscriptions"
+            manifest = json.loads(archive.read(expected[0]))
+            assert (manifest["format"], manifest["version"], manifest["backupVersion"], manifest["count"]) == (
+                "phantom-backup-archive", 1, 2, 2)
+            records = [json.loads(archive.read(name)) for name in expected[1:]]
+            settings, device_id = manifest["settings"], manifest.get("deviceId")
+    assert len(records) == 2 and {record["title"] for record in records} == {FIXTURE_NAME, "OtaOtherOwner"}
+    assert sum(len(record["servers"]) for record in records) == 2
+    for record in records:
+        server = record["servers"][0]
+        assert server["name"] == record["title"]
+        port = 443 if server["name"] == FIXTURE_NAME else 8443
+        assert server["raw"] == f"vless://00000000-0000-4000-8000-000000000001@192.0.2.1:{port}#{server['name']}"
+    owner = next(record for record in records if record["title"] == selected["server_label"])
+    server = owner["servers"][0]
+    assert settings["selected_subscription_id"] == owner["id"]
+    assert settings["selected_server_id"] == server["id"]
+    assert set(settings["favorite_servers"]) == {owner["id"] + ":" + server["id"]}
+    assert settings["theme"] == selected["theme"]
+    identity = {
+        "deviceId": device_id,
+        "owners": sorted(({"id": record["id"], "title": record["title"], "source": record["source"],
+                           "selectedServerId": record.get("selectedServerId"),
+                           "servers": sorted(record["servers"], key=lambda item: item["id"])}
+                          for record in records), key=lambda item: item["id"]),
+        "selection": {key: settings[key] for key in ("selected_subscription_id", "selected_server_id", "theme")},
+        "favorites": sorted(settings["favorite_servers"]),
+    }
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":"),
+                                    ensure_ascii=False).encode()).hexdigest()
+
+
+def verify_tv_public_backup(ui, selected, evidence_name):
+    """Compare ordinary exports across JSON/ZIP; never read an app-private fallback."""
+    ui.tap("Настройки")
+    ui.tap_node(ui.scroll_to("Резервная копия"))
+    ui.tap("Сохранить резервную копию")
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        tree = ui.tree()
+        saved = [node.get("text", "") for node in tree.iter("node")
+                 if node.get("package") == PACKAGE and "Сохранено:" in node.get("text", "")]
+        names = re.findall(r"Загрузки/Phantom/(phantom-backup-[0-9]+\.(?:json|zip))", "\n".join(saved))
+        if len(names) == 1:
+            ui.capture(evidence_name, tree)
+            break
+        assert not saved, "The previous app exported only an app-private fallback; public before/after evidence is unavailable"
+        time.sleep(.25)
+    else:
+        raise AssertionError("The TV did not export a completed public backup")
+    path = "/sdcard/Download/Phantom/" + names[0]
+    size = adb("shell", "stat", "-c", "%s", path)
+    assert size.isdigit() and 0 < int(size) <= 2 * 1024 * 1024
+    data = subprocess.check_output(["adb", "exec-out", "cat", path], timeout=15)
+    sha = hashlib.sha256(data).hexdigest()
+    assert len(data) == int(size) and adb("shell", "sha256sum", path).split()[0] == sha
+    semantic_sha = tv_backup_identity(data, Path(path).suffix, selected)
+    adb("shell", "input", "keyevent", "KEYCODE_BACK")
+    # Neither contents nor device/profile IDs are written to CI artifacts.
+    return {"path": path, "bytes": len(data), "sha256": sha, "semantic_sha256": semantic_sha,
+            "subscriptions": 2, "servers": 2, "verified_selected_owner_server_favorite_theme": True}
+
+
+def verify_geo_assets_after_ui_start(ui, apk, version_code, *, legacy):
+    from ci_geo_assets_proof import verify_runtime_assets
+    ui.tap("Главная")
+    ui.tap("Подключить VPN")
+    failure = None
+    try:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            tree = ui.tree()
+            consent = next((node for node in tree.iter("node")
+                            if node.get("package") == "com.android.vpndialogs"
+                            and node.get("resource-id") == "android:id/button1"
+                            and node.get("enabled", "true") == "true"), None)
+            if consent is not None:
+                ui.capture(f"geo-{version_code}-vpn-permission", tree)
+                ui.tap_node(consent)
+                continue
+            if any(ui.named(tree, name, {PACKAGE}) is not None
+                   for name in ("Отменить подключение", "Отключить VPN")):
+                ui.capture(f"geo-{version_code}-ordinary-start", tree)
+                break
+            time.sleep(.25)
+        else:
+            raise AssertionError("The ordinary VPN START did not reach its active/cancellable state")
+        # The reserved fixture cannot provide VPN egress. Asset installation
+        # happens during preparation, so Connected is deliberately not a gate.
+        return verify_runtime_assets(apk, version_code, legacy=legacy)
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        try:
+            tree = ui.tree()
+            stop = next((node for name in ("Отменить подключение", "Отключить VPN")
+                         if (node := ui.named(tree, name, {PACKAGE})) is not None), None)
+            if stop is not None:
+                ui.tap_node(stop)
+            ui.wait("Отключено", seconds=45, packages={PACKAGE})
+        except Exception as stop_error:
+            # Cleanup only this disposable app after a failed UI STOP. This
+            # never turns a failed check into a successful proof.
+            try:
+                adb("shell", "am", "force-stop", PACKAGE)
+            except Exception as cleanup_error:
+                stop_error.add_note("Disposable cleanup also failed: " + str(cleanup_error))
+            if failure is None:
+                raise
+            failure.add_note("Geo-assets UI STOP failed: " + str(stop_error))
 
 
 def device_form_factor(requested):
@@ -591,11 +753,27 @@ def run(args, receipt, ui, folder):
         ("build_type", "ro.build.type"), ("debuggable", "ro.debuggable"))}
     receipt["device"].update(page_size())
     receipt["device"].update(geometry)
-    require_root(receipt)
+    ui_only_tv = args.form_factor == "tv" and args.mode in ("published", "fresh-full")
+    if ui_only_tv:
+        receipt["adb_root_attempted"] = False
+        receipt["adb_shell_uid"] = adb("shell", "id", "-u")
+        receipt["data_verification_scope"] = (
+            "visible UI and an ordinary public backup; private preferences/cache are not read"
+            if args.mode == "published" else "visible fresh app startup; no prior user data")
+        receipt["delivery_verification_scope"] = (
+            "public OTA UI and exact installed APK; no private payload/delta reconstruction measurement"
+            if args.mode == "published" else "public full APK host download and real Android Files/installer UI")
+    else:
+        # Synthetic persisted operations and private-cache proofs still
+        # require a standard rooted disposable AVD, including on television.
+        require_root(receipt)
     sdk = Path(os.environ["ANDROID_HOME"]) / "build-tools/35.0.0"
     info = apk_info(args.target, sdk)
     assert info["sha256"] == args.target_sha256, "Target is not the accepted exact signed candidate"
     receipt["target"] = info
+    if args.verify_geo_assets:
+        assert (args.mode, args.form_factor, info["version"], info["version_code"]) == (
+            "published", "phone", "0.3.48", 75), "Geo-assets proof requires the official .47 to .48 phone OTA"
     if args.mode == "fresh-full":
         resolver = adb("shell", "cmd", "package", "resolve-activity", "--brief", *files_directory_intent())
         components = [line for line in resolver.splitlines() if re.fullmatch(r"[\w.]+/[\w.$]+", line)]
@@ -631,9 +809,19 @@ def run(args, receipt, ui, folder):
         previous = apk_info(args.previous, sdk)
         bind_release(previous, public_release("v" + previous["version"]))
         assert info["version_code"] > previous["version_code"], "A real newer signed version is required"
+        if args.verify_geo_assets:
+            assert (previous["version"], previous["version_code"]) == ("0.3.47", 74)
         receipt["updater_under_test"] = previous
         stage_previous(args.previous, previous, receipt)
-        selected = seed_ui_data(ui)
+        selected = seed_ui_data(ui, inspect_private=not ui_only_tv)
+        if ui_only_tv:
+            receipt["public_backup_before"] = verify_tv_public_backup(
+                ui, selected, "before-update-public-backup")
+        if args.verify_geo_assets:
+            network(True)
+            receipt["geo_assets_before"] = verify_geo_assets_after_ui_start(
+                ui, args.previous, previous["version_code"], legacy=True)
+            network(False)
         receipt["install_source"] = PACKAGE
         adb("shell", "appops", "set", PACKAGE, "REQUEST_INSTALL_PACKAGES", "deny")
         patch = None
@@ -661,7 +849,13 @@ def run(args, receipt, ui, folder):
         permission_wait = args.timeout if args.mode == "published" else 45
         wait_unknown_source(ui, time.monotonic() + permission_wait, receipt)
         receipt["prepare_until_permission_seconds"] = time.monotonic() - receipt["operation_started"]
-        verify_prepared_ota(info, patch, receipt)
+        if ui_only_tv:
+            receipt["private_cache_verification"] = "not available in this user/UI-only TV scenario"
+            if patch is not None:
+                receipt["published_expected_delta_bytes"] = patch["size"]
+                receipt["published_expected_delta_sha256"] = patch["digest"].removeprefix("sha256:")
+        else:
+            verify_prepared_ota(info, patch, receipt)
         if args.kill_before_return:
             adb("shell", "am", "kill", PACKAGE)
             deadline = time.monotonic() + 10
@@ -676,8 +870,20 @@ def run(args, receipt, ui, folder):
     grant_source_and_back(ui, receipt)
     finish_system_install(ui, info, receipt)
     if args.mode != "fresh-full":
-        verify_retained_ui(ui, selected)
+        verify_retained_ui(ui, selected, inspect_private=not ui_only_tv)
+        if ui_only_tv:
+            receipt["public_backup_after"] = verify_tv_public_backup(
+                ui, selected, "after-update-public-backup")
+            assert receipt["public_backup_before"]["semantic_sha256"] == receipt["public_backup_after"]["semantic_sha256"], (
+                "OTA changed public-backup profile/device IDs, data, selection, favorites or theme")
         receipt["retained_selection_favorite_subscriptions_theme"] = True
+        if args.verify_geo_assets:
+            from ci_geo_assets_proof import verify_runtime_assets
+            receipt["geo_assets_after"] = verify_geo_assets_after_ui_start(
+                ui, args.target, info["version_code"], legacy=False)
+            receipt["geo_assets_legacy_after"] = verify_runtime_assets(
+                args.previous, previous["version_code"], legacy=True, wait_seconds=0)
+            assert selection() == selected, "Geo-assets verification changed the user's selected data"
     else:
         adb("shell", "am", "start", "-W", "-n", ACTIVITY)
         ui.wait("Главная")
@@ -695,6 +901,8 @@ def main():
                         help="actual AVD profile; TV uses verified D-pad focus for every UI action")
     parser.add_argument("--reset-fixture", action="store_true")
     parser.add_argument("--kill-before-return", action="store_true")
+    parser.add_argument("--verify-geo-assets", action="store_true",
+                        help="verify old/new geo files through ordinary START/STOP on official .47 to .48 published phone OTA")
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--evidence", type=Path, default=Path("ota-install-evidence"))
     args = parser.parse_args()

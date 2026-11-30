@@ -457,6 +457,9 @@ def run(args, ui, receipt):
     receipt["server_name"] = profile_name
     for medium in ("wifi", "data"):
         adb("shell", "svc", medium, "enable")
+    # An independent shade proof may have failed with Quick Settings still open.
+    # Enter this scenario through the normal app UI regardless of that earlier rc.
+    adb("shell", "cmd", "statusbar", "collapse")
     adb("shell", "am", "start", "-W", "-n", ACTIVITY)
     ui.tap("Главная")
     if ui.named(ui.tree(), "Отключить VPN") is not None:

@@ -211,38 +211,167 @@ def prepare_visible_quick_tile():
     raise AssertionError("Android did not add the Phantom Quick Settings tile")
 
 
-def assert_quick_tile_primary(expected_label, full_name, connected, evidence_name):
+def tile_bounds(item):
+    bounds = tuple(map(int, re.findall(r"-?\d+", item.get("bounds", ""))))
+    assert len(bounds) == 4 and bounds[2] > bounds[0] and bounds[3] > bounds[1], "Tile has no visible bounds"
+    return bounds
+
+
+def matching_quick_tiles(root, full_name, connected):
+    state = "Подключено" if connected else "Отключено"
+    found = []
+    for item in root.iter("node"):
+        if item.get("package") != "com.android.systemui":
+            continue
+        compose = item.get("resource-id", "").rsplit("/", 1)[-1] in ("qs_tile_small", "qs_tile_large")
+        children = list(item.iter("node")) if compose else [item]
+        if not compose and not item.get("text", ""):
+            continue
+        if any("Phantom" in child.get("content-desc", "") and
+               (not full_name or full_name in child.get("content-desc", "")) and
+               state in child.get("content-desc", "") for child in children):
+            tile_bounds(item)
+            found.append(item)
+    return found
+
+
+def has_visible_tile_label(tile, expected_label):
+    left, top, right, bottom = tile_bounds(tile)
+    # Compose places the description on the icon and the visible TextView in
+    # its sibling. Restrict both to the same tile, never a notification/global label.
+    for child in tile.iter("node"):
+        text = child.get("text", "").split(", ", 1)[0].split("\n", 1)[0].strip()
+        if text != expected_label or child.get("package") != "com.android.systemui":
+            continue
+        if (tile.get("resource-id", "").endswith("/qs_tile_large") and
+                child.get("class") != "android.widget.TextView"):
+            continue
+        x1, y1, x2, y2 = tile_bounds(child)
+        if left <= x1 < x2 <= right and top <= y1 < y2 <= bottom:
+            return True
+    return False
+
+
+_shield_pixels = None
+
+
+def assert_country_icon_pixels(tile, expected_code, evidence_name):
+    """Read the rendered pixels, not TileService state or accessibility text."""
+    from PIL import Image, ImageOps
+    global _shield_pixels
+    icons = [n for n in tile.iter("node") if n.get("resource-id", "").endswith("/qs_tile_icon")]
+    assert len(icons) == 1, "Compact Phantom tile has no unique visible icon"
+    screenshot(evidence_name)
+    path = Path("upgrade-screens")
+    source = path / (evidence_name + ".png")
+    bounds = tile_bounds(icons[0])
+    with Image.open(source) as picture:
+        assert 0 <= bounds[0] < bounds[2] <= picture.width and 0 <= bounds[1] < bounds[3] <= picture.height
+        crop = picture.crop(bounds).convert("RGB")
+    crop.save(path / (evidence_name + "-icon.png"))
+    gray = ImageOps.grayscale(crop)
+    low, high = gray.getextrema()
+    assert high - low >= 30, "SystemUI icon crop is blank or illegible"
+    gray = ImageOps.autocontrast(gray)
+    corners = sorted(gray.getpixel(point) for point in (
+        (0, 0), (gray.width - 1, 0), (0, gray.height - 1), (gray.width - 1, gray.height - 1)))
+    if corners[1] < 128:
+        gray = ImageOps.invert(gray)
+    pixels = gray.resize((96, 96)).point(lambda value: 0 if value < 128 else 255).tobytes()
+    ocr_input = path / (evidence_name + "-icon-ocr.png")
+    ImageOps.expand(gray.resize((gray.width * 6, gray.height * 6), Image.Resampling.LANCZOS),
+                    border=30, fill=255).save(ocr_input)
+    version = subprocess.check_output(["tesseract", "--version"], text=True, timeout=10).splitlines()[0]
+    result = subprocess.run(["tesseract", str(ocr_input), "stdout", "-l", "eng", "--psm", "7",
+                             "--dpi", "300", "-c", "tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ"],
+                            capture_output=True, text=True, timeout=15, check=True)
+    observed = re.sub(r"\s+", "", result.stdout).upper()
+    proof = {"source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(), "crop_bounds": bounds,
+             "ocr_version": version, "ocr_stdout": result.stdout, "ocr_stderr": result.stderr,
+             "expected_code": expected_code, "observed_code": observed}
+    (path / (evidence_name + "-icon-ocr.json")).write_text(json.dumps(proof, indent=2) + "\n")
+    if expected_code is None:
+        assert observed not in ("DE", "SE"), "Disconnected tile retained a country icon"
+        if _shield_pixels is None:
+            _shield_pixels = pixels
+        else:
+            mismatch = sum(a != b for a, b in zip(_shield_pixels, pixels)) / len(pixels)
+            assert mismatch <= .01, "Disconnected icon differs from the initial Phantom shield control"
+        print("Visible SystemUI compact icon: Phantom shield negative control (OCR=" + repr(observed) + ")", flush=True)
+    else:
+        assert _shield_pixels is not None, "Missing initial visible Phantom shield negative control"
+        assert pixels != _shield_pixels, "Connected tile still renders the old Phantom shield"
+        assert observed == expected_code, f"Visible SystemUI icon must read {expected_code}, OCR read {observed!r}"
+        print(f"Visible SystemUI compact country icon: {expected_code} (actual PNG OCR)", flush=True)
+
+
+def enlarge_quick_tile(expected_label, evidence_name):
+    """Use Android's Edit UI when a full non-country node name needs a large tile."""
+    edit = None
+    for attempt in range(3):
+        root = shade_snapshot(evidence_name + "-expand-" + str(attempt))
+        edit = next((n for n in root.iter("node") if n.get("package") == "com.android.systemui" and
+                     (n.get("content-desc") in ("Edit", "Изменить") or
+                      n.get("resource-id", "").endswith("/edit"))), None)
+        if edit is not None:
+            break
+        bounds = [tuple(map(int, re.findall(r"-?\d+", n.get("bounds", "")))) for n in root.iter("node")]
+        bounds = [b for b in bounds if len(b) == 4]
+        width, height = max(b[2] for b in bounds), max(b[3] for b in bounds)
+        # The platform's own SystemUI TAPL uses a downward swipe in the first
+        # quarter to expand QQS without touching desktop-window handles.
+        adb("shell", "input", "swipe", str(width // 4), "0", str(width // 4), str(height - 1), "450")
+    assert edit is not None, "SystemUI exposed no Edit action for its compact custom tile"
+    left, top, right, bottom = tile_bounds(edit)
+    adb("shell", "input", "tap", str((left + right) // 2), str((top + bottom) // 2))
+    tile = None
+    for _ in range(8):
+        root = shade_snapshot(evidence_name + "-edit")
+        grid = next((n for n in root.iter("node") if n.get("resource-id", "").endswith("CurrentTilesGrid")), None)
+        if grid is not None:
+            tile = next((n for n in grid.iter("node") if n.get("content-desc") in ("Phantom", expected_label)), None)
+        if tile is not None:
+            break
+        time.sleep(.2)
+    assert tile is not None, "Phantom was absent from SystemUI's editable current tiles"
+    left, top, right, bottom = tile_bounds(tile)
+    adb("shell", "input", "tap", str((left + right) // 2), str((top + bottom) // 2))
+    root = shade_snapshot(evidence_name + "-edit-selected")
+    tile = next((n for n in root.iter("node") if n.get("content-desc") in ("Phantom", expected_label)), None)
+    assert tile is not None
+    left, top, right, bottom = tile_bounds(tile)
+    # AOSP ResizingHandle is a normal clickable target centred on the selected
+    # tile's right edge. Its click toggles size; no private SystemUI prefs are written.
+    adb("shell", "input", "tap", str(right - 1), str((top + bottom) // 2))
+    screenshot(evidence_name + "-edit-resized", include_ui=True)
+    adb("shell", "input", "keyevent", "KEYCODE_BACK")
+
+
+def assert_visible_quick_tile(expected_label, full_name, connected, evidence_name):
     adb("shell", "cmd", "statusbar", "expand-settings")
+    resized = False
     try:
         for _ in range(12):
             root = shade_snapshot(evidence_name)
-            matches = []
-            for item in root.iter("node"):
-                if item.get("package") != "com.android.systemui":
-                    continue
-                description = item.get("content-desc", "")
-                if "Phantom" not in description or (full_name and full_name not in description):
-                    continue
-                # AOSP exposes the TextView's actual primary text followed by
-                # ", secondary text" in AccessibilityNodeInfo.text. Do NOT
-                # accept contentDescription or subtitle as the visible label.
-                text = item.get("text", "")
-                primary = text.split(", ", 1)[0].split("\n", 1)[0].strip()
-                if primary != expected_label:
-                    continue
-                bounds = list(map(int, re.findall(r"\d+", item.get("bounds", ""))))
-                if len(bounds) != 4 or bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
-                    continue
-                state = "Подключено" if connected else "Отключено"
-                if state in description:
-                    matches.append(item)
-            if matches:
-                screenshot(evidence_name)
-                print(f"Visible SystemUI primary tile: {expected_label}; connected={connected}", flush=True)
-                return
+            matches = matching_quick_tiles(root, full_name, connected)
+            for item in matches:
+                if has_visible_tile_label(item, expected_label):
+                    screenshot(evidence_name)
+                    print(f"Visible SystemUI primary tile label: {expected_label}; connected={connected}", flush=True)
+                    return
+                if item.get("resource-id", "").endswith("/qs_tile_small"):
+                    country = {"🇩🇪 Германия": "DE", "🇸🇪 Швеция": "SE"}.get(expected_label)
+                    if country is not None or (not connected and expected_label == "Phantom"):
+                        assert_country_icon_pixels(item, country, evidence_name)
+                        return
+                    if not resized:
+                        screenshot(evidence_name + "-compact-before-resize")
+                        enlarge_quick_tile(expected_label, evidence_name)
+                        resized = True
+                        break
             time.sleep(.25)
         screenshot(evidence_name + "-failure")
-        raise AssertionError("SystemUI did not visibly display the expected primary tile label: " + expected_label)
+        raise AssertionError("SystemUI did not visibly display the expected tile label/country: " + expected_label)
     finally:
         adb("shell", "cmd", "statusbar", "collapse")
 
@@ -414,10 +543,11 @@ finally:
     adb("shell", "am", "start", "-W", "-n", ACTIVITY)
     tap("Главная")
 adb("shell", "appops", "set", PACKAGE, "ACTIVATE_VPN", "allow")
+assert_visible_quick_tile("Phantom", "", False, "tile-initially-disconnected")
 tap("Подключить VPN")
 node("Подключено")
 screenshot("forest-home-connected")
-assert_quick_tile_primary("🇩🇪 Германия", "Germany-TUIC-v5", True, "tile-germany-connected")
+assert_visible_quick_tile("🇩🇪 Германия", "Germany-TUIC-v5", True, "tile-germany-connected")
 assert_vpn_notification("Germany-TUIC-v5", "notification-germany-connected")
 adb("shell", "input", "keyevent", "KEYCODE_SLEEP")
 time.sleep(4)
@@ -461,11 +591,11 @@ tap_in_list("Выбрать сервер Sweden-AnyTLS")
 tap("Главная")
 node("Sweden-AnyTLS")
 node("Подключено")
-assert_quick_tile_primary("🇸🇪 Швеция", "Sweden-AnyTLS", True, "tile-sweden-after-switch")
+assert_visible_quick_tile("🇸🇪 Швеция", "Sweden-AnyTLS", True, "tile-sweden-after-switch")
 assert_vpn_notification("Sweden-AnyTLS", "notification-sweden-after-switch")
 tap("Отключить VPN")
 node("Отключено")
-assert_quick_tile_primary("Phantom", "", False, "tile-disconnected")
+assert_visible_quick_tile("Phantom", "", False, "tile-disconnected")
 show_servers()
 tap_in_list("Свернуть подписку Germany-TUIC-v5")
 tap("Главная")
@@ -508,7 +638,7 @@ try:
                 raise
             time.sleep(1)
     node("Подключено")
-    assert_quick_tile_primary("Автовыбор", "Автовыбор", True, "tile-provider-after-recovery")
+    assert_visible_quick_tile("Автовыбор", "Автовыбор", True, "tile-provider-after-recovery")
     print("Provider DNS and TUN transfer recovered after loss and return of Wi-Fi", flush=True)
 finally:
     adb("shell", "svc", "data", "enable")
@@ -541,7 +671,7 @@ time.sleep(1)
 adb("shell", "cmd", "statusbar", "click-tile", component)
 adb("shell", "cmd", "statusbar", "collapse")
 node("Подключено", attempts=20)
-assert_quick_tile_primary("Автовыбор", "Автовыбор", True, "tile-started-from-shade")
+assert_visible_quick_tile("Автовыбор", "Автовыбор", True, "tile-started-from-shade")
 def app_uid(package):
     packages = adb("shell", "pm", "list", "packages", "-U", package)
     return re.search(r"package:" + re.escape(package) + r" uid:(\d+)", packages).group(1)
@@ -564,7 +694,7 @@ time.sleep(1)
 adb("shell", "cmd", "statusbar", "click-tile", component)
 adb("shell", "cmd", "statusbar", "collapse")
 node("Отключено")
-assert_quick_tile_primary("Phantom", "", False, "tile-stopped-from-shade")
+assert_visible_quick_tile("Phantom", "", False, "tile-stopped-from-shade")
 
 # Scan the public HTTPS subscription through the actual Android camera.
 adb("shell", "pm", "grant", PACKAGE, "android.permission.CAMERA")
