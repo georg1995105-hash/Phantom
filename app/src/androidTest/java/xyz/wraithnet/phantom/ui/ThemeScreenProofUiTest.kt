@@ -109,15 +109,25 @@ class ThemeScreenProofUiTest {
                 titles.forEach { title ->
                     val layout = textLayout(title)
                     assertEquals("Navigation must not split $title at 320 dp / font 1.6", 1, layout.lineCount)
-                    if (layout.hasVisualOverflow) {
+                    // Compose 1.7's String Text semantics rebuilds a paragraph
+                    // at the parent's maxWidth, but retains the narrower real
+                    // node size. Compare the actual line extent, not that
+                    // synthetic paragraph width (hasVisualOverflow).
+                    val lineWidth = layout.getLineRight(0) - layout.getLineLeft(0)
+                    val clips = layout.didOverflowHeight || lineWidth > layout.size.width ||
+                        layout.isLineEllipsized(0) || layout.getLineStart(0) != 0 ||
+                        layout.getLineEnd(0, visibleEnd = true) != title.length
+                    if (clips) {
                         captureUiProof(compose, "phone-320dp-font160-overflow.png",
                             compose.onNodeWithTag("narrow-proof")).recycle()
                     }
-                    assertFalse("Navigation clips $title at 320 dp / font 1.6: " +
-                        "size=${layout.size}, paragraph=${layout.multiParagraph.width}x${layout.multiParagraph.height}, " +
-                        "widthOverflow=${layout.didOverflowWidth}, heightOverflow=${layout.didOverflowHeight}, " +
-                        "constraints=${layout.layoutInput.constraints}", layout.hasVisualOverflow)
+                    assertFalse("Navigation clips $title vertically", layout.didOverflowHeight)
+                    assertTrue("Navigation clips $title: line=$lineWidth, node=${layout.size.width}",
+                        lineWidth <= layout.size.width)
                     assertFalse("Navigation ellipsizes $title at 320 dp / font 1.6", layout.isLineEllipsized(0))
+                    assertEquals("Navigation loses the beginning of $title", 0, layout.getLineStart(0))
+                    assertEquals("Navigation loses the end of $title", title.length,
+                        layout.getLineEnd(0, visibleEnd = true))
                     assertEquals("Selection changed tab geometry", originalBounds[title],
                         compose.onNodeWithContentDescription("Вкладка $title").getUnclippedBoundsInRoot())
                 }
