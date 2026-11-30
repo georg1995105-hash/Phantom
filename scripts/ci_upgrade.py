@@ -1,6 +1,7 @@
 """Verify the signed production upgrade and its four destinations on the CI emulator."""
 from pathlib import Path
 import hashlib
+import ipaddress
 import re
 import json
 import secrets
@@ -883,7 +884,107 @@ for _ in range(30):
     time.sleep(.2)
 assert count > before and sent == payloads, "Phantom did not open a fresh physical TCP socket"
 print("TCP handshake on the physical network with another TUIC node active; zero application bytes", flush=True)
+
+
+# Real signed-APK LAN acceptance using the already running disposable peers.
+# Shell UID stays independent of Phantom's deliberately excluded application UID.
+def lan_routes(allow_lan):
+    active = tunnels()
+    assert len(active) == 1, "LAN proof requires a single established Android TUN"
+    tun = active[0][1]
+    for family, public, local, protected in (
+        (4, ("1.1.1.1", "198.18.0.1", "100.64.0.1"),
+         ("10.0.2.2", "192.168.1.1", "172.31.255.254"), ("10.111.0.1",)),
+        (6, ("2606:4700:4700::1111", "2001:4860:4860::8888"),
+         ("fd12::53", "fc00::1"), ("fd00:1111::2",)),
+    ):
+        raw = adb("shell", "su", "0", "ip", f"-{family}", "route", "show", "table", "all")
+        routes = []
+        for line in raw.splitlines():
+            fields = line.split()
+            if not fields or "dev" not in fields:
+                continue
+            index = fields.index("dev")
+            if index + 1 == len(fields) or fields[index + 1] != tun:
+                continue
+            first = fields[0]
+            if first == "default":
+                first = "0.0.0.0/0" if family == 4 else "::/0"
+            try:
+                network = ipaddress.ip_network(first, strict=False)
+            except ValueError:
+                continue
+            if network.version == family:
+                routes.append(network)
+        assert routes, f"No actual IPv{family} routes on {tun}"
+        def covered(address):
+            return any(ipaddress.ip_address(address) in route for route in routes)
+        assert all(covered(address) for address in (*public, *protected)), (
+            f"LAN policy lost an IPv{family} public or internal route")
+        assert all(covered(address) != allow_lan for address in local), (
+            f"IPv{family} LAN routing does not match requested state {allow_lan}")
+        print(f"LAN policy: IPv{family} actual TUN routes={len(routes)} allow={allow_lan}", flush=True)
+
+
+def set_lan(enabled):
+    assert node("Отключено") is not None, "Apply LAN policy on the next connection"
+    tap("Настройки")
+    # Avoid closing an already expanded section after returning to settings.
+    try:
+        node("DNS", attempts=1)
+    except AssertionError:
+        tap("Подключение")
+    visible_after_scroll("Разрешить LAN подключения")
+    before = read_private_preferences().get("allow_lan", "false") == "true"
+    assert before != enabled, "LAN proof must exercise an actual preference change"
+    tap("Разрешить LAN подключения")
+    deadline = time.monotonic() + 10
+    while read_private_preferences().get("allow_lan", "false") != str(enabled).lower():
+        assert time.monotonic() < deadline, "LAN preference was not durably saved"
+        time.sleep(.1)
+    screenshot("lan-enabled" if enabled else "lan-disabled", include_ui=True)
+    tap("Главная")
+    node("Germany-TUIC-v5")
+    tap("Подключить VPN")
+    node("Подключено")
+
+
+def local_tcp_payloads():
+    before = entry_counts()[1]
+    subprocess.run(["adb", "shell", "-T", "toybox", "nc", "-w", "2", "-W", "2", "-q", "2",
+                    "10.0.2.2", "34304"], input=b"phantom-lan-proof",
+                   capture_output=True, timeout=8)
+    return entry_counts()[1] - before
+
+
+def local_udp_echo():
+    packet = secrets.token_bytes(24)
+    reply = subprocess.run(["adb", "shell", "-T", "toybox", "nc", "-u", "-w", "3", "-W", "4",
+                            "-q", "4", "10.0.2.2", "34305"],
+                           input=packet, capture_output=True, timeout=8)
+    return reply.stdout == packet
+
+
 tap("Главная")
+node("Подключено")
+node("Germany-TUIC-v5")
+assert read_private_preferences().get("allow_lan", "false") == "false", "New LAN setting is not opt-in"
+lan_routes(False)
+tap("Отключить VPN")
+node("Отключено")
+set_lan(True)
+lan_routes(True)
+assert local_tcp_payloads() == 1, "Enabled LAN failed to deliver TCP to the physical listener"
+assert local_udp_echo(), "Enabled LAN failed to echo a real UDP datagram"
+assert tcp_probe() and udp_dns_probe(), "Enabled LAN broke independent TUN TCP or UDP DNS"
+tap("Отключить VPN")
+node("Отключено")
+set_lan(False)
+lan_routes(False)
+assert local_tcp_payloads() == 0, "Disabled LAN allowed physical TCP application data"
+assert tcp_probe() and udp_dns_probe(), "Disabled LAN broke independent TUN TCP or UDP DNS"
+print("Signed APK LAN proof: real local IPv4 TCP/UDP, restored capture when disabled, "
+      "IPv4/IPv6 installed route policy and tunneled TCP/UDP DNS passed", flush=True)
 node("Подключено")
 node("Germany-TUIC-v5")
 show_servers()

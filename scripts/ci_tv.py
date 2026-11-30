@@ -563,10 +563,17 @@ if not page_size_16k:
     remote_to("Подключение")
     key("DPAD_CENTER")
     wait_label("DNS")
+    # New controls live inside the existing section, and can be below the fold.
+    remote_to("Kill Switch")
+    wait_label("Kill Switch")
+    remote_to("Разрешить LAN подключения")
+    wait_label("Разрешить LAN подключения")
+    screenshot("02-connection-lan")
+    # Preserve the original TLS interaction; scroll to it with the remote first.
+    remote_to("Фрагментация TLS")
     wait_label("Фрагментация TLS")
     screenshot("02-connection")
     # Explicitly exercise the previously skipped TLS switch using OK, not tap.
-    remote_to("Фрагментация TLS")
     key("DPAD_CENTER")
     assert any(n.get("text") == "Применить параметры" for n in nodes()), (
         "OK did not enable TLS fragmentation")
