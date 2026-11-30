@@ -3,8 +3,9 @@
 
 Reserved for the disposable rooted API35 emulator. System VPN controls and app
 preferences are changed only through their normal UI. Root reads metadata,
-signals the authenticated owned VPN process, and runs one positive control as
-the ordinary DocumentsUI UID. No traffic probe runs as root or the VPN UID.
+signals the authenticated owned VPN process. A disposable INTERNET-permission
+app runs its own instrumentation for included-UID positive controls. No traffic
+probe runs as root or the VPN UID.
 """
 import argparse
 import hashlib
@@ -19,6 +20,8 @@ import socket
 import struct
 import subprocess
 import threading
+import tempfile
+import zipfile
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -30,6 +33,127 @@ from ci_upgrade_support import wait_for_verified_main_exit
 SHELL_PACKAGE = "com.android.shell"
 SETTINGS = {"com.android.settings"}
 PROFILE_NAME = "Germany-Lockdown-Proof"
+
+
+
+PROBE_PACKAGE = "xyz.wraithnet.lockdownprobe"
+
+
+def install_app_probe():
+    """Build a disposable, self-instrumenting INTERNET app; no su UID impersonation."""
+    sdk = Path(os.environ["ANDROID_HOME"])
+    tools = sdk / "build-tools/35.0.0"
+    jar = sdk / "platforms/android-35/android.jar"
+    if not jar.is_file():
+        subprocess.run([str(sdk / "cmdline-tools/latest/bin/sdkmanager"),
+                        "--install", "platforms;android-35"], check=True, timeout=180)
+    assert jar.is_file()
+    with tempfile.TemporaryDirectory(prefix="lockdown-probe-") as directory:
+        root = Path(directory)
+        manifest = root / "AndroidManifest.xml"
+        manifest.write_text("""<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+ package="xyz.wraithnet.lockdownprobe" android:versionCode="1" android:versionName="1">
+ <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
+ <uses-permission android:name="android.permission.INTERNET"/>
+ <application android:label="Lockdown probe" android:debuggable="true" android:hasCode="true"/>
+ <instrumentation android:name=".Probe" android:targetPackage="xyz.wraithnet.lockdownprobe"/>
+</manifest>""")
+        source = root / "Probe.java"
+        source.write_text(r"""package xyz.wraithnet.lockdownprobe;
+import android.app.Instrumentation;
+import android.app.Activity;
+import android.os.Bundle;
+import android.os.Process;
+import java.net.*;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+
+public final class Probe extends Instrumentation {
+    private Bundle args;
+    @Override public void onCreate(Bundle b) { args=b; start(); }
+    @Override public void onStart() {
+        Bundle result=new Bundle();
+        int uid=Process.myUid();
+        result.putString("probe_uid", Integer.toString(uid));
+        boolean tcp=false, udp=false;
+        try {
+            if (uid != Integer.parseInt(args.getString("expected_uid"))
+                || !getTargetContext().getPackageName().equals("xyz.wraithnet.lockdownprobe")
+                || getTargetContext().checkSelfPermission("android.permission.INTERNET") != 0)
+                throw new IllegalStateException("wrong app identity or permission");
+            result.putString("identity", "verified");
+            try (Socket s=new Socket()) {
+                s.connect(new InetSocketAddress("198.18.0.1",34301),3000);
+                s.setSoTimeout(3000);
+                s.getOutputStream().write(("GET /LockdownProof HTTP/1.1\r\nHost: 198.18.0.1:34301\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                String line=new BufferedReader(new InputStreamReader(s.getInputStream(),StandardCharsets.US_ASCII)).readLine();
+                tcp=line != null && line.matches("HTTP/1\\.[01] 204(?: .*)?");
+            } catch (Exception e) {result.putString("tcp_error",e.toString());}
+            byte[] query=hex("a52b0100000100000000000005656e747279077068616e746f6d04746573740000010001");
+            byte[] expected=hex("a52b8180000100010000000005656e747279077068616e746f6d04746573740000010001c00c000100010000001e00040a000202");
+            try (DatagramSocket s=new DatagramSocket()) {
+                s.setSoTimeout(3000);
+                InetAddress host=InetAddress.getByName("198.18.0.1");
+                s.connect(host,34303);
+                s.send(new DatagramPacket(query,query.length));
+                byte[] buf=new byte[512];
+                DatagramPacket p=new DatagramPacket(buf,buf.length);
+                s.receive(p);
+                udp=Arrays.equals(Arrays.copyOf(buf,p.getLength()),expected);
+            } catch (Exception e) {result.putString("udp_error",e.toString());}
+        } catch (Exception e) {result.putString("identity_error",e.toString());}
+        result.putString("tcp_204",Boolean.toString(tcp));
+        result.putString("udp_dns",Boolean.toString(udp));
+        finish(Activity.RESULT_OK,result);
+    }
+    private static byte[] hex(String s) {
+        byte[] b=new byte[s.length()/2];
+        for(int i=0;i<b.length;i++) b[i]=(byte)Integer.parseInt(s.substring(i*2,i*2+2),16);
+        return b;
+    }
+}""")
+        classes = root / "classes"
+        classes.mkdir()
+        def execute(*args):
+            subprocess.run([str(a) for a in args], check=True, timeout=90)
+        execute("javac", "-source", "8", "-target", "8", "-classpath", jar,
+                "-d", classes, source)
+        execute(tools / "d8", "--min-api", "26", "--lib", jar, "--output", root,
+                classes / "xyz/wraithnet/lockdownprobe/Probe.class")
+        unsigned, aligned, signed = (root / name for name in ("unsigned.apk", "aligned.apk", "probe.apk"))
+        execute(tools / "aapt", "package", "-f", "-M", manifest, "-I", jar, "-F", unsigned)
+        with zipfile.ZipFile(unsigned, "a", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.write(root / "classes.dex", "classes.dex")
+        execute(tools / "zipalign", "-f", "4", unsigned, aligned)
+        key = root / "fixture.jks"
+        execute("keytool", "-genkeypair", "-noprompt", "-keystore", key,
+                "-storepass", "fixture-only", "-keypass", "fixture-only",
+                "-alias", "fixture", "-keyalg", "RSA", "-keysize", "2048",
+                "-validity", "1", "-dname", "CN=Disposable Lockdown Probe")
+        execute(tools / "apksigner", "sign", "--ks", key, "--ks-key-alias", "fixture",
+                "--ks-pass", "pass:fixture-only", "--key-pass", "pass:fixture-only",
+                "--out", signed, aligned)
+        execute(tools / "apksigner", "verify", signed)
+        assert "Success" in adb("install", "--no-incremental", str(signed), timeout=90)
+    rows = adb("shell", "pm", "list", "packages", "--user", "0", "-U", PROBE_PACKAGE)
+    found = re.findall(r"(?m)^package:" + re.escape(PROBE_PACKAGE) + r" uid:(\d+)$", rows)
+    assert len(found) == 1 and 10000 <= int(found[0]) < 99999
+    return int(found[0])
+
+
+def app_tunnel_pair(uid, ui, label):
+    output = adb("shell", "am", "instrument", "-w", "-e", "expected_uid", str(uid),
+                 PROBE_PACKAGE + "/.Probe", timeout=30)
+    (ui.evidence / (label + "-app-probe.txt")).write_text(output)
+    fields = dict(re.findall(r"(?m)^INSTRUMENTATION_RESULT: (\w+)=(.*)$", output))
+    assert "INSTRUMENTATION_CODE: -1" in output and fields.get("identity") == "verified"
+    assert fields.get("probe_uid") == str(uid)
+    assert all(fields.get(key) in ("true", "false") for key in ("tcp_204", "udp_dns"))
+    result = {"uid": uid, "tcp_204": fields["tcp_204"] == "true",
+              "udp_dns": fields["udp_dns"] == "true"}
+    assert result["tcp_204"] and result["udp_dns"], "Ordinary INTERNET app traffic failed: " + repr(fields)
+    return result
 
 
 def settings_state():
@@ -364,6 +488,8 @@ def run(args, ui, receipt):
     assert adb("shell", "su", "0", "stat", "-c", "%u", "/data/user/0/" + PACKAGE) == str(app_uid)
     receipt["apk"] = info
     receipt["probe_uid"] = 2000
+    other_uid = install_app_probe()
+    assert other_uid != app_uid
     receipt["initial_system"] = settings_state()
     assert receipt["initial_system"]["always_on_vpn_app"] in ("null", "")
     assert receipt["initial_system"]["always_on_vpn_lockdown"] in ("null", "", "0")
@@ -408,6 +534,8 @@ def run(args, ui, receipt):
     receipt["effective_lan_policy"] = lan_routes(ui, False, "lockdown-overrides-lan")
     receipt["recovered_system"] = assert_lockdown(ui, "system-recovered")
     uid_routes(ui, 2000, True, "all-after-lockdown")
+    uid_routes(ui, other_uid, True, "app-before-exclusion")
+    receipt["included_uid_before_exclusion"] = app_tunnel_pair(other_uid, ui, "before-exclusion")
 
     # Exclusion remains the user's saved policy. Under Android lockdown that
     # UID loses connectivity; the app must not silently turn it into direct LAN.
@@ -421,13 +549,8 @@ def run(args, ui, receipt):
     receipt["excluded_uid_policy"] = uid_routes(ui, 2000, False, "excluded-shell")
     assert not any(tunnel_pair().values()), "Excluded shell still had tunnel TCP/UDP access"
     receipt["excluded_physical_block"] = blocked_pair(ui, "excluded-physical-block")
-    docs = adb("shell", "pm", "list", "packages", "-U", "com.android.documentsui")
-    found = re.findall(r"(?m)^package:com\.android\.documentsui uid:(\d+)$", docs)
-    assert len(found) == 1 and 10000 <= int(found[0]) < 99999 and int(found[0]) != app_uid
-    other_uid = int(found[0])
-    uid_routes(ui, other_uid, True, "included-documents")
-    receipt["included_uid_positive_control"] = {"uid": other_uid, **tunnel_pair(other_uid)}
-    assert receipt["included_uid_positive_control"]["tcp_204"] and receipt["included_uid_positive_control"]["udp_dns"]
+    uid_routes(ui, other_uid, True, "included-probe-app")
+    receipt["included_uid_positive_control"] = app_tunnel_pair(other_uid, ui, "after-exclusion")
     previous_tun = tunnels()
     all_apps(ui)
     connected(profile, previous_tun=previous_tun)
