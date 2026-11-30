@@ -68,8 +68,9 @@ object SubscriptionFetcher {
         manual = manual,
     ) { response ->
         val bytes = response.body?.byteStream() ?: error("Пустой ответ сервера подписки")
-        val body = bytes.use { PhantomHttp.readUtf8Limited(it, 3 * 1024 * 1024) }
+        val body = bytes.use { PhantomHttp.readUtf8Limited(it, JsonInputBudget.PROFILE_BYTES) }
         require(body.isNotBlank()) { "Сервер вернул пустую подписку" }
+        JsonInputBudget.validate(body)
         if (usesProviderJson(url)) {
             // An error page or a list of share links must not replace the
             // saved JSON subscription and silently discard routing.

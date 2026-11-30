@@ -31,7 +31,7 @@ internal object ClientConfigInspector {
         val json = if (singBox) {
             // Exactly the native outbound generated for this share link. No fake
             // runtime port or inbound is included in the exported document.
-            JSONObject(SingBoxBridgeConfig.fromShareLink(profile.raw, 1080))
+            JSONObject(SingBoxBridgeConfig.fromShareLink(profile.raw, 1080, bridgePassword = "preview-only"))
                 .getJSONArray("outbounds").getJSONObject(0)
         } else {
             // For provider Xray JSON, preserve the provider's routes and outbounds.

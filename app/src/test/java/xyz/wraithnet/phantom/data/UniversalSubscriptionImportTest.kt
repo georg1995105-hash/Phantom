@@ -93,7 +93,7 @@ class UniversalSubscriptionImportTest {
         assertEquals("hy2.example.org", hy2Outbound.getJSONObject("settings").getString("address"))
         for ((profile, scheme) in listOf(imported[2] to "tuic", imported[3] to "anytls")) {
             val config = org.json.JSONObject(
-                SingBoxBridgeConfig.fromShareLink(profile.raw, 39051))
+                SingBoxBridgeConfig.fromShareLink(profile.raw, 39051, bridgePassword = "fixture"))
             assertEquals(scheme, config.getJSONArray("outbounds")
                 .getJSONObject(0).getString("type"))
         }

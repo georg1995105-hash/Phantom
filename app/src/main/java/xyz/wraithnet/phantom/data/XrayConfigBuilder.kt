@@ -153,6 +153,61 @@ object XrayConfigBuilder {
         return root.toString()
     }
 
+    /**
+     * A separate diagnostic inbound cannot count a provider direct exception as VPN proof.
+     * Normal TUN and subscription requests retain the original routing verbatim.
+     * Ambiguous balancers that can select freedom are deliberately unconfirmed.
+     */
+    internal fun withProxyEgressCheck(config: String, port: Int, password: String): String {
+        val root = JSONObject(config)
+        val inbounds = root.getJSONArray("inbounds")
+        val tun = inbounds.getJSONObject(0)
+        val probeTag = "phantom-egress-$password"
+        val inbound = JSONObject(tun.toString()).put("tag", probeTag)
+        configureHttpProbe(inbound, port, password)
+        inbounds.put(inbound)
+        val outbounds = root.getJSONArray("outbounds")
+        val original = (0 until outbounds.length()).map(outbounds::getJSONObject)
+        if (original.first().optString("tag").isBlank()) original.first().put("tag", "phantom-default-$password")
+        val tags = original.map { it.optString("tag") }.filter(String::isNotBlank)
+        val direct = original.filter { it.optString("protocol") == "freedom" }
+            .map { it.optString("tag") }.toSet()
+        val prefix = ('\uE000'..'\uF8FF').first { candidate -> tags.none { it.first() == candidate } }
+        val blockTag = "${prefix}phantom-egress-block"
+        outbounds.put(JSONObject().put("protocol", "blackhole").put("tag", blockTag))
+        val routing = root.optJSONObject("routing") ?: JSONObject().also { root.put("routing", it) }
+        val balancers = routing.optJSONArray("balancers") ?: JSONArray()
+        val unsafeBalancers = mutableSetOf<String>()
+        for (i in 0 until balancers.length()) {
+            val balancer = balancers.getJSONObject(i)
+            val selectors = balancer.optJSONArray("selector") ?: JSONArray()
+            if (direct.any { tag -> (0 until selectors.length()).any { tag.startsWith(selectors.optString(it)) } } ||
+                balancer.optString("fallbackTag") in direct) unsafeBalancers.add(balancer.optString("tag"))
+            balancer.excludeInternalOutbounds("selector", listOf(blockTag), tags)
+        }
+        for (key in listOf("observatory", "burstObservatory"))
+            root.optJSONObject(key)?.excludeInternalOutbounds("subjectSelector", listOf(blockTag), tags)
+        val originalRules = routing.optJSONArray("rules") ?: JSONArray()
+        val rules = JSONArray()
+        for (i in 0 until originalRules.length()) {
+            val rule = originalRules.getJSONObject(i)
+            val owners = rule.optJSONArray("inboundTag")
+            if (owners != null && (0 until owners.length()).none { owners.optString(it) == tun.optString("tag") }) continue
+            val copy = JSONObject(rule.toString()).put("inboundTag", JSONArray().put(probeTag))
+            if (copy.optString("outboundTag") in direct || copy.optString("balancerTag") in unsafeBalancers) {
+                copy.remove("balancerTag")
+                copy.put("outboundTag", blockTag)
+            }
+            rules.put(copy)
+        }
+        val defaultTag = original.first().optString("tag")
+        rules.put(JSONObject().put("type", "field").put("inboundTag", JSONArray().put(probeTag))
+            .put("outboundTag", if (defaultTag in direct) blockTag else defaultTag))
+        for (i in 0 until originalRules.length()) rules.put(originalRules.get(i))
+        routing.put("rules", rules)
+        return root.toString()
+    }
+
     private fun JSONObject.excludeInternalOutbounds(key: String, helpers: List<String>, original: List<String>) {
         if (helpers.isEmpty()) return
         val array = optJSONArray(key) ?: return
@@ -209,10 +264,22 @@ object XrayConfigBuilder {
         }
     }
 
-    /** Xray keeps the stable Android TUN; SOCKS5 forwards TCP and UDP into sing-box.
+    /** Authenticated local TCP/UDP transport. SOCKS5 auth alone cannot protect UDP relays. */
+    fun buildEncryptedBridge(localPort: Int, password: String): String {
+        require(password.isNotBlank()) { "Нет ключа локального моста" }
+        val root = JSONObject(buildSocksBridge(localPort))
+        root.getJSONArray("outbounds").getJSONObject(0)
+            .put("protocol", "shadowsocks")
+            .put("settings", JSONObject().put("servers", JSONArray().put(JSONObject()
+                .put("address", "127.0.0.1").put("port", localPort)
+                .put("method", "aes-128-gcm").put("password", password))))
+        return root.toString()
+    }
+
+    /** Native SOCKS outbound fixture/config adapter; the live bridge uses authenticated AEAD.
      * This is a real transport bridge, not a substitute for an unavailable protocol.
      */
-    fun buildSocksBridge(localPort: Int): String {
+    fun buildSocksBridge(localPort: Int, password: String? = null): String {
         require(localPort in 1024..65535) { "Некорректный локальный SOCKS-порт" }
         return enableTrafficStats(JSONObject()
             .put("log", JSONObject().put("loglevel", "warning"))
@@ -230,7 +297,12 @@ object XrayConfigBuilder {
                     .put("tag", "proxy")
                     .put("protocol", "socks")
                     .put("settings", JSONObject()
-                        .put("address", "127.0.0.1").put("port", localPort)))
+                        .put("address", "127.0.0.1").put("port", localPort).apply {
+                            if (password != null) {
+                                require(password.isNotBlank()) { "Нет ключа SOCKS-моста" }
+                                put("user", "phantom").put("pass", password)
+                            }
+                        }))
                 .put(JSONObject().put("tag", "direct").put("protocol", "freedom"))
                 .put(JSONObject().put("tag", "block").put("protocol", "blackhole")))
             .put("routing", JSONObject()
@@ -505,6 +577,7 @@ object XrayConfigBuilder {
                 val settings = JSONObject().put("path", query["path"] ?: "/")
                     .put("host", query["host"] ?: "").put("mode", query["mode"] ?: "auto")
                 query["extra"]?.takeIf(String::isNotBlank)?.let {
+                    JsonInputBudget.validate(it)
                     val extra = runCatching { JSONObject(it) }.getOrElse {
                         throw IllegalArgumentException("Параметр extra в XHTTP должен содержать JSON-объект")
                     }
@@ -519,10 +592,11 @@ object XrayConfigBuilder {
                 query["seed"]?.takeIf { it.isNotBlank() }?.let { put("seed", it) }
             })
         }
-        when ((query["security"] ?: "").lowercase()) {
+        when ((query["security"] ?: "").trim().lowercase()) {
             "tls" -> stream.put("security", "tls").put("tlsSettings", tls(query))
             "reality" -> stream.put("security", "reality").put("realitySettings", reality(query))
-            else -> stream.put("security", "none")
+            "", "none" -> stream.put("security", "none")
+            else -> throw IllegalArgumentException("Неизвестный режим защиты соединения. Проверьте параметр security в ссылке.")
         }
         return outbound.put("streamSettings", stream)
     }

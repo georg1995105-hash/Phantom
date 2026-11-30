@@ -17,15 +17,17 @@ import xyz.wraithnet.phantom.data.ActiveVpnSubscriptionProxy
  */
 internal object VpnRuntimeBridge {
     data class Snapshot(val status: String, val connectedSince: Long, val available: Boolean = true,
-        val profileDigest: String? = null, val error: String = "", val blocking: Boolean = false) {
+        val profileDigest: String? = null, val error: String = "", val blocking: Boolean = false,
+        val serverName: String = "", val shortServerName: String = "") {
         val running: Boolean get() = PhantomVpnService.isTunnelActive(status)
     }
 
     @Volatile private var actual = Snapshot(PhantomVpnService.STATUS_DISCONNECTED, 0L)
 
     fun publish(status: String, connectedSince: Long = 0L, error: String = "",
-        blocking: Boolean = false) {
-        actual = Snapshot(status, connectedSince, error = error, blocking = blocking)
+        blocking: Boolean = false, serverName: String = "", shortServerName: String = "") {
+        actual = Snapshot(status, connectedSince, error = error, blocking = blocking,
+            serverName = serverName, shortServerName = shortServerName)
     }
 
     internal fun localSnapshot(): Snapshot {
@@ -44,6 +46,9 @@ internal object VpnRuntimeBridge {
             data.getLong("since", 0L),
             profileDigest = data.getString("digest"),
             error = data.getString("error").orEmpty(),
+            blocking = data.getBoolean("blocking", false),
+            serverName = data.getString("serverName").orEmpty(),
+            shortServerName = data.getString("shortServerName").orEmpty(),
         )
     }.getOrDefault(Snapshot(PhantomVpnService.STATUS_DISCONNECTED, 0L, available = false))
 
@@ -82,6 +87,9 @@ class VpnRuntimeProvider : ContentProvider() {
                 putLong("since", s.connectedSince)
                 putString("error", s.error)
                 putString("digest", ActiveVpnSubscriptionProxy.currentDigest())
+                putBoolean("blocking", s.blocking)
+                putString("serverName", s.serverName)
+                putString("shortServerName", s.shortServerName)
             }
         }
         "route" -> {

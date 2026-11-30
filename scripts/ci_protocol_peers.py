@@ -3,6 +3,7 @@ import base64
 import hashlib
 import http.server
 import json
+import os
 from pathlib import Path
 import secrets
 import socket
@@ -143,6 +144,18 @@ def prepare(directory, xray, singbox):
             link = f"{protocol}://{auth}@{host}:{port}?{query}"
         s_in.append(inbound)
         cases[protocol] = link
+        if protocol == "tuic" and os.environ.get("PHANTOM_ENDPOINT_FIXTURE") == "1":
+            # These documentation-prefix addresses are assigned ONLY to this
+            # disposable runner's loopback by ci_endpoint_fixture.sh.
+            extra = json.loads(json.dumps(inbound))
+            extra.update(listen="192.0.2.200", tag="endpoint-fallback")
+            s_in.append(extra)
+            cases["tuic-fallback-v4"] = link.replace(host, "tuic-v4.phantom.test")
+            if os.environ.get("PHANTOM_ENDPOINT_FIXTURE_IPV6") == "1":
+                extra6 = json.loads(json.dumps(inbound))
+                extra6.update(listen="2001:db8:1::200", tag="endpoint-fallback-v6")
+                s_in.append(extra6)
+                cases["tuic-fallback-v6"] = link.replace(host, "tuic-v6.phantom.test")
     # All peers bind only to runner loopback. Limit egress to the test origin
     # and, on the XHTTP peer, Phantom's certificate-checked HTTPS probes.
     origin_only = {"protocol": "freedom", "settings": {"finalRules": [
@@ -168,7 +181,10 @@ def prepare(directory, xray, singbox):
                    ]}}
     for file, config in (("x.json", xray_server),
                          ("s.json", {"inbounds": s_in, "outbounds": [{"type": "direct"}],
-                                     "route": {"rules": [{"port": [34304], "action": "reject"}]}})):
+                                     "route": {"rules": [
+                                         {"ip_cidr": ["198.18.0.1/32"], "port": [34301, 34303],
+                                          "action": "route-options", "override_address": "127.0.0.1"},
+                                         {"port": [34304], "action": "reject"}]}})):
         (directory / file).write_text(json.dumps(config))
     return cases, balance, [
         [xray, "run", "-c", str(directory / "x.json")],
@@ -210,8 +226,51 @@ class TcpEntry(socketserver.BaseRequestHandler):
                 TcpEntry.empty += 1
 
 
+class BridgeUdpPeer(socketserver.BaseRequestHandler):
+    packets = 0
+    lock = threading.Lock()
+
+    def handle(self):
+        data, sock = self.request
+        with self.lock:
+            BridgeUdpPeer.packets += 1
+        sock.sendto(data, self.client_address)
+
+
+class EndpointBlackhole(socketserver.BaseRequestHandler):
+    packets = 0
+    lock = threading.Lock()
+
+    def handle(self):
+        with self.lock:
+            EndpointBlackhole.packets += 1
+        # Consume real QUIC packets without sending ICMP or a response.
+
+
 class Probe(http.server.BaseHTTPRequestHandler):
+    bridge_tcp = 0
+    bridge_lock = threading.Lock()
+
     def do_GET(self):
+        if self.path == "/EndpointHoleCounts":
+            with EndpointBlackhole.lock:
+                body = json.dumps({"packets": EndpointBlackhole.packets}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/BridgeAuthCounts":
+            with Probe.bridge_lock, BridgeUdpPeer.lock:
+                body = json.dumps([Probe.bridge_tcp, BridgeUdpPeer.packets]).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/BridgeAuthPayload":
+            with Probe.bridge_lock:
+                Probe.bridge_tcp += 1
         if self.path == "/TcpEntryCounts":
             with TcpEntry.lock:
                 body = json.dumps([TcpEntry.empty, TcpEntry.payloads]).encode()
@@ -262,7 +321,11 @@ if __name__ == "__main__":
                                                "strategy": {"type": "leastPing"}}]
             path.with_name("observed-balance.json").write_text(json.dumps(observed))
             path.write_text(json.dumps(cases))
+            if os.environ.get("PHANTOM_ENDPOINT_FIXTURE") == "1":
+                server = socketserver.UDPServer(("192.0.2.201", 34204), EndpointBlackhole)
+                threading.Thread(target=server.serve_forever, daemon=True).start()
             for server in (socketserver.UDPServer(("127.0.0.1", 34303), DnsPeer),
+                           socketserver.UDPServer(("127.0.0.1", 34305), BridgeUdpPeer),
                            socketserver.ThreadingTCPServer(("127.0.0.1", 34304), TcpEntry)):
                 threading.Thread(target=server.serve_forever, daemon=True).start()
             http.server.ThreadingHTTPServer(("127.0.0.1", 34301), Probe).serve_forever()

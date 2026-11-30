@@ -2,6 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Legacy TV boxes without DocumentsUI: independent backup in public Downloads. -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Per-app VPN requires enumerating user + system packages, including those without launchers.
          Local-only usage; no installed-app inventory is uploaded. Play review declaration required. -->
@@ -27,6 +30,8 @@
     <application
         android:networkSecurityConfig="@xml/phantom_loopback_network"
         android:allowBackup="false"
+        android:fullBackupContent="@xml/phantom_backup_rules"
+        android:dataExtractionRules="@xml/phantom_data_extraction_rules"
         android:banner="@drawable/tv_banner"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
@@ -131,6 +136,10 @@
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="vpn_tunnel" />
         </service>
         <!-- A separate OS process is mandatory: Xray and sing-box have independent Go runtimes. -->
+        <service
+            android:name=".service.XrayWorkerService"
+            android:process=":xray"
+            android:exported="false" />
         <service
             android:name=".service.SingBoxWorkerService"
             android:process=":singbox"

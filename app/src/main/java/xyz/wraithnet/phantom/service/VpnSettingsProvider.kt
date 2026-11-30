@@ -6,7 +6,9 @@ import android.content.Context
 import android.database.Cursor
 import android.net.Uri
 import android.os.Bundle
+import xyz.wraithnet.phantom.data.DurablePreferences
 import xyz.wraithnet.phantom.data.AppRouting
+import xyz.wraithnet.phantom.data.LanRouting
 import xyz.wraithnet.phantom.data.FragmentationOptions
 import xyz.wraithnet.phantom.data.VpnDnsSettings
 
@@ -25,6 +27,7 @@ internal object VpnSettingsBridge {
         val applications: Set<String>,
         val keepActive: Boolean,
         val uiVisible: Boolean,
+        val allowLan: Boolean = false,
     )
 
     private fun uri(context: Context) = Uri.parse("content://${context.packageName}.vpn-settings")
@@ -36,15 +39,16 @@ internal object VpnSettingsBridge {
         val result = requireNotNull(
             context.contentResolver.call(uri(context), "persisted", null, null)
         ) { "Состояние VPN недоступно" }
+        val reference = result.getString("lastProfileRef").orEmpty()
         return Persisted(result.getBoolean("requested", false),
-            result.getString("lastProfile").orEmpty())
+            if (reference.isBlank()) "" else VpnProfileSnapshotStore.read(context, reference))
     }
 
     fun persist(context: Context, requested: Boolean? = null, lastProfile: String? = null,
         running: Boolean? = null, status: String? = null, since: Long? = null): Boolean {
         val fields = Bundle().apply {
             requested?.let { putBoolean("requested", it) }
-            lastProfile?.let { putString("lastProfile", it) }
+            lastProfile?.let { putString("lastProfileRef", VpnProfileSnapshotStore.save(context, it)) }
             running?.let { putBoolean("running", it) }
             status?.let { putString("status", it) }
             since?.let { putLong("since", it) }
@@ -74,37 +78,55 @@ internal object VpnSettingsBridge {
         }
         return Snapshot(dns, fragment, routingMode,
             b.getStringArrayList("applications").orEmpty().toSet(),
-            b.getBoolean("keepActive", false), b.getBoolean("uiVisible", false))
+            b.getBoolean("keepActive", false), b.getBoolean("uiVisible", false),
+            b.getBoolean("allowLan", false))
     }
 }
 
 class VpnSettingsProvider : ContentProvider() {
     override fun onCreate(): Boolean = true
 
+    @Synchronized
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         val context = requireNotNull(context)
         if (method == "persisted") {
             val prefs = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
+            var reference = prefs.getString("vpn_last_profile_ref", null)
+            val legacy = prefs.getString("vpn_last_profile", null)
+            if (reference.isNullOrBlank() && !legacy.isNullOrBlank()) {
+                // Migrate only after encrypted bytes were read back successfully.
+                // A disk/Keystore failure leaves the old recovery copy untouched.
+                reference = VpnProfileSnapshotStore.save(context, legacy)
+                DurablePreferences.write(prefs, mapOf("vpn_last_profile_ref" to reference,
+                    "vpn_last_profile" to null), "Не удалось защитить последний профиль VPN")
+            }
             return Bundle().apply {
                 putBoolean("requested", prefs.getBoolean("vpn_requested", false))
-                putString("lastProfile", prefs.getString("vpn_last_profile", "").orEmpty())
+                putString("lastProfileRef", reference.orEmpty())
             }
         }
         if (method == "persist") {
             val changes = extras ?: return Bundle().apply { putBoolean("saved", false) }
             val prefs = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
-            val editor = prefs.edit()
+            val values = mutableMapOf<String, Any?>()
             if (changes.containsKey("requested"))
-                editor.putBoolean("vpn_requested", changes.getBoolean("requested"))
-            if (changes.containsKey("lastProfile"))
-                editor.putString("vpn_last_profile", changes.getString("lastProfile"))
+                values["vpn_requested"] = changes.getBoolean("requested")
+            val reference = changes.getString("lastProfileRef")
+            if (reference != null) {
+                VpnProfileSnapshotStore.read(context, reference)
+                values["vpn_last_profile_ref"] = reference
+                values["vpn_last_profile"] = null
+            }
             if (changes.containsKey("running"))
-                editor.putBoolean("vpn_running", changes.getBoolean("running"))
+                values["vpn_running"] = changes.getBoolean("running")
             if (changes.containsKey("status"))
-                editor.putString("vpn_status", changes.getString("status"))
+                values["vpn_status"] = changes.getString("status")
             if (changes.containsKey("since"))
-                editor.putLong("vpn_connected_since_elapsed", changes.getLong("since"))
-            return Bundle().apply { putBoolean("saved", editor.commit()) }
+                values["vpn_connected_since_elapsed"] = changes.getLong("since")
+            DurablePreferences.write(prefs, values, "Не удалось сохранить состояние VPN")
+            val saved = true
+            if (reference != null) runCatching { VpnProfileSnapshotStore.prune(context, reference) }
+            return Bundle().apply { putBoolean("saved", saved) }
         }
         if (method != "snapshot") return null
         val dns = VpnDnsSettings.load(context)
@@ -121,6 +143,7 @@ class VpnSettingsProvider : ContentProvider() {
             putStringArrayList("applications", ArrayList(AppRouting.packages(context)))
             putBoolean("keepActive", prefs.getBoolean("keep_active", false))
             putBoolean("uiVisible", prefs.getBoolean("ui_visible", false))
+            putBoolean("allowLan", prefs.getBoolean(LanRouting.PREF_KEY, false))
         }
     }
 

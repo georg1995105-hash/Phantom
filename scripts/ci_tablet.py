@@ -6,23 +6,50 @@ provided by the emulator imagefile camera (ci_qr_camera.sh).
 """
 import re
 import subprocess
+import sys
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from ci_verify_installed_native import install_apk, verify_native
 
 PACKAGE = "xyz.wraithnet.phantom"
 ACTIVITY = PACKAGE + "/.MainActivity"
 APK = "app/build/outputs/apk/release/phantom-universal-release.apk"
 
 
-def adb(*args):
-    return subprocess.check_output(["adb", *args], text=True, stderr=subprocess.STDOUT)
+def adb(*args, timeout=None):
+    try:
+        return subprocess.check_output(["adb", *args], text=True,
+                                       stderr=subprocess.STDOUT, timeout=timeout)
+    except subprocess.CalledProcessError as error:
+        # check_output stores combined stdout/stderr instead of logging it.
+        # Preserve PackageInstaller and UI command diagnostics before failing.
+        print(error.output or "ADB failed without diagnostic output", file=sys.stderr, flush=True)
+        raise
+
+
+def ui_xml():
+    path = "/sdcard/phantom-tablet.xml"
+    # A cold activity may not have an accessibility root yet. A missing dump
+    # consumes one existing caller attempt; never read a previous screen.
+    adb("shell", "rm", "-f", path, timeout=5)
+    output = adb("shell", "uiautomator", "dump", path, timeout=20)
+    try:
+        return adb("shell", "cat", path, timeout=5)
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 1 or "No such file or directory" not in (error.output or ""):
+            raise
+        assert PACKAGE not in adb("logcat", "-b", "crash", "-d", "-t", "100", timeout=5), (
+            "Phantom crashed while the tablet UI hierarchy was unavailable")
+        assert PACKAGE not in adb("shell", "dumpsys", "activity", "lastanr", timeout=5), (
+            "Phantom ANR while the tablet UI hierarchy was unavailable")
+        print(f"Tablet UI hierarchy unavailable; dump output: {output!r}", flush=True)
+        return ""
 
 
 def nodes():
-    adb("shell", "uiautomator", "dump", "/sdcard/phantom-tablet.xml")
-    root = ET.fromstring(adb("shell", "cat", "/sdcard/phantom-tablet.xml"))
-    return list(root.iter("node"))
+    xml = ui_xml()
+    return list(ET.fromstring(xml).iter("node")) if xml else []
 
 
 def match(label):
@@ -61,7 +88,8 @@ def capture(name):
 
 print("Tablet: install universal Phantom", flush=True)
 assert Path(APK).is_file(), "Only the universal signed APK is supported"
-adb("install", "-r", "-g", APK)
+install_apk(APK, "-r", "-g")
+assert verify_native(APK, PACKAGE) == "x86_64"
 adb("shell", "settings", "put", "system", "accelerometer_rotation", "0")
 adb("shell", "settings", "put", "system", "user_rotation", "0")
 # A 1600x1000 screen at 240 dpi gives 667dp smallestWidth: TRUE tablet UI.
@@ -102,8 +130,7 @@ else:
     capture("tablet-qr-failure")
     raise AssertionError("Tablet camera failed to scan/import QR into Phantom")
 capture("tablet-landscape-after-qr-import")
-adb("shell", "uiautomator", "dump", "/sdcard/phantom-tablet.xml")
-ui = adb("shell", "cat", "/sdcard/phantom-tablet.xml")
+ui = ui_xml()
 assert "OfflineSubscriptionCheck" in ui, "QR not imported into real server list"
 assert "Добавить подписку или ключ" in ui or     any(n.get("content-desc") == "Добавить подписку или ключ" for n in nodes()),     "Import action missing after QR"
 last = adb("logcat", "-d", "-s", "PhantomQrCapture:I", "*:S")

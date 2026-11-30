@@ -1,5 +1,9 @@
 package xyz.wraithnet.phantom.ui.settings
 
+import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -24,6 +28,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -35,9 +40,9 @@ import java.io.InputStreamReader
 
 /** User-controlled, local archive; never uploads credentials or runs an imported profile. */
 @Composable
-fun BackupScreen(onBack: () -> Unit, onRestored: () -> Unit) {
+fun BackupScreen(onBack: () -> Unit, onRestored: () -> Unit, allowUnreadableRecovery: Boolean = false) {
     if (isTelevision()) {
-        TvBackupScreen(onBack, onRestored)
+        TvBackupScreen(onBack, onRestored, allowUnreadableRecovery)
         return
     }
     val context = LocalContext.current
@@ -47,17 +52,15 @@ fun BackupScreen(onBack: () -> Unit, onRestored: () -> Unit) {
     var pending by remember { mutableStateOf<PhantomBackup.Snapshot?>(null) }
 
     val export = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/json")
+        ActivityResultContracts.CreateDocument("application/zip")
     ) { uri ->
         if (uri != null) {
             scope.launch {
                 busy = true
                 try {
                     withContext(Dispatchers.IO) {
-                        // Capture only after the user selects a destination.
-                        val data = PhantomBackup.capture(context)
                         context.contentResolver.openOutputStream(uri, "wt")?.use { output ->
-                            output.write(data.toByteArray(Charsets.UTF_8))
+                            PhantomBackup.write(context, output)
                         } ?: error("Не удалось записать файл")
                     }
                     feedback = "Резервная копия сохранена"
@@ -79,10 +82,7 @@ fun BackupScreen(onBack: () -> Unit, onRestored: () -> Unit) {
                 try {
                     val snapshot = withContext(Dispatchers.IO) {
                         context.contentResolver.openInputStream(uri)?.use { input ->
-                            InputStreamReader(input, Charsets.UTF_8).use { reader ->
-                                PhantomBackup.parse(
-                                    ConfigurationFiles.read(reader, PhantomBackup.MAX_SIZE))
-                            }
+                            PhantomBackup.read(input)
                         } ?: error("Не удалось открыть файл")
                     }
                     pending = snapshot
@@ -95,7 +95,7 @@ fun BackupScreen(onBack: () -> Unit, onRestored: () -> Unit) {
         }
     }
 
-    BackHandler { onBack() }
+    BackHandler(enabled = pending == null) { if (!busy) onBack() }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -104,7 +104,7 @@ fun BackupScreen(onBack: () -> Unit, onRestored: () -> Unit) {
                     .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = onBack, modifier = Modifier.tvFocusRing()) {
+                IconButton(onClick = onBack, enabled = !busy, modifier = Modifier.tvFocusRing()) {
                     Icon(Icons.Default.ArrowBack, "Назад")
                 }
                 Spacer(Modifier.width(8.dp))
@@ -132,7 +132,8 @@ fun BackupScreen(onBack: () -> Unit, onRestored: () -> Unit) {
                         containerColor = MaterialTheme.colorScheme.surface)
                 ) {
                     Row(Modifier.fillMaxWidth().tvFocusRing().clickable(enabled = !busy) {
-                        export.launch("phantom-backup.json")
+                        try { export.launch("phantom-backup.zip") }
+                        catch (_: ActivityNotFoundException) { feedback = "Установите файловый менеджер с поддержкой выбора документов" }
                     }.padding(horizontal = 17.dp, vertical = 19.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.SaveAlt, null, tint = MaterialTheme.colorScheme.primary)
@@ -146,7 +147,8 @@ fun BackupScreen(onBack: () -> Unit, onRestored: () -> Unit) {
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = .24f))
                     Row(Modifier.fillMaxWidth().tvFocusRing().clickable(enabled = !busy) {
-                        import.launch(arrayOf("application/json", "text/plain", "*/*"))
+                        try { import.launch(arrayOf("application/zip", "application/json", "text/plain", "*/*")) }
+                        catch (_: ActivityNotFoundException) { feedback = "Установите файловый менеджер с поддержкой выбора документов" }
                     }.padding(horizontal = 17.dp, vertical = 19.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.FileOpen, null, tint = MaterialTheme.colorScheme.primary)
@@ -163,7 +165,7 @@ fun BackupScreen(onBack: () -> Unit, onRestored: () -> Unit) {
             item {
                 Text("Копия содержит приватные ссылки и ключи подключения, а также ID клиента. " +
                     "Файл не шифруется — сохраняйте его только в надёжном месте. " +
-                    "Восстановление объединяет подписки с существующими; " +
+                    (if (allowUnreadableRecovery) "Повреждённые локальные данные будут сохранены отдельно; подписки восстановятся из выбранного архива. " else "Восстановление объединяет подписки с существующими; ") +
                     "одноимённые записи заменяются и возвращаются сохранённые настройки. " +
                     "Текущий VPN должен быть отключён.",
                     style = MaterialTheme.typography.bodySmall,
@@ -191,7 +193,7 @@ fun BackupScreen(onBack: () -> Unit, onRestored: () -> Unit) {
             title = { Text("Восстановить резервную копию?") },
             text = {
                 Text("В архиве подписок: ${snapshot.count}, серверов: ${snapshot.serverCount}. " +
-                    "Новые подписки будут добавлены, совпадающие обновлены, " +
+                    (if (allowUnreadableRecovery) "Нечитаемые локальные копии будут сохранены отдельно. Подписки восстановятся из архива, " else "Новые подписки будут добавлены, совпадающие обновлены, ") +
                     "а сохранённые настройки заменят текущие. " +
                     "Функции подключения сами не включатся.")
             },
@@ -202,7 +204,7 @@ fun BackupScreen(onBack: () -> Unit, onRestored: () -> Unit) {
                         busy = true
                         try {
                             val count = withContext(Dispatchers.IO) {
-                                PhantomBackup.restore(context, snapshot)
+                                PhantomBackup.restore(context, snapshot, recoverUnreadableStore = allowUnreadableRecovery)
                             }
                             feedback = "Восстановлено подписок: $count"
                             onRestored()
@@ -231,14 +233,55 @@ fun BackupScreen(onBack: () -> Unit, onRestored: () -> Unit) {
  * still applies. Import only PREPARES a snapshot; restore needs confirmation.
  */
 @Composable
-private fun TvBackupScreen(onBack: () -> Unit, onRestored: () -> Unit) {
+private fun TvBackupScreen(onBack: () -> Unit, onRestored: () -> Unit, allowUnreadableRecovery: Boolean) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var feedback by remember { mutableStateOf<String?>(null) }
     var pending by remember { mutableStateOf<PhantomBackup.Snapshot?>(null) }
 
-    BackHandler(enabled = pending == null && !busy, onBack = onBack)
+    fun exportPublic() {
+        scope.launch {
+            busy = true
+            try { feedback = "Сохранено: " + withContext(Dispatchers.IO) { TvBackupFiles.export(context) } }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (error: Exception) { feedback = error.message ?: "Не удалось сохранить резервную копию. Выберите файл." }
+            finally { busy = false }
+        }
+    }
+    val storagePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
+        if (granted[Manifest.permission.WRITE_EXTERNAL_STORAGE] == true) exportPublic()
+        else feedback = "Разрешение не предоставлено. Сохраните копию через выбор файла."
+    }
+    val chooseExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri != null) scope.launch {
+            busy = true
+            try {
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri, "wt")?.use { PhantomBackup.write(context, it) }
+                        ?: error("Не удалось открыть файл для записи")
+                }
+                feedback = "Резервная копия сохранена в выбранном файле"
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (error: Exception) { feedback = error.message ?: "Не удалось сохранить копию" }
+            finally { busy = false }
+        }
+    }
+    val chooseImport = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) scope.launch {
+            busy = true
+            try {
+                pending = withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { PhantomBackup.read(it) }
+                        ?: error("Не удалось открыть файл")
+                }
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (error: Exception) { feedback = error.message ?: "Не удалось открыть копию" }
+            finally { busy = false }
+        }
+    }
+
+    BackHandler(enabled = pending == null) { if (!busy) onBack() }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -246,7 +289,7 @@ private fun TvBackupScreen(onBack: () -> Unit, onRestored: () -> Unit) {
                 Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = onBack, modifier = Modifier.tvFocusRing()) {
+                IconButton(onClick = onBack, enabled = !busy, modifier = Modifier.tvFocusRing()) {
                     Icon(Icons.Default.ArrowBack, "К настройкам")
                 }
                 Spacer(Modifier.width(10.dp))
@@ -266,17 +309,10 @@ private fun TvBackupScreen(onBack: () -> Unit, onRestored: () -> Unit) {
                 enabled = !busy,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).tvFocusRing(),
                 onClick = {
-                    scope.launch {
-                        busy = true
-                        try {
-                            val path = withContext(Dispatchers.IO) { TvBackupFiles.export(context) }
-                            feedback = "Сохранено: $path"
-                        } catch (error: Exception) {
-                            feedback = error.message ?: "Не удалось сохранить резервную копию"
-                        } finally {
-                            busy = false
-                        }
-                    }
+                    if (Build.VERSION.SDK_INT <= 28 && context.checkSelfPermission(
+                            Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                        storagePermission.launch(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE))
+                    } else exportPublic()
                 }
             ) {
                 Icon(Icons.Default.SaveAlt, null)
@@ -306,11 +342,18 @@ private fun TvBackupScreen(onBack: () -> Unit, onRestored: () -> Unit) {
                 Spacer(Modifier.width(10.dp))
                 Text("Восстановить из файла")
             }
+            OutlinedButton(enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).tvFocusRing(), onClick = {
+                try { chooseExport.launch("phantom-backup.zip") }
+                catch (_: ActivityNotFoundException) { feedback = "На этом TV нет выбора документов. Используйте «Сохранить резервную копию» в Загрузки." }
+            }) { Text("Сохранить в выбранный файл") }
+            OutlinedButton(enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).tvFocusRing(), onClick = {
+                try { chooseImport.launch(arrayOf("application/zip", "application/json", "text/plain", "*/*")) }
+                catch (_: ActivityNotFoundException) { feedback = "Для выбора архива с USB или после переустановки нужен файловый менеджер с поддержкой документов." }
+            }) { Text("Выбрать файл") }
             Text(
-                "Копия содержит приватные ссылки, ключи и ID клиента. Файл не шифруется. " +
-                    "На Android TV используется папка Загрузки/Phantom; если она " +
-                    "недоступна — папка приложения. Восстановление объединяет подписки, " +
-                    "не подключает VPN автоматически. Перед восстановлением отключите VPN.",
+                "Копия содержит приватные ссылки, ключи и ID клиента. Архив не шифруется. " +
+                    "Копия в Загрузки/Phantom или выбранной папке сохраняется после удаления приложения. " +
+                    "После переустановки используйте «Выбрать файл». Перед восстановлением отключите VPN.",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall,
                 lineHeight = 19.sp
@@ -324,8 +367,9 @@ private fun TvBackupScreen(onBack: () -> Unit, onRestored: () -> Unit) {
             onDismissRequest = { pending = null },
             title = { Text("Восстановить резервную копию?") },
             text = {
-                Text("Подписок: ${snapshot.count}, серверов: ${snapshot.serverCount}. Новые будут добавлены, " +
-                    "совпадающие обновлены, настройки заменены. VPN не включится.")
+                Text("Подписок: ${snapshot.count}, серверов: ${snapshot.serverCount}. " +
+                    (if (allowUnreadableRecovery) "Нечитаемые локальные копии сохранятся отдельно. " else "Новые будут добавлены, совпадающие обновлены. ") +
+                    "Настройки восстановятся. VPN не включится.")
             },
             confirmButton = {
                 TextButton(
@@ -337,7 +381,7 @@ private fun TvBackupScreen(onBack: () -> Unit, onRestored: () -> Unit) {
                             busy = true
                             try {
                                 val count = withContext(Dispatchers.IO) {
-                                    PhantomBackup.restore(context, snapshot)
+                                    PhantomBackup.restore(context, snapshot, recoverUnreadableStore = allowUnreadableRecovery)
                                 }
                                 feedback = "Восстановлено подписок: $count"
                                 onRestored()

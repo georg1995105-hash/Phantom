@@ -24,10 +24,11 @@ internal class PurchaseVault(context: Context) {
     private var cachedKey: SecretKey? = null
     private var cachedBlob: String? = null
     private var cachedJson: String? = null
-    private fun key(): SecretKey {
+    private fun key(create: Boolean): SecretKey {
         cachedKey?.let { return it }
         val keys = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (keys.getKey(ALIAS, null) as? SecretKey)?.let { cachedKey = it; return it }
+        check(create) { "Ключ защищённых покупок недоступен" }
         return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
             init(KeyGenParameterSpec.Builder(ALIAS,
                 KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
@@ -42,7 +43,7 @@ internal class PurchaseVault(context: Context) {
             val blob = Base64.decode(encoded, Base64.NO_WRAP)
             require(blob.size > 28)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, blob.copyOfRange(0, 12)))
+            cipher.init(Cipher.DECRYPT_MODE, key(create = false), GCMParameterSpec(128, blob.copyOfRange(0, 12)))
             cipher.updateAAD(ALIAS.toByteArray())
             val json = String(cipher.doFinal(blob.copyOfRange(12, blob.size)), Charsets.UTF_8)
             val decoded = JSONObject(json)
@@ -56,20 +57,23 @@ internal class PurchaseVault(context: Context) {
     fun prepareRecovery() = synchronized(lock) {
         try { readLocked() } catch (_: IllegalStateException) {
             val encoded = prefs.getString("vault", null) ?: return@synchronized
-            check(prefs.edit().putString("unreadable-vault-${System.currentTimeMillis()}", encoded)
-                .remove("vault").commit()) { "Не удалось подготовить восстановление покупки." }
+            commit(mapOf("unreadable-vault-${System.currentTimeMillis()}" to encoded, "vault" to null),
+                "Не удалось подготовить восстановление покупки.")
             cachedBlob = null; cachedJson = null
         }
     }
     fun read(): JSONObject = synchronized(lock) { readLocked() }
+
+    private fun commit(values: Map<String, String?>, message: String) =
+        DurablePreferences.write(prefs, values, message)
+
     fun update(change: (JSONObject) -> Unit) = synchronized(lock) {
         val data = readLocked().also(change)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key())
+        cipher.init(Cipher.ENCRYPT_MODE, key(create = true))
         cipher.updateAAD(ALIAS.toByteArray())
         val blob = cipher.iv + cipher.doFinal(data.toString().toByteArray(Charsets.UTF_8))
-        check(prefs.edit().putString("vault", Base64.encodeToString(blob, Base64.NO_WRAP)).commit()) {
-            "Не удалось сохранить покупку. Повторите до перехода к оплате."
-        }
+        commit(mapOf("vault" to Base64.encodeToString(blob, Base64.NO_WRAP)),
+            "Не удалось сохранить покупку. Повторите до перехода к оплате.")
     }
 }

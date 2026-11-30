@@ -24,8 +24,8 @@ import java.net.Socket
 
 /**
  * Real UDP over both native engines:
- * app -> Xray SOCKS5 UDP inbound -> Xray SOCKS5 outbound ->
- * sing-box SOCKS5 inbound -> TUIC/QUIC -> server-side UDP DNS responder.
+ * app -> Xray SOCKS5 UDP inbound -> Xray authenticated AEAD outbound ->
+ * sing-box AEAD inbound -> TUIC/QUIC -> server-side UDP DNS responder.
  *
  * Unlike an HTTP CONNECT probe, this exercises the failing browser UDP path.
  * The origin is an isolated loopback peer on the GitHub Actions runner.
@@ -131,7 +131,7 @@ class TuicUdpBridgeIntegrationTest {
         XrayEnvironment.initialize(context)
         val bridge = SingBoxBridge(context)
         try {
-            val config = JSONObject(XrayConfigBuilder.buildSocksBridge(bridge.start(profile.raw)))
+            val config = JSONObject(XrayConfigBuilder.buildEncryptedBridge(bridge.start(profile.raw), bridge.bridgePassword))
             val inbound = config.getJSONArray("inbounds").getJSONObject(0)
             inbound.put("protocol", "socks").put("listen", "127.0.0.1").put("port", port)
                 .put("settings", JSONObject().put("auth", "noauth").put("udp", true))
@@ -178,7 +178,7 @@ class TuicUdpBridgeIntegrationTest {
         var core: libv2ray.CoreController? = null
         try {
             val pinnedPort = first.start(profile.raw)
-            val cfg = JSONObject(XrayConfigBuilder.buildSocksBridge(pinnedPort))
+            val cfg = JSONObject(XrayConfigBuilder.buildEncryptedBridge(pinnedPort, first.bridgePassword))
             cfg.getJSONArray("inbounds").getJSONObject(0)
                 .put("protocol", "socks")
                 .put("listen", "127.0.0.1")
@@ -198,10 +198,10 @@ class TuicUdpBridgeIntegrationTest {
             assertTrue("Invalid worker PID", deadPid > 0)
             android.os.Process.killProcess(deadPid)
             first.stop() // Must retire old Go runtime before replacement.
-            val restored = SingBoxBridge(context)
+            val restored = SingBoxBridge(context, bridgePassword = first.bridgePassword)
             second = restored
             assertEquals("Xray's original SOCKS destination changed",
-                pinnedPort, restored.start(profile.raw, requestedSocksPort = pinnedPort))
+                pinnedPort, restored.start(profile.raw, requestedBridgePort = pinnedPort))
             assertTrue("Restart re-used the killed Android process",
                 deadPid != restored.workerPid)
             verifyUdpRoundTrip(xraySocksPort, 0x5202)

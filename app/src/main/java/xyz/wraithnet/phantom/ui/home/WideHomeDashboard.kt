@@ -11,6 +11,8 @@ import xyz.wraithnet.phantom.ui.theme.powerInteriorBrush
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -29,8 +31,10 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -51,6 +55,7 @@ import xyz.wraithnet.phantom.data.SubscriptionPingText
  * subscription group, two-column server rows and import/QR at the bottom.
  * The phone Home and existing ServersPage are never altered by this layout.
  */
+@OptIn(ExperimentalFoundationApi::class, androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 internal fun WideHomeDashboard(
     status: String,
@@ -58,6 +63,9 @@ internal fun WideHomeDashboard(
     download: Long,
     upload: Long,
     seconds: Long,
+    connectedSinceElapsed: Long = 0L,
+    activeServerName: String = "",
+    activeSelected: Pair<Subscription, ServerProfile>? = null,
     subscriptions: List<Subscription>,
     pinnedId: String?,
     favorites: Set<String>,
@@ -86,6 +94,7 @@ internal fun WideHomeDashboard(
     openExit: () -> Unit = {},
 ) {
     val tv = isTelevision()
+    val uiVisible = rememberUiVisible()
     val scheme = MaterialTheme.colorScheme
     // Wide TV uses two columns for a D-pad; touch tablets use a single
     // readable full-width list. Three/two columns on tablets were confusing.
@@ -93,7 +102,12 @@ internal fun WideHomeDashboard(
     val scroll = rememberLazyListState()
     val powerFocus = remember { FocusRequester() }
     val hostView = androidx.compose.ui.platform.LocalView.current
+    val inputMode = LocalInputModeManager.current
     var powerFocused by remember { mutableStateOf(false) }
+    var focusedServer by rememberSaveable { mutableStateOf<String?>(null) }
+    var focusedControl by rememberSaveable { mutableStateOf("select") }
+    var focusedRequester by remember { mutableStateOf<FocusRequester?>(null) }
+    val focusTargets = remember { mutableMapOf<String, FocusRequester>() }
     var selectedForJson by remember { mutableStateOf<ServerProfile?>(null) }
     val expansion = rememberSubscriptionExpansionStore()
     var showDetails by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
@@ -106,20 +120,63 @@ internal fun WideHomeDashboard(
     }
     // After returning from pairing or import restore a real remote focus target.
     LaunchedEffect(tv, focusEpoch, modalVisible) {
-        if (tv && !modalVisible) {
+        if (tv && !modalVisible && focusedServer == null) {
             // Cold Android TV startup and dialog dismissal can attach the
             // Compose focus target before the Activity window gains focus.
             // Keep trying until the power target actually owns DPAD_CENTER,
             // instead of stopping after a fixed 450 ms regardless of focus.
             repeat(36) {
                 withFrameNanos { }
+                if (focusedServer != null) return@LaunchedEffect
                 if (hostView.hasWindowFocus()) {
+                    // Import can leave the Android window in touch mode. A TV
+                    // remote target needs non-touch focus, not just View focus.
+                    inputMode.requestInputMode(InputMode.Keyboard)
                     hostView.requestFocus()
                     runCatching { powerFocus.requestFocus() }
                     withFrameNanos { }
                     if (powerFocused) return@LaunchedEffect
                 }
                 delay(125)
+            }
+        }
+    }
+    // Row membership changes when favorites move across a two-column boundary.
+    // Keep focus owned by subscription + server + action, never by row position.
+    LaunchedEffect(sortedGroups, modalVisible, focusEpoch, uiVisible) {
+        if (!tv || modalVisible || !uiVisible) return@LaunchedEffect
+        val target = focusedServer ?: return@LaunchedEffect
+        val control = focusedControl
+        val targetKey = "$target:$control"
+        inputMode.requestInputMode(InputMode.Keyboard)
+        var nextIndex = 1 // connection card
+        var targetIndex: Int? = null
+        for ((owner, profiles) in sortedGroups) {
+            nextIndex++ // subscription header
+            if (!expansion.isExpanded(owner.id, defaultExpanded = true)) continue
+            if (profiles.isNotEmpty()) nextIndex++ // divider
+            for (row in profiles.chunked(gridColumns)) {
+                if (row.any { owner.id + ":" + it.id == target }) targetIndex = nextIndex
+                nextIndex++
+            }
+        }
+        if (targetIndex == null) {
+            focusedServer = null
+            withFrameNanos { }
+            runCatching { powerFocus.requestFocus() }
+        } else {
+            if (scroll.layoutInfo.visibleItemsInfo.none { it.index == targetIndex }) scroll.scrollToItem(targetIndex)
+            repeat(3) {
+                withFrameNanos { }
+                if (focusedServer != target || focusedControl != control) return@LaunchedEffect
+                val requester = focusTargets[targetKey]
+                if (requester != null) {
+                    runCatching { requester.requestFocus() }
+                    // A row can be replaced during layout after this frame's
+                    // request. Only the attached target's actual focus counts.
+                    withFrameNanos { }
+                    if (focusTargets[targetKey] === requester && focusedRequester === requester) return@LaunchedEffect
+                }
             }
         }
     }
@@ -168,14 +225,12 @@ internal fun WideHomeDashboard(
                             .clip(CircleShape)
                             .background(powerInteriorBrush(center, middle, edge))
                             // Never drop D-pad focus during the VPN handshake.
-                            // An inactive click while starting is harmless; removing
-                            // focusability moves OK onto an unrelated TV control.
-                            .clickable(enabled = tv || !connecting) {
-                                if (!connecting) onToggle()
-                            }
+                            // OK cancels an in-progress start. Removing focusability
+                            // would move OK onto an unrelated TV control.
+                            .clickable { onToggle() }
                             .semantics {
                                 contentDescription = if (active) "Отключить VPN"
-                                    else if (connecting) "Подключение"
+                                    else if (connecting) "Отменить подключение"
                                     else "Подключить VPN"
                             },
                         contentAlignment = Alignment.Center
@@ -208,26 +263,26 @@ internal fun WideHomeDashboard(
                                 }, fontWeight = FontWeight.SemiBold, fontSize = 11.sp,
                                     maxLines = 1, color = scheme.onSurface)
                                 // Uptime appears ONLY in the power circle.
-                                if (active) Text(
-                                    String.format(java.util.Locale.ROOT, "%02d:%02d:%02d",
-                                        seconds / 3600, seconds / 60 % 60, seconds % 60),
-                                    fontSize = 11.sp, color = scheme.onSurface,
-                                    maxLines = 1)
+                                if (active) ConnectionTimer(connectedSinceElapsed, seconds,
+                                    fontSize = 11.sp, color = scheme.onSurface)
                             }
                         }
                     }
                     Column(Modifier.weight(1f)) {
+                        val shown = if (active || connecting) activeSelected else selected
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            selected?.second?.let {
+                            shown?.second?.let {
                                 Text(CountryFlags.flag(it), fontSize = 28.sp)
                                 Spacer(Modifier.width(9.dp))
                             }
-                            Text(selected?.second?.let(::displayServerName) ?: "Выбрать сервер",
+                            Text(shown?.second?.let(::displayServerName)
+                                ?: activeServerName.takeIf { (active || connecting) && it.isNotBlank() }
+                                ?: if (active || connecting) "Активное соединение" else "Выбрать сервер",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = if (tv) 3 else 1, overflow = TextOverflow.Ellipsis)
                         }
-                        Text(selected?.second?.let(::protocolLabel) ?: "Нет выбранного сервера",
+                        Text(rememberProtocolLabel(shown?.second),
                             color = scheme.onSurfaceVariant, fontSize = 12.sp,
                             maxLines = if (tv) 3 else 1, overflow = TextOverflow.Ellipsis)
                         Spacer(Modifier.height(7.dp))
@@ -401,7 +456,7 @@ internal fun WideHomeDashboard(
                     }
                 }
                 if (visible && owner.id !in probing) {
-                    LaunchedEffect(owner.id, owner.servers) { onProbe(owner) }
+                    LaunchedEffect(owner.id, owner.servers, uiVisible) { if (uiVisible) onProbe(owner) }
                 }
             }
             if (tv && visible && profiles.isNotEmpty()) item(key = "wide-group-divider:" + owner.id) {
@@ -414,7 +469,7 @@ internal fun WideHomeDashboard(
             }
             if (visible) {
                 profiles.chunked(gridColumns).forEachIndexed { index, pair ->
-                    item(key = if (tv) "wide-row:" + owner.id + ":" + index
+                    item(key = if (tv) "wide-row:" + owner.id + ":" + pair.joinToString("|") { it.id }
                         else "tablet-row:" + owner.id + ":" + pair.first().id) {
                         Column(if (tv) Modifier.fillMaxWidth() else Modifier.fillMaxWidth()
                             .testTag("tablet-subscription-row:" + owner.id + ":" + pair.first().id)
@@ -426,6 +481,18 @@ internal fun WideHomeDashboard(
                             horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                             pair.forEach { server ->
                                 val id = owner.id + ":" + server.id
+                                val selectFocus = remember(id) { FocusRequester() }
+                                val favoriteFocus = remember(id) { FocusRequester() }
+                                val detailsFocus = remember(id) { FocusRequester() }
+                                DisposableEffect(id, selectFocus, favoriteFocus, detailsFocus) {
+                                    val attached = mapOf("$id:select" to selectFocus,
+                                        "$id:favorite" to favoriteFocus, "$id:details" to detailsFocus)
+                                    focusTargets.putAll(attached)
+                                    onDispose { attached.forEach { (key, requester) ->
+                                        if (focusTargets[key] === requester) focusTargets.remove(key)
+                                        if (focusedRequester === requester) focusedRequester = null
+                                    } }
+                                }
                                 val active = selected?.first?.id == owner.id &&
                                     selected?.second?.id == server.id
                                 val shape = RoundedCornerShape(13.dp)
@@ -445,8 +512,18 @@ internal fun WideHomeDashboard(
                                         verticalAlignment = Alignment.CenterVertically) {
                                         Row(
                                             Modifier.weight(1f)
+                                                .testTag("server:$id")
+                                                .focusRequester(selectFocus)
+                                                .onFocusChanged {
+                                                    if (it.isFocused) {
+                                                        focusedServer = id; focusedControl = "select"; focusedRequester = selectFocus
+                                                    } else if (focusedRequester === selectFocus) focusedRequester = null
+                                                }
                                                 .tvFocusRing(shape)
-                                                .clickable { onSelect(owner, server) }
+                                                .combinedClickable(
+                                                    onClick = { onSelect(owner, server) },
+                                                    onLongClickLabel = "Показать сервер полностью",
+                                                    onLongClick = { selectedForJson = server })
                                                 .semantics {
                                                     contentDescription =
                                                         "Выбрать сервер " + displayServerName(server)
@@ -461,9 +538,9 @@ internal fun WideHomeDashboard(
                                                     fontSize = if (tv) 13.sp else 14.sp,
                                                     fontWeight = if (active) FontWeight.SemiBold
                                                         else FontWeight.Medium,
-                                                    maxLines = if (tv) 4 else 1,
+                                                    maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis)
-                                                Text(protocolLabel(server),
+                                                Text(rememberProtocolLabel(server),
                                                     fontSize = 10.sp,
                                                     maxLines = if (tv) 3 else 1,
                                                     overflow = TextOverflow.Ellipsis,
@@ -479,7 +556,13 @@ internal fun WideHomeDashboard(
                                                 fontSize = 12.sp, color = scheme.onSurfaceVariant)
                                         }
                                         IconButton(onClick = { onFavorite(id) },
-                                            modifier = Modifier.size(36.dp).tvFocusRing()) {
+                                            modifier = Modifier.size(36.dp).testTag("favorite:$id").focusRequester(favoriteFocus)
+                                                .onFocusChanged {
+                                                    if (it.isFocused) {
+                                                        focusedServer = id; focusedControl = "favorite"; focusedRequester = favoriteFocus
+                                                    } else if (focusedRequester === favoriteFocus) focusedRequester = null
+                                                }
+                                                .tvFocusRing()) {
                                             Icon(if (id in favorites) Icons.Default.Star
                                                 else Icons.Default.StarBorder,
                                                 if (id in favorites) "Убрать из избранного"
@@ -490,7 +573,13 @@ internal fun WideHomeDashboard(
                                         }
                                         if (tv) IconButton(
                                             onClick = { selectedForJson = server },
-                                            modifier = Modifier.size(35.dp).tvFocusRing()
+                                            modifier = Modifier.size(35.dp).focusRequester(detailsFocus)
+                                                .onFocusChanged {
+                                                    if (it.isFocused) {
+                                                        focusedServer = id; focusedControl = "details"; focusedRequester = detailsFocus
+                                                    } else if (focusedRequester === detailsFocus) focusedRequester = null
+                                                }
+                                                .tvFocusRing()
                                         ) {
                                             Icon(Icons.Default.Code,
                                                 "Открыть JSON конфигурации " + displayServerName(server),

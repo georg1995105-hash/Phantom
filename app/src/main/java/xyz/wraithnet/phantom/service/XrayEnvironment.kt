@@ -6,6 +6,7 @@ import libv2ray.Libv2ray
 import java.io.File
 import java.security.SecureRandom
 import java.util.Base64
+import xyz.wraithnet.phantom.BuildConfig
 
 /**
  * Xray initCoreEnv's key argument is a base64url-encoded 32-byte XUDP key,
@@ -20,21 +21,8 @@ object XrayEnvironment {
         synchronized(lock) {
             if (initialized) return
             val app = context.applicationContext
-            val assets = File(app.filesDir, "xray-assets").apply { mkdirs() }
-            for (name in listOf("geoip.dat", "geosite.dat")) {
-                val target = File(assets, name)
-                if (!target.exists() || target.length() < 1024) {
-                    val temp = File.createTempFile(name, ".tmp", assets)
-                    try {
-                        app.assets.open(name).use { input ->
-                            temp.outputStream().use { output -> input.copyTo(output) }
-                        }
-                        require(temp.renameTo(target)) { "Не удалось подготовить $name" }
-                    } finally {
-                        temp.delete()
-                    }
-                }
-            }
+            val assets = EmbeddedRoutingAssets.prepare(File(app.applicationInfo.sourceDir),
+                File(app.filesDir, "xray-assets"), BuildConfig.VERSION_CODE)
             Seq.setContext(app)
             Libv2ray.initCoreEnv(assets.absolutePath, if (probeOnly) newXudpKey() else getOrCreateXudpKey(app))
             initialized = true

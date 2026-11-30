@@ -1,14 +1,18 @@
 """Exercise both native VPN cores on x86 TV and the x86_64 16 KiB image."""
 import json
+import hashlib
+import io
 import os
 import re
 from pathlib import Path
 import shlex
+import secrets
 import subprocess
 from ci_verify_installed_native import install_apk, verify_native
 import sys
 import time
 import xml.etree.ElementTree as ET
+import zipfile
 
 PACKAGE = "xyz.wraithnet.phantom"
 CATEGORY = "android.intent.category.LEANBACK_LAUNCHER"
@@ -44,6 +48,50 @@ def screenshot(name):
     assert Path("tv-screens/" + name + ".png").stat().st_size > 2000
 
 
+def verify_tun_transfer():
+    """A second Android UID reaches an origin routable only behind the XHTTP peer."""
+    payload = secrets.token_bytes(1048576)
+    request = ("POST /VpnTransfer HTTP/1.1\r\nHost: 198.18.0.1:34301\r\n"
+               f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode() + payload
+    started = time.monotonic()
+    response = subprocess.run(
+        ["adb", "shell", "-T", "toybox", "nc", "-w", "5", "-W", "12", "198.18.0.1", "34301"],
+        input=request, capture_output=True, timeout=25)
+    headers, _, body = response.stdout.partition(b"\r\n\r\n")
+    assert (response.returncode == 0 and re.match(rb"HTTP/1\.[01] 200\b", headers) and
+            body == hashlib.sha256(payload).digest() * 32768), (
+        f"TV TUN transfer failed: code={response.returncode}, bytes={len(body)}")
+    print(f"TV signed APK: second UID transferred 1 MiB up/down through TUN and XHTTP in "
+          f"{time.monotonic() - started:.2f}s", flush=True)
+
+
+def verify_public_backup(expected_server_label):
+    """Inspect the actual public ZIP without storing or printing its private records."""
+    saved = [n.get("text", "") for n in nodes() if "Сохранено:" in n.get("text", "")]
+    names = re.findall(r"phantom-backup-[0-9]+\.zip", "\n".join(saved))
+    assert len(names) == 1, "TV did not name a completed public ZIP backup"
+    path = "/sdcard/Download/Phantom/" + names[0]
+    data = subprocess.check_output(["adb", "exec-out", "cat", path])
+    digest = hashlib.sha256(data).hexdigest()
+    assert adb("shell", "sha256sum", path).split()[0] == digest, "Public backup bytes changed while reading"
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        assert archive.testzip() is None, "Public backup failed ZIP CRC verification"
+        manifest = json.loads(archive.read("manifest.json"))
+        assert manifest.get("format") == "phantom-backup-archive" and manifest.get("version") == 1
+        assert manifest.get("backupVersion") == 2
+        count = manifest["count"]
+        assert isinstance(count, int) and count > 0, "Public backup omitted its subscriptions"
+        entries = ["manifest.json"] + [f"subscriptions/{index}.json" for index in range(count)]
+        assert archive.namelist() == entries, "Public backup has missing or unexpected records"
+        records = [json.loads(archive.read(name)) for name in entries[1:]]
+        servers = [server for record in records for server in record.get("servers", [])]
+        assert any(server.get("name") == expected_server_label for server in servers), (
+            "Public backup omitted the selected fixture server")
+    print(f"TV public ZIP backup: path={path}, bytes={len(data)}, subscriptions={count}, "
+          f"servers={len(servers)}, SHA256={digest}", flush=True)
+    return path, data, digest
+
+
 def is_focused(label):
     """One consistent UI snapshot avoids focus/text races during D-pad checks."""
     snapshot = nodes()
@@ -75,6 +123,138 @@ def remote_to(label, max_moves=24):
     focused = [(n.get("text", ""), n.get("content-desc", ""), n.get("bounds", ""))
                for n in snapshot if n.get("focused") == "true"]
     raise AssertionError("D-pad never focused " + label + "; focused=" + repr(focused[:8]))
+
+
+def verify_favorite_row_focus(component):
+    """Reorder a real four-server TV subscription using only remote controls."""
+    names = [f"F22-Focus-{index}" for index in range(1, 5)]
+    target = names[2]
+    evidence = Path(os.environ.get("PROOF_EVIDENCE_DIR", "modern-device-diagnostics")) / "tv-favorite-focus"
+    evidence.mkdir(parents=True, exist_ok=True)
+    expected_sha = hashlib.sha256(Path(APK).read_bytes()).hexdigest()
+    paths = adb("shell", "pm", "path", PACKAGE).splitlines()
+    assert len(paths) == 1 and paths[0].startswith("package:/") and paths[0].endswith("/base.apk")
+    installed_sha = adb("shell", "sha256sum", shlex.quote(paths[0].removeprefix("package:"))).split()[0]
+    assert installed_sha == expected_sha, "Favorite focus proof is not running the accepted APK"
+
+    # One ordinary share import creates ONE owner with four profiles. Do not
+    # populate private storage or give each profile its own subscription.
+    profile = "\n".join(
+        f"vless://00000000-0000-4000-8000-00000000000{index}@192.0.2.{index}:443"
+        f"?security=none&type=tcp#{name}" for index, name in enumerate(names, 1))
+    opened = adb("shell", shlex.join(["am", "start", "-W", "-a", "android.intent.action.SEND",
+                 "-t", "text/plain", "--es", "android.intent.extra.TEXT", profile,
+                 "-n", PACKAGE + "/.MainActivity"]))
+    assert "Status: ok" in opened, opened
+    wait_label("Выбрать сервер " + names[0])
+    adb("shell", "am", "force-stop", PACKAGE)
+    key("DPAD_UP")  # Leave touch mode before the ordinary cold TV launch.
+    launched = adb("shell", "am", "start", "-W", "-a", "android.intent.action.MAIN",
+                   "-c", CATEGORY, "-n", component)
+    assert "Status: ok" in launched, launched
+    wait_power_focus()
+    for _ in range(18):
+        if is_focused("Выбрать сервер " + names[0]):
+            break
+        snapshot = nodes()
+        destinations = [item for item in snapshot
+                        if item.get("content-desc") == "Выбрать сервер " + names[0]]
+        focused = [item for item in snapshot if item.get("focused") == "true"]
+        direction = "DPAD_DOWN"
+        if len(destinations) == 1 and len(focused) == 1:
+            left, top, right, bottom = map(int, re.findall(r"\d+", destinations[0].get("bounds", "")))
+            fl, ft, fr, fb = map(int, re.findall(r"\d+", focused[0].get("bounds", "")))
+            x, y = (fl + fr) / 2, (ft + fb) / 2
+            if y < top:
+                direction = "DPAD_DOWN"
+            elif y > bottom:
+                direction = "DPAD_UP"
+            elif x < left:
+                direction = "DPAD_RIGHT"
+            elif x > right:
+                direction = "DPAD_LEFT"
+        key(direction)
+    assert is_focused("Выбрать сервер " + names[0]), "Remote could not reach the imported fixture"
+    key("DPAD_CENTER")  # Select its owner so both fixture rows are fully visible.
+    assert is_focused("Выбрать сервер " + names[0]), "Selecting the fixture lost remote focus"
+    key("DPAD_DOWN")
+    assert is_focused("Выбрать сервер " + target), "DOWN did not reach the fixture's second row"
+    key("DPAD_RIGHT")
+
+    def rectangle(item):
+        result = list(map(int, re.findall(r"\d+", item.get("bounds", ""))))
+        assert len(result) == 4 and result[2] > result[0] and result[3] > result[1], item.attrib
+        return result
+
+    def center(item):
+        left, top, right, bottom = rectangle(item)
+        return (left + right) / 2, (top + bottom) / 2
+
+    def capture(stage, expected_order, favorite, action="favorite"):
+        failure = None
+        for _ in range(18):
+            snapshot = nodes()
+            try:
+                def unique(label, items=snapshot):
+                    found = [item for item in items if label in
+                             (item.get("text", ""), item.get("content-desc", ""))]
+                    assert len(found) == 1, f"{stage}: ambiguous or absent {label!r}"
+                    return found[0]
+
+                selectors = {name: unique("Выбрать сервер " + name) for name in names}
+                bounds = {name: rectangle(item) for name, item in selectors.items()}
+                order = sorted(names, key=lambda name: (bounds[name][1], bounds[name][0]))
+                assert order == expected_order, f"{stage}: wrong server order {order}"
+                first, second, third, fourth = [bounds[name] for name in expected_order]
+                assert abs(first[1] - second[1]) <= 2 and abs(third[1] - fourth[1]) <= 2
+                assert first[2] < second[0] and third[2] < fourth[0]
+                assert first[3] < third[1] and abs(first[0] - third[0]) <= 2
+                # Compose can flatten nonsemantic layout parents. Bind the
+                # otherwise ambiguous star to this unique selector AND JSON
+                # control using the actual same-card horizontal/vertical band.
+                details = unique("Открыть JSON конфигурации " + target)
+                left, top, right, bottom = bounds[target]
+                detail_left, detail_top, detail_right, detail_bottom = rectangle(details)
+                assert right < detail_left and top <= (detail_top + detail_bottom) / 2 <= bottom
+                stars = [item for item in snapshot if item.get("content-desc") ==
+                         ("Убрать из избранного" if favorite else "В избранное") and
+                         right <= center(item)[0] <= detail_left and top <= center(item)[1] <= bottom]
+                assert len(stars) == 1, f"{stage}: target server has no unique favorite control"
+                star = stars[0]
+                control = star if action == "favorite" else details
+                others = [selectors[target], details if action == "favorite" else star]
+                x, y = center(control)
+                def owns_control(item):
+                    left, top, right, bottom = rectangle(item)
+                    return (left <= x <= right and top <= y <= bottom and
+                            not any(left <= px <= right and top <= py <= bottom
+                                    for px, py in map(center, others)))
+                focused = [item for item in snapshot if item.get("focused") == "true" and owns_control(item)]
+                assert len(focused) == 1, f"{stage}: focus is not on {target}'s {action} control"
+                (evidence / f"{stage}.xml").write_text(ET.tostring(snapshot[0], encoding="unicode"))
+                screenshot("f22-" + stage)
+                return {"order": order, "server_bounds": bounds, "target": target,
+                        "favorite": favorite, "focused_action": action,
+                        "focused_bounds": rectangle(focused[0])}
+            except AssertionError as error:
+                failure = error
+                time.sleep(.15)
+        screenshot("99-tv-favorite-focus-" + stage)
+        raise AssertionError(f"TV favorite focus stage {stage} failed: {failure}") from failure
+
+    phases = {"before": capture("before", names, False)}
+    key("DPAD_CENTER")
+    phases["favorited"] = capture("favorited", [target, names[0], names[1], names[3]], True)
+    # No tap, focus request or navigation between these two real OK presses.
+    key("DPAD_CENTER")
+    phases["removed"] = capture("removed", names, False)
+    key("DPAD_RIGHT")
+    phases["next_right"] = capture("next-right", names, False, action="details")
+    receipt = {"schema": 1, "success": True, "installed_apk_sha256": installed_sha,
+               "fixture_profiles": names, "phases": phases}
+    (evidence / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    print("PHANTOM_TV_FAVORITE_FOCUS " + json.dumps(receipt), flush=True)
+
 
 def wait_contains(needle, attempts=24):
     for _ in range(attempts):
@@ -259,9 +439,10 @@ if not page_size_16k:
     adb("shell", "am", "force-stop", PACKAGE)
     print("Android TV receiver QR, manual subscription URL and no-camera scanner passed", flush=True)
 cases = json.loads(Path("app/src/androidTest/assets/peers.json").read_text())
-for index, (protocol, label) in enumerate((
-    ("hysteria2", "TVCheckXray"), ("tuic", "TVCheckTUIC")
-)):
+protocol_cases = [("hysteria2", "TVCheckXray"), ("tuic", "TVCheckTUIC")]
+if not page_size_16k:
+    protocol_cases.insert(0, ("VLESS-XHTTP", "TVCheckXHTTP"))
+for index, (protocol, label) in enumerate(protocol_cases):
     if index:
         assert "Success" in adb("shell", "pm", "clear", PACKAGE)
     adb("shell", "appops", "set", PACKAGE, "ACTIVATE_VPN", "allow")
@@ -296,6 +477,8 @@ for index, (protocol, label) in enumerate((
         wait_label("Подключено" if page_size_16k else "Отключить VPN")
     except AssertionError as ex:
         raise AssertionError(f"{device} {protocol} tunnel did not connect: {ex}") from ex
+    if protocol == "VLESS-XHTTP":
+        verify_tun_transfer()
     processes = [PACKAGE]
     if protocol == "tuic":
         worker_pid = adb("shell", "pidof", "-s", PACKAGE + ":singbox")
@@ -380,10 +563,17 @@ if not page_size_16k:
     remote_to("Подключение")
     key("DPAD_CENTER")
     wait_label("DNS")
+    # New controls live inside the existing section, and can be below the fold.
+    remote_to("Kill Switch")
+    wait_label("Kill Switch")
+    remote_to("Разрешить LAN подключения")
+    wait_label("Разрешить LAN подключения")
+    screenshot("02-connection-lan")
+    # Preserve the original TLS interaction; scroll to it with the remote first.
+    remote_to("Фрагментация TLS")
     wait_label("Фрагментация TLS")
     screenshot("02-connection")
     # Explicitly exercise the previously skipped TLS switch using OK, not tap.
-    remote_to("Фрагментация TLS")
     key("DPAD_CENTER")
     assert any(n.get("text") == "Применить параметры" for n in nodes()), (
         "OK did not enable TLS fragmentation")
@@ -459,6 +649,7 @@ if not page_size_16k:
     key("DPAD_CENTER")
     wait_contains("Сохранено:")
     screenshot("05-backup-saved")
+    public_backup_path, public_backup_bytes, public_backup_sha = verify_public_backup(label)
     tap("Восстановить из файла")
     wait_label("Восстановить резервную копию?")
     key("BACK")  # cancellation must preserve all existing profiles
@@ -472,4 +663,14 @@ if not page_size_16k:
     tap("Вкладка Главная")
     wait_label("Подключить VPN")
     screenshot("06-home-after-restore")
-    print("Android TV: D-pad TLS and TUIC toggles, backup export/restore, focus, VPN cores, DNS and Back passed")
+    verify_favorite_row_focus(component)
+    # This is a disposable emulator at the end of all TV acceptance scenarios.
+    # A copy under Android/data would disappear here and cannot count as backup.
+    assert adb("uninstall", PACKAGE) == "Success", "Could not finish disposable TV uninstall check"
+    surviving = subprocess.check_output(["adb", "exec-out", "cat", public_backup_path])
+    assert surviving == public_backup_bytes, "TV backup did not survive uninstall with identical bytes"
+    assert adb("shell", "sha256sum", public_backup_path).split()[0] == public_backup_sha
+    print(f"TV independent backup survived uninstall: path={public_backup_path}, SHA256={public_backup_sha}",
+          flush=True)
+    print("Android TV: D-pad TLS and TUIC toggles, public ZIP backup/restore/uninstall, focus, "
+          "VPN cores, TUN transfer, DNS and Back passed")

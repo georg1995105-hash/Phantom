@@ -3,11 +3,17 @@ package xyz.wraithnet.phantom.service
 import android.content.Context
 import android.net.VpnService
 import android.os.Build
+import android.os.SystemClock
+import android.util.Log
+import io.nekohasekai.libbox.CommandClient
+import io.nekohasekai.libbox.CommandClientHandler
+import io.nekohasekai.libbox.CommandClientOptions
 import io.nekohasekai.libbox.CommandServer
 import io.nekohasekai.libbox.CommandServerHandler
 import io.nekohasekai.libbox.ConnectionOwner
 import io.nekohasekai.libbox.InterfaceUpdateListener
 import io.nekohasekai.libbox.Libbox
+import io.nekohasekai.libbox.LogIterator
 import io.nekohasekai.libbox.OverrideOptions
 import io.nekohasekai.libbox.PlatformInterface
 import io.nekohasekai.libbox.SetupOptions
@@ -21,7 +27,7 @@ import xyz.wraithnet.phantom.data.SingBoxBridgeConfig
 
 /**
  * Runs ONLY in :singbox Android process, never in Xray VPN process.
- * Xray still owns the single Android TUN; a local SOCKS proxy bridges TCP/UDP.
+ * Xray still owns the single Android TUN; an authenticated local AEAD bridge forwards TCP/UDP.
  * JNI packages remain isolated at build time to prevent duplicate Dex classes.
  *
  * Never prints raw profiles: the share link includes authentication credentials.
@@ -31,13 +37,18 @@ internal class SingBoxNativeBackend(
     postToWorker: (() -> Unit) -> Boolean,
     private val protectSocket: ((Int) -> Boolean)?,
     private val dataDirectory: String,
+    private val onTransportFailure: (() -> Unit)? = null,
 ) {
-    constructor(vpn: VpnService, postToWorker: (() -> Unit) -> Boolean) :
-        this(vpn, postToWorker, vpn::protect, "singbox")
+    constructor(vpn: VpnService, postToWorker: (() -> Unit) -> Boolean,
+                onTransportFailure: (() -> Unit)? = null) :
+        this(vpn, postToWorker, vpn::protect, "singbox", onTransportFailure)
 
     @Volatile private var server: CommandServer? = null
+    @Volatile private var logOwner: Any? = null
+    private var logClient: CommandClient? = null
     val isRunning: Boolean get() = server != null
     private val networkEnvironment = SingBoxNetworkEnvironment(context, postToWorker)
+    private var pinnedDnsNetwork: android.net.Network? = null
 
     companion object {
         private val setupLock = Any()
@@ -112,7 +123,7 @@ internal class SingBoxNativeBackend(
                 "usePlatformBridge" -> false
                 "usePlatformShell" -> false
                 "usePlatformAutoRedirect" -> false
-                "localDNSTransport" -> null
+                "localDNSTransport" -> networkEnvironment.localDnsTransport(pinnedDnsNetwork)
                 "readWIFIState" -> null
                 else -> when (method.returnType) {
                     java.lang.Boolean.TYPE -> false
@@ -148,40 +159,117 @@ internal class SingBoxNativeBackend(
             }
         } as CommandServerHandler
 
+    /**
+     * Subscribe to native events only. CommandLog has no timer/status polling.
+     * Native PlatformWriter emits every level even with production `warn`;
+     * reject other levels before copying their message across JNI. Debug stays off.
+     * Raw messages are classified here and never leave this worker or enter a log.
+     */
+    private fun startTransportObserver() {
+        val callback = onTransportFailure ?: return
+        val owner = Any()
+        val policy = SingBoxTransportSignalPolicy()
+        logOwner = owner
+        val handler = Proxy.newProxyInstance(
+            CommandClientHandler::class.java.classLoader,
+            arrayOf(CommandClientHandler::class.java)
+        ) { proxy, method, args ->
+            if (method.declaringClass == Any::class.java) return@newProxyInstance when (method.name) {
+                "hashCode" -> System.identityHashCode(proxy)
+                "equals" -> proxy === args?.firstOrNull()
+                "toString" -> "PhantomTransportObserver"
+                else -> null
+            }
+            if (logOwner === owner && server != null) {
+                when (method.name) {
+                    "setDefaultLogLevel" -> {
+                        // This is the console level, not a filter on CommandLog.
+                        Log.i("PhantomTransport", "observer_ready")
+                    }
+                    "clearLogs" -> policy.resetHistory()
+                    "writeLogs" -> {
+                        val batch = args?.firstOrNull() as? LogIterator
+                        // SubscribeLog first replays its saved history with Reset=true.
+                        // A later reset also must not resurrect an old outage.
+                        if (batch != null && policy.beginLiveBatch()) {
+                            var remaining = 256
+                            while (logOwner === owner && batch.hasNext() && remaining-- > 0) {
+                                val entry = batch.next()
+                                val level = entry.level
+                                val now = SystemClock.elapsedRealtime()
+                                if (policy.mayConsume(level, now) && policy.consume(level, entry.message, now)) {
+                                    if (logOwner === owner && server != null) {
+                                        Log.i("PhantomTransport", "handshake_failure")
+                                        callback()
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    "disconnected" -> Log.w("PhantomTransport", "observer_disconnected")
+                }
+            }
+            null
+        } as CommandClientHandler
+        val client = Libbox.newCommandClient(handler, CommandClientOptions().apply {
+            addCommand(Libbox.CommandLog)
+        })
+        logClient = client
+        // The service instance and its configured log level must exist before
+        // GetDefaultLogLevel in the native client's asynchronous log stream.
+        client.connect()
+        Log.i("PhantomTransport", "observer_connected")
+    }
+
+    private fun stopTransportObserver() {
+        // Revoke callbacks before native Disconnect/Close can race a last batch.
+        logOwner = null
+        val previous = logClient
+        logClient = null
+        runCatching { previous?.disconnect() }
+    }
+
     fun start(
         raw: String,
         probePassword: String? = null,
         pinned: android.net.Network? = null,
-        requestedSocksPort: Int? = null,
+        requestedBridgePort: Int? = null,
+        bridgePassword: String? = null,
+        resolvedServerIp: String? = null,
     ): Int {
         check(server == null) { "sing-box уже запущен" }
         initialize(context, dataDirectory)
-        // Never announce a usable SOCKS listener with an empty physical network table.
+        // Never announce a usable AEAD listener with an empty physical network table.
         val available = networkEnvironment.getInterfaces()
         val hasNext = available.javaClass.methods.first {
             it.name.equals("hasNext", ignoreCase = true)
         }.invoke(available) as Boolean
         check(hasNext) { "Android не обнаружил физическую сеть для TUIC/AnyTLS" }
-        // Recovery reclaims the exact SOCKS port already held by Xray.
+        // Recovery reclaims the exact bridge port already held by Xray.
         // If it cannot be bound, fail closed instead of changing the route.
-        val port = if (requestedSocksPort == null) {
+        val port = if (requestedBridgePort == null) {
             ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
         } else {
-            require(requestedSocksPort in 1024..65535) { "Неверный порт восстановления sing-box" }
-            ServerSocket(requestedSocksPort, 1, InetAddress.getByName("127.0.0.1")).use {
+            require(requestedBridgePort in 1024..65535) { "Неверный порт восстановления sing-box" }
+            ServerSocket(requestedBridgePort, 1, InetAddress.getByName("127.0.0.1")).use {
                 it.localPort
             }
         }
-        val resolvedIp = networkEnvironment.resolveOutboundAddress(raw, pinned)
-        val config = SingBoxBridgeConfig.fromShareLink(raw, port, resolvedIp, probePassword,
-            autoDetectInterface = protectSocket != null)
+        pinnedDnsNetwork = pinned
+        val config = SingBoxBridgeConfig.fromShareLink(raw, port, probePassword = probePassword,
+            autoDetectInterface = protectSocket != null, bridgePassword = bridgePassword,
+            resolvedServerIp = resolvedServerIp)
         val current = CommandServer(callbacks(), platform())
         try {
             current.start()
             current.startOrReloadService(config, OverrideOptions())
             server = current
+            if (raw.trimStart().startsWith("tuic:", ignoreCase = true)) startTransportObserver()
             return port
         } catch (e: Exception) {
+            stopTransportObserver()
+            server = null
             runCatching { current.closeService() }
             runCatching { current.close() }
             networkEnvironment.close()
@@ -192,9 +280,40 @@ internal class SingBoxNativeBackend(
 
     fun stop() {
         val current = server ?: return
+        stopTransportObserver()
         server = null
         runCatching { current.closeService() }
         runCatching { current.close() }
         networkEnvironment.close()
+    }
+}
+
+/** Pinned libbox/sing-quic handshake signal, not a generic destination failure. */
+internal class SingBoxTransportSignalPolicy {
+    private var discardHistory = true
+    private var lastSignalAt: Long? = null
+
+    @Synchronized fun resetHistory() { discardHistory = true }
+    @Synchronized fun beginLiveBatch(): Boolean {
+        if (discardHistory) { discardHistory = false; return false }
+        return true
+    }
+
+    @Synchronized fun mayConsume(level: Int, now: Long): Boolean =
+        !discardHistory && level == ERROR_LEVEL && intervalElapsed(lastSignalAt, now)
+
+    @Synchronized fun consume(level: Int, message: String, now: Long): Boolean {
+        if (!mayConsume(level, now) || message.length > 4096 ||
+            !message.contains(" using outbound/tuic[proxy]: open connection: ") ||
+            message.contains("context canceled") || message.contains("operation was canceled")) return false
+        lastSignalAt = now
+        return true
+    }
+
+    companion object {
+        const val ERROR_LEVEL = 2 // sing-box c005f353 log/level.go; warn=3.
+        const val MIN_INTERVAL_MS = 60_000L
+        fun intervalElapsed(previous: Long?, now: Long): Boolean =
+            previous == null || now - previous >= MIN_INTERVAL_MS
     }
 }

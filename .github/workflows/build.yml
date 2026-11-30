@@ -61,18 +61,6 @@ jobs:
           echo "cdfef146218233a31a8b52c8b1016557730d3b63fc121d4c84cacea50e669155  app/libs/libv2ray.aar" | sha256sum -c -
           ls -lh app/libs/
 
-      - name: Download and isolate pinned sing-box libbox AAR
-        run: |
-          curl --retry 3 -fSL -o app/libs/libbox-original.aar \
-            https://github.com/singbox-android/libbox/releases/download/1.14.4/libbox.aar
-          echo "d2685924a657705beda44e94c6dc499e781df1ad20d65474e3591ec2f8b96465  app/libs/libbox-original.aar" | sha256sum -c -
-          echo 'lief==1.0.0 --hash=sha256:41ff868f5328fc8e5237a9e1f4718590e0ee9180c1422b3e4948b7116ba4517c' > "$RUNNER_TEMP/lief.txt"
-          python3 -m pip install --no-cache-dir --user --only-binary=:all: --no-deps --require-hashes -r "$RUNNER_TEMP/lief.txt"
-          python3 scripts/isolate_libbox_aar.py app/libs/libbox-original.aar app/libs/libbox-isolated.aar
-          rm app/libs/libbox-original.aar
-          unzip -l app/libs/libbox-isolated.aar | grep -E 'lib(box|sbjni).so' | head -4
-          ls -lh app/libs/
-
       - name: Download pinned Xray geo databases
         run: |
           mkdir -p app/src/main/assets
@@ -83,6 +71,27 @@ jobs:
           echo "304ac8a1cbcc8166e4f5a4f32955e4d0fb77a1bd713583e371b30ee27f3659d8  app/src/main/assets/geoip.dat" | sha256sum -c -
           echo "269f7740e328b592376ea99f2adb12f83d5bc17b024e584c8a7b3706ba5c789d  app/src/main/assets/geosite.dat" | sha256sum -c -
 
+      - name: Restore verified native build cache
+        id: libbox-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            app/libs/libbox-minimal.aar
+            app/build/generated/nativeAssets/native-provenance.json
+          key: libbox-minimal-linux-v1-${{ hashFiles('scripts/build_libbox_minimal.sh', 'scripts/isolate_libbox_aar.py') }}
+
+      - name: Build pinned minimal libbox and verify provenance
+        run: bash scripts/build_libbox_minimal.sh
+
+      - name: Save completed native build
+        if: steps.libbox-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            app/libs/libbox-minimal.aar
+            app/build/generated/nativeAssets/native-provenance.json
+          key: libbox-minimal-linux-v1-${{ hashFiles('scripts/build_libbox_minimal.sh', 'scripts/isolate_libbox_aar.py') }}
+
       - name: Verify release notes match APK version
         run: |
           VERSION=$(awk -F '"' '/versionName =/ { print $2; exit }' app/build.gradle.kts)
@@ -92,6 +101,7 @@ jobs:
       - name: Verify byte-exact delta generation and corruption fallback
         run: |
           python3 -m unittest discover -s scripts -p 'test_apk_delta.py' -v
+          python3 -m unittest discover -s scripts -p 'test_ci_prepare_ota_proof.py' -v
 
       - name: Build and test single universal APK
         run: |
@@ -99,7 +109,7 @@ jobs:
           chmod +x gradlew
           # One application package, one ABI-universal APK, no Beta variant.
           ./gradlew --no-daemon --max-workers=1 --stacktrace \
-            :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
+            :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin :app:lintRelease :app:assembleRelease
           test -s app/build/outputs/apk/release/app-release-unsigned.apk
 
       - name: Generate disposable CI signing key (no release secrets)
@@ -169,7 +179,7 @@ jobs:
             "$apk"
 
       - name: Prepare loopback protocol peers
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'full-device-ci') || contains(github.event.pull_request.labels.*.name, 'native-focus-ci')))
         run: |
           mkdir -p "$RUNNER_TEMP/peers"
           cd "$RUNNER_TEMP/peers"
@@ -179,9 +189,15 @@ jobs:
           echo '699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968  singbox.tgz' | sha256sum -c -
           unzip -q xray.zip xray
           tar -xf singbox.tgz --strip-components=1 sing-box-1.14.4-linux-amd64/sing-box
+          export PHANTOM_ENDPOINT_FIXTURE=1
+          export PHANTOM_ENDPOINT_FIXTURE_IPV6=1
+          bash "$GITHUB_WORKSPACE/scripts/ci_endpoint_fixture.sh" start
           python3 "$GITHUB_WORKSPACE/scripts/ci_protocol_peers.py" "$PWD/xray" "$PWD/sing-box" "$GITHUB_WORKSPACE/app/src/androidTest/assets/peers.json" > peers.log 2>&1 &
           for attempt in {1..15}; do
-            if curl -fsS http://127.0.0.1:34301/ready; then exit 0; fi
+            if curl -fsS http://127.0.0.1:34301/ready; then
+              python3 -c 'import json,sys; peers=json.load(open(sys.argv[1])); assert all(name in peers for name in ("tuic-fallback-v4", "tuic-fallback-v6"))' "$GITHUB_WORKSPACE/app/src/androidTest/assets/peers.json"
+              exit 0
+            fi
             sleep 1
           done
           cat peers.log
@@ -213,22 +229,56 @@ jobs:
           fi
 
       - name: Enable emulator hardware acceleration
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'full-device-ci') || contains(github.event.pull_request.labels.*.name, 'native-focus-ci')))
         run: |
           if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
+
+      - name: Exercise focused native cancellation, bridge security and data faults
+        if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'native-focus-ci') && !contains(github.event.pull_request.labels.*.name, 'full-device-ci')
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 35
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          avd-name: phantom-native-focus
+          disk-size: 6144M
+          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          disable-animations: true
+          script: bash scripts/ci_native_focus.sh
+
+      - name: Keep focused native test evidence
+        if: ${{ !cancelled() && contains(github.event.pull_request.labels.*.name, 'native-focus-ci') && !contains(github.event.pull_request.labels.*.name, 'full-device-ci') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-focus-evidence
+          path: |
+            app/build/reports/androidTests/
+            app/build/outputs/androidTest-results/
+            native-focus-evidence/
+            ${{ runner.temp }}/phantom-endpoint-fixture/dns.log
+          retention-days: 7
+          if-no-files-found: warn
 
       - name: Run dual Go runtime JNI smoke test on Android
         id: android_native
         if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))
         continue-on-error: true
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        env:
+          # The build job is contents/actions read-only. Use the repository
+          # token for the release metadata GET, never for public APK downloads.
+          PHANTOM_OTA_METADATA_TOKEN: ${{ github.token }}
         with:
           api-level: 35
           # Pixel Launcher from google_apis displayed its ANR over the clipboard test.
           target: default
           arch: x86_64
           profile: pixel_6
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back imagefile:${{ runner.temp }}/phantom-subscription.png
+          # Real signed baseline/delta fixtures share the disposable data disk
+          # with the native instrumentation app and in-place upgrade scenario.
+          disk-size: 6144M
+          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back imagefile:${{ runner.temp }}/phantom-subscription.png
           pre-emulator-launch-script: bash scripts/ci_qr_camera.sh
           disable-animations: true
           script: |
@@ -245,7 +295,7 @@ jobs:
           arch: x86_64
           profile: pixel_c
           avd-name: phantom-landscape-tablet
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back imagefile:${{ runner.temp }}/phantom-subscription.png
+          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back imagefile:${{ runner.temp }}/phantom-subscription.png
           pre-emulator-launch-script: bash scripts/ci_qr_camera.sh
           disable-animations: true
           script: python3 scripts/ci_tablet.py
@@ -278,7 +328,7 @@ jobs:
           profile: tv_1080p
           avd-name: phantom-tv
           disk-size: 3072M
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
           disable-animations: true
           script: python3 scripts/ci_tv.py
 
@@ -296,9 +346,13 @@ jobs:
           avd-name: phantom-16k
           disk-size: 3072M
           # The 16 KiB Google APIs image had LMK deaths with the default guest RAM.
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -memory 4096
+          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -memory 4096
           disable-animations: true
           script: python3 scripts/ci_tv.py --16k
+
+      - name: Stop disposable endpoint DNS fixture
+        if: always()
+        run: bash scripts/ci_endpoint_fixture.sh stop
 
       - name: Enforce successful device tests
         if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))
@@ -330,6 +384,26 @@ jobs:
           path: theme-screens/
           retention-days: 7
 
+      - name: Upload actual APK delta measurements
+        if: ${{ !cancelled() && hashFiles('ota-evidence/*') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: android-ota-artifact-proof
+          path: ota-evidence/
+          retention-days: 7
+
+      - name: Keep full Android instrumentation results
+        if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'full-device-ci')) }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: android-full-instrumentation-results
+          path: |
+            app/build/reports/androidTests/
+            app/build/outputs/androidTest-results/
+            full-native-evidence/
+          retention-days: 7
+          if-no-files-found: warn
+
       - name: Upload actual Android TV screenshots
         if: ${{ !cancelled() && hashFiles('tv-screens/*.png') != '' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -339,7 +413,7 @@ jobs:
           retention-days: 7
 
       - name: Upload upgrade screenshots
-        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && hashFiles('upgrade-screens/*.png') != '' }}
+        if: ${{ !cancelled() && hashFiles('upgrade-screens/*.png') != '' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: upgrade-screens

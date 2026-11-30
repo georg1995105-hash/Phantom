@@ -12,6 +12,7 @@ import android.os.Process
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import xyz.wraithnet.phantom.BuildConfig
 
 /**
  * A started AND bound Android service in the dedicated :singbox process.
@@ -35,21 +36,35 @@ class SingBoxWorkerService : VpnService() {
     // release an orphan if the controlling process never comes back.
     private val orphanCleanup = Runnable {
         if (!destroyed && !boundClient) {
-            val orphan = activeSessionId
-            if (orphan != null) submit {
-                if (!boundClient && activeSessionId == orphan) {
-                    retireProcess("управляющий процесс не переподключился")
-                }
-            }
+            // Never queue retirement behind the native operation whose owner
+            // disappeared. Main remains responsive even if Go startup hangs.
+            retireProcess("управляющий процесс не переподключился")
         }
     }
     @Volatile private var destroyed = false
     @Volatile private var activeSessionId: String? = null
+    @Volatile private var activeRecipient: Messenger? = null
     @Volatile private var lastStopReason = "не запускался"
-    private val backend by lazy { SingBoxNativeBackend(this, ::submit) }
+    private val backend by lazy { SingBoxNativeBackend(this, ::submit, ::transportFailure) }
+
+    private fun transportFailure() {
+        val id = activeSessionId ?: return
+        val recipient = activeRecipient ?: return
+        if (destroyed) return
+        // Only ownership and the event kind cross Binder, never native messages,
+        // destinations, credentials, or the contents of a failed user request.
+        runCatching { recipient.send(Message.obtain(null, MSG_TRANSPORT_FAILURE, 0, Process.myPid()).apply {
+            data = Bundle().apply { putString(KEY_SESSION, id) }
+        }) }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val id = intent?.getStringExtra(KEY_SESSION)
+        if (intent?.action == ACTION_RELEASE && !id.isNullOrBlank()) {
+            releaseSession(id)
+            if (leaseStartIds.isEmpty() && activeSessionId == null) stopSelfResult(startId)
+            return START_NOT_STICKY
+        }
         if (intent?.action != ACTION_LEASE || id.isNullOrBlank()) {
             stopSelfResult(startId)
             return START_NOT_STICKY
@@ -83,19 +98,32 @@ class SingBoxWorkerService : VpnService() {
      * No reusable Go state crosses a session boundary.
      */
     private fun retireProcess(reason: String) {
+        destroyed = true
         lastStopReason = reason
         activeSessionId = null
+        activeRecipient = null
         leaseStartIds.clear()
         Process.killProcess(Process.myPid())
+    }
+
+    /** Main-thread lease cancellation must not queue behind blocked native startup. */
+    private fun releaseSession(id: String) {
+        val owned = activeSessionId == id || (activeSessionId == null && leaseStartIds.containsKey(id))
+        leaseStartIds.remove(id)
+        if (owned) retireProcess("сеанс завершён")
     }
 
     private val messenger = Messenger(object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(message: Message) {
             when (message.what) {
                 MSG_START -> {
-                    val raw = message.data.getString(KEY_PROFILE).orEmpty()
+                    val profileRef = message.data.getString(KEY_PROFILE_REF).orEmpty()
                     val id = message.data.getString(KEY_SESSION).orEmpty()
-                    val requestedSocksPort = message.data.getInt(KEY_SOCKS_PORT, 0).takeIf { it != 0 }
+                    val requestedBridgePort = message.data.getInt(KEY_BRIDGE_PORT, 0).takeIf { it != 0 }
+                    val bridgePassword = message.data.getString(KEY_BRIDGE_PASSWORD).orEmpty()
+                    val resolvedServerIp = message.data.getString(KEY_RESOLVED_SERVER_IP)
+                    val testDelay = if (BuildConfig.DEBUG)
+                        message.data.getLong(KEY_TEST_START_DELAY_MS).coerceIn(0L, 60_000L) else 0L
                     val recipient = message.replyTo
                     if (!submit {
                         try {
@@ -106,8 +134,15 @@ class SingBoxWorkerService : VpnService() {
                             check(activeSessionId == null) {
                                 "Предыдущий сеанс sing-box ещё завершается"
                             }
-                            val port = backend.start(raw, requestedSocksPort = requestedSocksPort)
+                            require(bridgePassword.isNotBlank()) { "Нет ключа локального моста" }
+                            // Publish ownership BEFORE JNI; STOP remains able to end a stuck start.
                             activeSessionId = id
+                            activeRecipient = recipient
+                            val raw = VpnProfileSnapshotStore.read(this@SingBoxWorkerService, profileRef)
+                            runCatching { recipient?.send(Message.obtain(null, MSG_STARTING, 0, Process.myPid())) }
+                            if (testDelay > 0) Thread.sleep(testDelay)
+                            val port = backend.start(raw, requestedBridgePort = requestedBridgePort,
+                                bridgePassword = bridgePassword, resolvedServerIp = resolvedServerIp)
                             lastStopReason = "запущен"
                             if (destroyed) {
                                 fail(recipient, "Android закрывает процесс sing-box")
@@ -153,16 +188,8 @@ class SingBoxWorkerService : VpnService() {
                     val id = message.data.getString(KEY_SESSION)
                     val recipient = message.replyTo
                     if (!id.isNullOrBlank()) {
-                        if (!submit {
-                            // A late STOP for an older session must not kill a
-                            // newer one; only the owner may retire this worker.
-                            if (id == activeSessionId || leaseStartIds.containsKey(id)) {
-                                runCatching { recipient?.send(Message.obtain(null, MSG_STOPPED)) }
-                                retireProcess("сеанс завершён")
-                            } else {
-                                runCatching { recipient?.send(Message.obtain(null, MSG_STOPPED)) }
-                            }
-                        }) fail(recipient, "Процесс sing-box уже закрывается")
+                        runCatching { recipient?.send(Message.obtain(null, MSG_STOPPED)) }
+                        releaseSession(id)
                     }
                 }
                 MSG_PING -> {
@@ -209,6 +236,7 @@ class SingBoxWorkerService : VpnService() {
 
     override fun onDestroy() {
         destroyed = true
+        activeRecipient = null
         mainHandler.removeCallbacks(orphanCleanup)
         // The worker may have been destroyed while JNI still owns live Go
         // callbacks. Never call native closeService() on Android's main thread.
@@ -223,6 +251,7 @@ class SingBoxWorkerService : VpnService() {
 
     companion object {
         const val ACTION_LEASE = "xyz.wraithnet.phantom.SINGBOX_LEASE"
+        const val ACTION_RELEASE = "xyz.wraithnet.phantom.SINGBOX_RELEASE"
         const val MSG_START = 1
         const val MSG_STOP = 2
         const val MSG_STARTED = 3
@@ -230,8 +259,13 @@ class SingBoxWorkerService : VpnService() {
         const val MSG_PING = 5
         const val MSG_PONG = 6
         const val MSG_STOPPED = 7
-        const val KEY_PROFILE = "profile"
-        const val KEY_SOCKS_PORT = "socks_port"
+        const val MSG_STARTING = 8
+        const val MSG_TRANSPORT_FAILURE = 9
+        const val KEY_PROFILE_REF = "profile_ref"
+        const val KEY_BRIDGE_PORT = "bridge_port"
+        const val KEY_BRIDGE_PASSWORD = "bridge_password"
+        const val KEY_RESOLVED_SERVER_IP = "resolved_server_ip"
+        const val KEY_TEST_START_DELAY_MS = "test_start_delay_ms"
         const val KEY_SESSION = "session"
         const val KEY_ERROR = "error"
         const val KEY_STOP_REASON = "stop_reason"

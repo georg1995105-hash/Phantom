@@ -4,6 +4,20 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Build in the unsigned cloud job. The signer never executes this task and no
+// signing key is available to the native compiler. Provenance ships in assets.
+val prepareLibbox by tasks.registering(Exec::class) {
+    workingDir(rootProject.projectDir)
+    commandLine("bash", "scripts/build_libbox_minimal.sh")
+    inputs.files(rootProject.file("scripts/build_libbox_minimal.sh"),
+        rootProject.file("scripts/isolate_libbox_aar.py"))
+    // The script validates both recipe and AAR SHA on every invocation. Do not
+    // declare these externally restored cache files as Gradle-generated output:
+    // stale-output cleanup otherwise removes them before the first task run,
+    // causing a second native build after the workflow already verified it.
+}
+tasks.named("preBuild").configure { dependsOn(prepareLibbox) }
+
 android {
     namespace = "xyz.wraithnet.phantom"
     compileSdk = 35
@@ -12,8 +26,8 @@ android {
         applicationId = "xyz.wraithnet.phantom"
         minSdk = 26
         targetSdk = 35
-        versionCode = 74
-        versionName = "0.3.47"
+        versionCode = 76
+        versionName = "0.3.49"
         // Must track the pinned AndroidLibXrayLite release in build.yml.
         buildConfigField("String", "XRAY_CORE_VERSION", "\"26.11.9\"")
 
@@ -54,6 +68,7 @@ android {
         compose = true
         buildConfig = true
     }
+    sourceSets.getByName("main").assets.srcDir(layout.buildDirectory.dir("generated/nativeAssets"))
     packaging {
         // Universal download APK: preserve identical ELF bytes; Android extracts
         // compressed JNI libraries during install. Acceptance is gated by
@@ -70,7 +85,8 @@ android {
 
 dependencies {
     // Xray core (libv2ray.aar downloaded by CI)
-    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
+    implementation(files("libs/libv2ray.aar"))
+    implementation(files("libs/libbox-minimal.aar").builtBy(prepareLibbox))
 
     implementation("com.squareup.okhttp3:okhttp:4.12.1")
     implementation("com.squareup.okhttp3:okhttp-dnsoverhttps:4.12.1")
@@ -95,6 +111,7 @@ dependencies {
     androidTestImplementation("androidx.work:work-testing:2.12.0")
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
     debugImplementation("androidx.compose.ui:ui-tooling")

@@ -33,10 +33,17 @@ object LatencyProbe {
         context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
             .getInt("ping_timeout_seconds", 4).coerceIn(2, 12) * 1000
 
-    fun configure(context: Context, seconds: Int) {
+    fun configure(context: Context, seconds: Int, autoTuic: Boolean? = null) {
         require(seconds in 2..12)
-        context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE).edit()
-            .putInt("ping_timeout_seconds", seconds).apply()
+        val preferences = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
+        val oldSeconds = preferences.getInt("ping_timeout_seconds", 4)
+        val oldAuto = preferences.getBoolean(AUTO_TUIC_PING, false)
+        val editor = preferences.edit().putInt("ping_timeout_seconds", seconds)
+        autoTuic?.let { editor.putBoolean(AUTO_TUIC_PING, it) }
+        if (!editor.commit()) {
+            preferences.edit().putInt("ping_timeout_seconds", oldSeconds).putBoolean(AUTO_TUIC_PING, oldAuto).commit()
+            error("Не удалось сохранить параметры пинга")
+        }
     }
 
     internal suspend fun measureTcp(context: Context, server: ServerProfile): Long? {

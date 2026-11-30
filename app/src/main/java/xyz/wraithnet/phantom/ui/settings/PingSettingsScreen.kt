@@ -11,6 +11,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import xyz.wraithnet.phantom.ui.home.tvFocusRing
 import xyz.wraithnet.phantom.ui.home.isTelevision
@@ -24,18 +29,21 @@ import xyz.wraithnet.phantom.data.LatencyProbe
 @Composable
 fun PingSettingsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
-    var timeout by remember { mutableFloatStateOf(LatencyProbe.timeoutMs(context) / 1000f) }
-    var autoTuic by remember { mutableStateOf(LatencyProbe.autoTuicEnabled(context)) }
+    var timeout by rememberSaveable { mutableFloatStateOf(LatencyProbe.timeoutMs(context) / 1000f) }
+    var autoTuic by rememberSaveable { mutableStateOf(LatencyProbe.autoTuicEnabled(context)) }
     val tv = isTelevision()
-    val tvScroll = if (tv) Modifier.verticalScroll(rememberScrollState()) else Modifier
-    BackHandler { onBack() }
+    val tvScroll = Modifier.verticalScroll(rememberScrollState())
+    val scope = rememberCoroutineScope()
+    var saving by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf<String?>(null) }
+    BackHandler { if (!saving) onBack() }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             Row(Modifier.statusBarsPadding().fillMaxWidth().padding(8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onBack, modifier = Modifier.tvFocusRing()) { Icon(Icons.Default.ArrowBack, "Назад") }
+                IconButton(onClick = onBack, enabled = !saving, modifier = Modifier.tvFocusRing()) { Icon(Icons.Default.ArrowBack, "Назад") }
                 Text("Пинг серверов", style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold)
             }
@@ -48,7 +56,7 @@ fun PingSettingsScreen(onBack: () -> Unit) {
             Text("Проверка пинга", fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
             Text(
-                "Для XHTTP, VLESS, Hysteria2 и остальных прежних протоколов используется TCP-пинг входа. TUIC проверяется через отдельное QUIC-соединение и доступен по кнопке «Пинг».",
+                "Пинг помогает сравнить задержку серверов. У TUIC выполняется отдельная проверка соединения по кнопке «Пинг».",
                 fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             HorizontalDivider()
@@ -63,7 +71,7 @@ fun PingSettingsScreen(onBack: () -> Unit) {
             ) {
                 Column(Modifier.weight(1f)) {
                     Text("Автоматический пинг TUIC", fontWeight = FontWeight.SemiBold)
-                    Text("Дополнительный процесс sing-box с QUIC. По умолчанию отключён для стабильности соединения; вручную доступен в списке серверов.",
+                    Text("Дополнительные сетевые запросы при просмотре серверов. По умолчанию выключено; ручная проверка остаётся доступной.",
                         fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 val onTouchChange: (Boolean) -> Unit = { checked -> autoTuic = checked }
@@ -92,16 +100,29 @@ fun PingSettingsScreen(onBack: () -> Unit) {
                 Slider(value = timeout, onValueChange = { timeout = it },
                     valueRange = 2f..12f, steps = 9)
             }
-            if (!tv) Spacer(Modifier.weight(1f))
+            message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            Spacer(Modifier.height(8.dp))
             Button(
                 onClick = {
-                    LatencyProbe.configure(context, timeout.toInt())
-                    LatencyProbe.setAutoTuicEnabled(context, autoTuic)
-                    onBack()
+                    if (!saving) {
+                        saving = true
+                        val savedTimeout = timeout.toInt()
+                        val savedAuto = autoTuic
+                        scope.launch {
+                            try {
+                                withContext(Dispatchers.IO) { LatencyProbe.configure(context, savedTimeout, savedAuto) }
+                                android.widget.Toast.makeText(context, "Параметры пинга сохранены", android.widget.Toast.LENGTH_SHORT).show()
+                                onBack()
+                            } catch (cancel: CancellationException) { throw cancel }
+                            catch (error: Exception) { message = error.message ?: "Не удалось сохранить параметры" }
+                            finally { saving = false }
+                        }
+                    }
                 },
+                enabled = !saving,
                 modifier = if (tv) Modifier.fillMaxWidth().heightIn(min = 50.dp)
                     .tvFocusRing() else Modifier.fillMaxWidth()
-            ) { Text("Сохранить") }
+            ) { Text(if (saving) "Сохранение…" else "Сохранить") }
         }
     }
 }

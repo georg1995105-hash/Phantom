@@ -22,7 +22,7 @@ internal object PhysicalHandoverPolicy {
         !requested -> Decision.IGNORE
         currentRoute == null -> if (running && previousRoute != null) Decision.NETWORK_LOST
             else Decision.IGNORE
-        currentRoute == previousRoute -> Decision.IGNORE
+        currentRoute == previousRoute && running -> Decision.IGNORE
         running -> Decision.PRESERVE_TUN
         else -> Decision.BOOTSTRAP
     }

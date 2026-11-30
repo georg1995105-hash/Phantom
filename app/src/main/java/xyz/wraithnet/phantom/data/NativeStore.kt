@@ -78,7 +78,7 @@ internal class NativeStore(context: Context,
         if (body == null) builder.get() else builder
             .header("Origin", "https://go.veor.pro").header("X-Phantom-CSRF", csrf)
             .post(body.toString().toRequestBody("application/json".toMediaType()))
-        http.newCall(builder.build()).execute().use { response ->
+        http.newCall(builder.build()).readCancellable { response ->
             val text = response.body?.let { PhantomHttp.readUtf8Limited(it.byteStream(), 512 * 1024) }.orEmpty()
             val result = runCatching { JSONObject(text) }.getOrNull()
             if (!response.isSuccessful) {
@@ -120,7 +120,7 @@ internal class NativeStore(context: Context,
             codes.put(aid, code); root.put("recovery", codes)
         }
     }
-    suspend fun catalog(): JSONObject = operation.withLock {
+    suspend fun catalog(): JSONObject = withContext(Dispatchers.IO) { operation.withLock {
         var data = bootstrap()
         val codes = vault.read().optJSONObject("recovery")
         val present = data.getJSONArray("cards").objects().map { it.getString("access_id") }.toSet()
@@ -135,8 +135,8 @@ internal class NativeStore(context: Context,
         }
         if (recovered) data = bootstrap()
         data
-    }
-    override suspend fun renewal(source: String): JSONObject = operation.withLock {
+    } }
+    override suspend fun renewal(source: String): JSONObject = withContext(Dispatchers.IO) { operation.withLock {
         val bearer = SubscriptionDevicesApi.shortUuid(source)
             ?: throw IOException("Эта подписка не поддерживает продление в Phantom.")
         bootstrap()
@@ -152,19 +152,19 @@ internal class NativeStore(context: Context,
         val result = request("/native/renewal", JSONObject().put("recovery_code",code), bearer)
         if (result.optBoolean("recovery_code_accepted")) saveRecovery(result.getString("access_id"),code)
         result
-    }
-    override suspend fun recover(code: String): JSONObject = operation.withLock {
+    } }
+    override suspend fun recover(code: String): JSONObject = withContext(Dispatchers.IO) { operation.withLock {
         withContext(Dispatchers.IO) { vault.prepareRecovery() }
         bootstrap()
         val normalized = code.lowercase().replace("-", "").replace(" ", "").trim()
         val card = request("/recover", JSONObject().put("code", normalized))
         saveRecovery(card.getString("access_id"), normalized)
         card
-    }
+    } }
     /** Persist the immutable UUID/body before the first request, including uncertain outcomes. */
     override suspend fun checkout(
         plan: JSONObject, duration: JSONObject, aid: String?, renew: Boolean,
-    ): JSONObject = operation.withLock {
+    ): JSONObject = withContext(Dispatchers.IO) { operation.withLock {
         if (pending() != null) throw IOException("Сначала завершите сохранённый счёт.")
         require(!renew || aid != null) { "Не удалось определить подписку для продления." }
         bootstrap()
@@ -187,15 +187,15 @@ internal class NativeStore(context: Context,
         if (aid != null) draft.put("access_id", aid)
         updateVault { it.put("draft", draft) }
         submitCheckout(draft)
-    }
+    } }
 
-    override suspend fun resumeCheckout(): JSONObject? = operation.withLock {
+    override suspend fun resumeCheckout(): JSONObject? = withContext(Dispatchers.IO) { operation.withLock {
         val draft = pending() ?: return@withLock null
         bootstrap()
         submitCheckout(draft)
-    }
+    } }
 
-    override suspend fun dismissCheckout(requestId: String) = operation.withLock {
+    override suspend fun dismissCheckout(requestId: String) = withContext(Dispatchers.IO) { operation.withLock {
         val saved = vault.read()
         val draft = saved.optJSONObject("draft") ?: return@withLock
         check(draft.optString("request_id") == requestId) { "Счёт изменился. Проверьте его статус." }
@@ -218,10 +218,10 @@ internal class NativeStore(context: Context,
             root.remove("pending_intent")
         }
         Unit
-    }
+    } }
 
     /** A browser left open can still pay a dismissed invoice. Keep it until YooKassa settles it. */
-    suspend fun syncDismissedCheckouts() = syncing.withLock {
+    suspend fun syncDismissedCheckouts() = withContext(Dispatchers.IO) { syncing.withLock {
         val ids = vault.read().optJSONObject("dismissed_intents")?.keys()?.asSequence()?.toList().orEmpty()
         if (ids.isEmpty()) return@withLock
         catalog()
@@ -235,7 +235,7 @@ internal class NativeStore(context: Context,
             }
             if (terminal) updateVault { root -> root.optJSONObject("dismissed_intents")?.remove(iid) }
         }
-    }
+    } }
 
     private suspend fun submitCheckout(draft: JSONObject): JSONObject {
         try {
@@ -252,7 +252,7 @@ internal class NativeStore(context: Context,
         }
     }
     suspend fun state(iid: String): JSONObject = request("/intents/${UUID.fromString(iid)}")
-    override suspend fun sync(): JSONObject = syncing.withLock {
+    override suspend fun sync(): JSONObject = withContext(Dispatchers.IO) { syncing.withLock {
         val data = catalog()
         var importFailed = false
         val iid = vault.read().optString("pending_intent").takeIf { it.isNotBlank() }
@@ -281,7 +281,7 @@ internal class NativeStore(context: Context,
         }
         data.put("subscription_import_pending", importFailed)
         data
-    }
+    } }
     private suspend fun importActive(subscription: JSONObject): Boolean = try {
         deliver(subscription)
     } catch (cancel: kotlinx.coroutines.CancellationException) {
@@ -306,11 +306,7 @@ internal class NativeStore(context: Context,
         val downloaded = SubscriptionFetcher.download(app, existing?.source ?: source, store.deviceId())
         val parsed = SubscriptionParser.parse(downloaded.body, downloaded.title)
         require(parsed.servers.isNotEmpty())
-        val saved = parsed.copy(source = source, updateIntervalSeconds = downloaded.updateIntervalSeconds ?: 3600L,
-            uploadBytes = downloaded.uploadBytes, downloadBytes = downloaded.downloadBytes,
-            totalBytes = downloaded.totalBytes, expiresAt = downloaded.expiresAt,
-            announcement = downloaded.announcement, supportUrl = downloaded.supportUrl,
-            webPageUrl = downloaded.webPageUrl, accountTitle = downloaded.accountTitle)
+        val saved = SubscriptionMutations.downloaded(parsed, downloaded, source, existing)
         val result = store.update { current ->
             if (existing != null) SubscriptionMutations.replaceDownloaded(current, existing, saved, strict = true)
             else {

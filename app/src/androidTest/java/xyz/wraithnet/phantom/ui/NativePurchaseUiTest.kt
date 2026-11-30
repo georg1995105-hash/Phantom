@@ -3,6 +3,7 @@ package xyz.wraithnet.phantom.ui
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.os.Looper
 
 import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.result.ActivityResultRegistry
@@ -15,6 +16,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.*
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.core.app.ActivityOptionsCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -24,6 +26,8 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.json.JSONObject
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import xyz.wraithnet.phantom.data.PurchaseClient
 import xyz.wraithnet.phantom.data.RenewalUnavailable
 import xyz.wraithnet.phantom.ui.home.NativePurchaseScreen
@@ -46,6 +50,7 @@ class NativePurchaseUiTest {
         var draft: JSONObject? = null
         var checkoutUrl: String? = null
         var syncs = 0
+        var pendingReadGate: CountDownLatch? = null
         val catalog = JSONObject("""{"sales_enabled":true,"payment_available":true,"cards":[],"plans":[{"id":27,"name":"Проверочный тариф","devices":8,"traffic_gb":987,"durations":[{"days":45,"amount":"349.00"}]}]}""")
         override suspend fun sync(): JSONObject {
             syncs++
@@ -81,7 +86,13 @@ class NativePurchaseUiTest {
             draft = null
             catalog.remove("payment")
         }
-        override fun pending() = draft
+        override fun pending(): JSONObject? {
+            pendingReadGate?.let { gate ->
+                check(Looper.myLooper() != Looper.getMainLooper()) { "Pending invoice read blocked Main" }
+                check(gate.await(15, TimeUnit.SECONDS)) { "Pending invoice fixture was not released" }
+            }
+            return draft
+        }
         override fun recoveryCode(access: String?) = ""
     }
     @Test fun sberPayRedirectRoutesOnlyTheBankDeepLink() {
@@ -114,9 +125,10 @@ class NativePurchaseUiTest {
                 MaterialTheme { NativePurchaseScreen(back = {}, client = store) }
             }
         }
-        compose.onNodeWithText("45 дней · 349 ₽").performScrollTo().performClick()
+        compose.awaitVisible(hasText("45 дней · 349 ₽") and isEnabled()).performScrollTo().performClick()
         compose.onNode(isToggleable()).performScrollTo().performClick()
         compose.onNodeWithText("Оплатить · 349 ₽").performScrollTo().performClick()
+        compose.waitUntil(5_000) { browser.launched.size == 1 }
         compose.runOnIdle {
             val intent = browser.launched.single()
             assertEquals(Intent.ACTION_VIEW, intent.action)
@@ -131,7 +143,8 @@ class NativePurchaseUiTest {
         }
         compose.waitUntil(5_000) { store.syncs > readsBeforeReturn }
         compose.onNodeWithText("Подписка добавлена. Можно подключаться к VPN.").assertDoesNotExist()
-        compose.onNodeWithText("Продолжить оплату").performScrollTo().performClick()
+        compose.awaitVisible(hasText("Продолжить оплату") and isEnabled()).performScrollTo().performClick()
+        compose.waitUntil(5_000) { browser.launched.size == 2 }
         compose.runOnIdle {
             assertEquals(listOf(store.checkoutUrl, store.checkoutUrl), browser.launched.map { it.dataString })
             assertEquals(1, store.purchases)
@@ -144,18 +157,20 @@ class NativePurchaseUiTest {
         compose.setContent { MaterialTheme { NativePurchaseScreen({},store) } }
         compose.waitUntil(5000) { compose.onAllNodesWithText("Проверочный тариф").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Устройств: 8 · 987 ГБ / месяц").assertExists()
-        compose.onNodeWithText("45 дней · 349 ₽").performScrollTo().performClick()
+        compose.awaitVisible(hasText("45 дней · 349 ₽") and isEnabled()).performScrollTo().performClick()
         compose.onNodeWithText("Оплатить · 349 ₽").performScrollTo().assertIsNotEnabled()
         compose.onNode(isToggleable()).performScrollTo().performClick()
         compose.onNodeWithText("Оплатить · 349 ₽").performScrollTo().assertIsEnabled().performClick()
         compose.waitUntil(5000) { store.purchases == 1 }
-        compose.onNodeWithText("Продолжить оплату").assertExists()
+        compose.awaitVisible(hasText("Продолжить оплату")).assertExists()
         compose.onNodeWithText("Пароль").assertDoesNotExist()
         compose.onNodeWithText("Электронная почта").assertDoesNotExist()
         compose.onNodeWithText("Подписка добавлена. Можно подключаться к VPN.").assertDoesNotExist()
     }
     @Test fun purchaseEntryOpensBothCardsWithTheirTermsAlreadyVisible() {
+        val pendingRead = CountDownLatch(1)
         val store = Store().apply {
+            pendingReadGate = pendingRead
             expectedPlan = 16
             expectedAmount = "650.00"
             catalog.getJSONArray("plans").put(JSONObject(
@@ -172,6 +187,15 @@ class NativePurchaseUiTest {
         compose.onNodeWithText("Подключённые устройства").assertIsDisplayed()
         compose.onNodeWithText("Семейный").assertDoesNotExist()
         compose.onNodeWithText("Купить подписку Phantom").performClick()
+        try {
+            // Compose idleness does not await Keystore/disk work on IO. Hold
+            // that read deliberately, require responsive loading, then wait
+            // for the same ready UI a user can interact with. No plan click
+            // is allowed just to expose the already-expanded term cards.
+            compose.awaitVisible(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate))
+            compose.onNodeWithText("45 дней · 349 ₽").assertDoesNotExist()
+        } finally { pendingRead.countDown() }
+        compose.awaitVisible(hasText("45 дней · 349 ₽") and isEnabled())
         compose.onNodeWithText("45 дней · 349 ₽").assertExists()
         compose.onNodeWithText("Одна подписка для всей семьи").assertExists()
         compose.onNodeWithText("30 дней · 250 ₽").assertExists()
@@ -190,12 +214,12 @@ class NativePurchaseUiTest {
                 .put("payment_url", "https://yookassa.ru/checkout/fixture"))
         }
         compose.setContent { MaterialTheme { NativePurchaseScreen({}, store) } }
-        compose.onNodeWithText("Убрать счёт").performScrollTo().performClick()
+        compose.awaitVisible(hasText("Убрать счёт") and isEnabled()).performScrollTo().performClick()
         compose.onNodeWithText("Оставить").performClick()
         compose.runOnIdle { assertEquals(0, store.dismissals) }
         compose.onNodeWithText("Убрать счёт").performScrollTo().performClick()
         compose.onNode(hasAnyAncestor(isDialog()) and hasText("Убрать счёт")).performClick()
-        compose.onNodeWithText("Счёт убран.").assertIsDisplayed()
+        compose.awaitVisible(hasText("Счёт убран.")).assertIsDisplayed()
         compose.onNodeWithText("Продолжить оплату").assertDoesNotExist()
         compose.runOnIdle { assertEquals(1, store.dismissals) }
     }
@@ -221,7 +245,7 @@ class NativePurchaseUiTest {
         compose.onNodeWithText("Подписка клиента").assertExists()
         compose.onNodeWithText("Купить подписку Phantom").assertDoesNotExist()
         compose.waitUntil(5000) { eligible.grantedSource == source }
-        compose.onNodeWithText("45 дней · 349 ₽").performScrollTo().performClick()
+        compose.awaitVisible(hasText("45 дней · 349 ₽") and isEnabled()).performScrollTo().performClick()
         compose.onNode(isToggleable()).performScrollTo().performClick()
         compose.onNodeWithText("Оплатить · 349 ₽").performScrollTo().assertIsEnabled().performClick()
         compose.waitUntil(5000) { eligible.purchases == 1 }
@@ -232,7 +256,7 @@ class NativePurchaseUiTest {
         compose.setContent { MaterialTheme { NativePurchaseScreen({},store) } }
         compose.onNodeWithText("Восстановить покупку").performScrollTo().performClick()
         compose.onNodeWithText("Код восстановления").performTextInput("a".repeat(64))
-        compose.onNodeWithText("Восстановить").performClick()
+        compose.awaitVisible(hasText("Восстановить") and isEnabled()).performClick()
         compose.waitUntil(5000) { store.recovered }
         compose.runOnIdle { assertEquals(0,store.purchases) }
     }
@@ -247,9 +271,9 @@ class NativePurchaseUiTest {
                 renewTitle = "Подписка для продления",
             )
         } }
-        compose.onNodeWithText("Новая подписка · 90 дней · 400 ₽").assertExists()
+        compose.awaitVisible(hasText("Новая подписка · 90 дней · 400 ₽")).assertExists()
         compose.onNodeWithText("Оплатить · 349 ₽").assertDoesNotExist()
-        compose.onNodeWithText("Продолжить оплату").performScrollTo().assertIsEnabled().performClick()
+        compose.awaitVisible(hasText("Продолжить оплату") and isEnabled()).performScrollTo().assertIsEnabled().performClick()
         compose.waitUntil(5000) { store.resumes == 1 }
         compose.runOnIdle {
             assertNull(store.grantedSource)

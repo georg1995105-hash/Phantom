@@ -11,9 +11,11 @@ PHDELTA1:
 """
 import argparse
 import hashlib
+import json
 import os
 import struct
 import tempfile
+import time
 import zipfile
 
 MAGIC = b"PHDELTA1"
@@ -90,7 +92,8 @@ def operations(base_path, target_path):
     return result
 
 
-def make_patch(base, target, output, max_ratio=0.80):
+def make_patch(base, target, output, max_ratio=0.80, metrics_output=None):
+    started = time.monotonic()
     old_length, new_length = os.path.getsize(base), os.path.getsize(target)
     if not (1024 <= old_length < 250 * 1024 * 1024 and
             1024 <= new_length < 250 * 1024 * 1024):
@@ -121,7 +124,9 @@ def make_patch(base, target, output, max_ratio=0.80):
                             raise ValueError("target APK truncated")
                         dst.write(chunk)
                         remaining -= len(chunk)
-        verify_patch(base, temp, target)
+        generated_at = time.monotonic()
+        metrics = {}
+        verify_patch(base, temp, target, metrics=metrics)
         os.replace(temp, output)
     finally:
         if os.path.exists(temp):
@@ -129,10 +134,22 @@ def make_patch(base, target, output, max_ratio=0.80):
     print(f"Delta verified: {os.path.getsize(output)} of {new_length} bytes "
           f"({100 * os.path.getsize(output) / new_length:.1f}%), "
           f"{len(ops)} operations")
+    metrics.update(environment="host Python, not Android", base_bytes=old_length,
+                   target_bytes=new_length, delta_bytes=os.path.getsize(output),
+                   literal_bytes=literal_bytes, copied_bytes=new_length-literal_bytes,
+                   generation_seconds=generated_at-started,
+                   total_seconds=time.monotonic()-started,
+                   target_sha256=sha256_file(target).hex(),
+                   delta_sha256=sha256_file(output).hex())
+    print("Delta host timings: " + json.dumps(metrics, sort_keys=True))
+    if metrics_output is not None:
+        with open(metrics_output, "w", encoding="utf-8") as result:
+            json.dump(metrics, result, indent=2, sort_keys=True)
+            result.write("\n")
     return True
 
 
-def verify_patch(base, patch, target):
+def verify_patch(base, patch, target, metrics=None):
     old_length = os.path.getsize(base)
     new_length = os.path.getsize(target)
     with open(base, "rb") as old, open(patch, "rb") as source:
@@ -142,8 +159,10 @@ def verify_patch(base, patch, target):
             ">QQ32s32sI", source.read(84))
         if length != old_length or output_size != new_length or count > MAX_OPS:
             raise ValueError("invalid delta header")
+        hashing_started = time.monotonic()
         if sha256_file(base) != old_hash or sha256_file(target) != new_hash:
             raise ValueError("delta source or target hash mismatch")
+        reconstruction_started = time.monotonic()
         with tempfile.TemporaryFile() as dest:
             actual_hash = hashlib.sha256()
             remaining_output = output_size
@@ -177,6 +196,9 @@ def verify_patch(base, patch, target):
                 raise ValueError("delta does not match expected exact length")
             if actual_hash.digest() != new_hash:
                 raise ValueError("reconstructed APK digest differs")
+        if metrics is not None:
+            metrics.update(source_and_target_hash_seconds=reconstruction_started-hashing_started,
+                           reconstruction_with_hash_seconds=time.monotonic()-reconstruction_started)
     return True
 
 
@@ -186,5 +208,6 @@ if __name__ == "__main__":
     parser.add_argument("--target", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--max-ratio", type=float, default=0.80)
+    parser.add_argument("--metrics-output", help="Optional host timing/byte evidence JSON (not Android timings)")
     args = parser.parse_args()
-    make_patch(args.base, args.target, args.output, args.max_ratio)
+    make_patch(args.base, args.target, args.output, args.max_ratio, args.metrics_output)

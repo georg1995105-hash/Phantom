@@ -25,6 +25,9 @@ internal object ConnectivityProbePlan {
     private const val CLOUDFLARE = "https://cp.cloudflare.com/generate_204"
     private const val EXAMPLE = "https://example.com/"
 
+    /** One candidate gets two independent hosts, with at most seven seconds of HTTP work. */
+    fun forEndpointCandidate(xrayConfig: String): List<Step> = forConfig(xrayConfig).take(2)
+
     fun forConfig(xrayConfig: String): List<Step> {
         val root = JSONObject(xrayConfig)
         val hasObserver = root.optJSONObject("burstObservatory") != null ||

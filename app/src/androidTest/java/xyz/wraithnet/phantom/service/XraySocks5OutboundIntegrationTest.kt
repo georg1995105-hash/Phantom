@@ -24,6 +24,7 @@ class XraySocks5OutboundIntegrationTest {
     @Test fun currentXraySocksOutboundConnectsThroughRealNativeCore() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         XrayEnvironment.initialize(context)
+        val bridgeSecret = "fixture-session-secret"
 
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { listener ->
             listener.soTimeout = 10000
@@ -45,11 +46,16 @@ class XraySocks5OutboundIntegrationTest {
                             }
                             return data
                         }
-                        // SOCKS5 greeting and noauth reply.
+                        // SOCKS5 session authentication, using the pinned Xray schema.
                         val header = read(2)
                         require(header[0] == 5.toByte())
-                        read(header[1].toInt() and 255)
-                        output.write(byteArrayOf(5, 0))
+                        require(read(header[1].toInt() and 255).contains(2.toByte()))
+                        output.write(byteArrayOf(5, 2))
+                        output.flush()
+                        require(read(1)[0] == 1.toByte())
+                        require(read(read(1)[0].toInt() and 255).toString(Charsets.UTF_8) == "phantom")
+                        require(read(read(1)[0].toInt() and 255).toString(Charsets.UTF_8) == bridgeSecret)
+                        output.write(byteArrayOf(1, 0))
                         output.flush()
                         val req = read(4)
                         require(req[0] == 5.toByte() && req[1] == 1.toByte())
@@ -80,7 +86,7 @@ class XraySocks5OutboundIntegrationTest {
                 }
             }.apply { isDaemon = true; start() }
 
-            val config = JSONObject(XrayConfigBuilder.buildSocksBridge(listener.localPort))
+            val config = JSONObject(XrayConfigBuilder.buildSocksBridge(listener.localPort, bridgeSecret))
             // measureOutboundDelay tests the outgoing transport only, no fake TUN fd.
             config.put("inbounds", JSONArray())
             val result = Libv2ray.measureOutboundDelay(

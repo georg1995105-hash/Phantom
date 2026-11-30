@@ -7,9 +7,10 @@ import org.json.JSONObject
 import java.util.UUID
 
 class SubscriptionStore(context: Context) {
+    private val recoveryDirectory = java.io.File(context.noBackupFilesDir, "subscription-recovery")
     private val prefs = context.getSharedPreferences("phantom_data", Context.MODE_PRIVATE)
 
-    private val cipher = SubscriptionCipher()
+    private val cipher = SubscriptionCipher(context)
 
     companion object {
         // The UI and WorkManager run in the app process. A shared process-wide lock
@@ -19,16 +20,22 @@ class SubscriptionStore(context: Context) {
         private const val PREVIOUS = "subscriptions_previous"
     }
 
+    private fun commitValues(values: Map<String, String?>, message: String) =
+        DurablePreferences.write(prefs, values, message)
+
     fun deviceId(): String = synchronized(lock) {
         prefs.getString("device_id", null) ?: UUID.randomUUID().toString().also {
-            check(prefs.edit().putString("device_id", it).commit()) {
-                "Не удалось сохранить ID устройства"
-            }
+            commitValues(mapOf("device_id" to it), "Не удалось сохранить ID устройства")
         }
     }
 
     private fun decode(json: String): List<Subscription> {
-        val array = JSONArray(cipher.decrypt(json))
+        val plain = cipher.decrypt(json)
+        // Stored legacy collections may be larger than today's import budget.
+        // Bound recursive structure without silently dropping those records.
+        JsonInputBudget.validate(plain, maxChars = plain.length, maxStringChars = plain.length,
+            maxValues = Int.MAX_VALUE)
+        val array = JSONArray(plain)
         return buildList {
             for (i in 0 until array.length()) add(fromJson(array.getJSONObject(i)))
         }
@@ -36,65 +43,107 @@ class SubscriptionStore(context: Context) {
 
     /** Do not silently turn malformed saved subscriptions into an empty list. */
     private fun readLocked(): List<Subscription> {
-        val current = prefs.getString(CURRENT, null) ?: return emptyList()
-        return try {
-            val decoded = decode(current)
-            if (!SubscriptionCipher.isEncrypted(current)) {
-                // Commit both snapshots together: never keep the legacy private links in plaintext.
-                val editor = prefs.edit().putString(CURRENT,cipher.encrypt(current))
-                prefs.getString(PREVIOUS,null)?.let { previous ->
-                    if (!SubscriptionCipher.isEncrypted(previous))
-                        editor.putString(PREVIOUS,cipher.encrypt(previous))
+        val current = prefs.getString(CURRENT, null)
+        val previous = prefs.getString(PREVIOUS, null)
+        if (current == null && previous == null) return emptyList()
+        val decoded = current?.let { runCatching { decode(it) } }
+        if (decoded?.isSuccess == true) {
+            val active = requireNotNull(current)
+            if (!SubscriptionCipher.isEncrypted(active)) {
+                val values = mutableMapOf(CURRENT to cipher.encrypt(active))
+                // Preserve an unreadable older snapshot verbatim. It must never
+                // prevent protecting a valid current snapshot.
+                if (previous != null && !SubscriptionCipher.isEncrypted(previous) &&
+                    runCatching { decode(previous) }.isSuccess) {
+                    values[PREVIOUS] = cipher.encrypt(previous)
                 }
-                check(editor.commit()) { "Не удалось защитить сохранённые подписки" }
+                commitValues(values, "Не удалось защитить сохранённые подписки")
             }
-            decoded
-        } catch (failure: Exception) {
-            val previous = prefs.getString(PREVIOUS, null)
-            if (previous != null) {
-                val recovered = runCatching { decode(previous) }.getOrNull()
-                if (recovered != null) {
-                    check(prefs.edit().putString(CURRENT, cipher.encrypt(cipher.decrypt(previous))).commit()) {
-                        "Не удалось восстановить предыдущие подписки"
-                    }
-                    return recovered
-                }
-            }
-            throw IllegalStateException(
-                "Хранилище подписок повреждено. Данные не удалены; требуется восстановление",
-                failure
-            )
+            return decoded.getOrThrow()
         }
+        val recovered = previous?.let { runCatching { decode(it) } }
+        if (recovered?.isSuccess == true) {
+            val fallback = requireNotNull(previous)
+            val protected = if (SubscriptionCipher.isEncrypted(fallback)) fallback
+                else cipher.encrypt(fallback)
+            commitValues(mapOf(CURRENT to protected), "Не удалось восстановить предыдущие подписки")
+            return recovered.getOrThrow()
+        }
+        throw IllegalStateException(
+            "Хранилище подписок повреждено или ключ временно недоступен. Данные не удалены; повторите чтение или восстановите внешнюю копию",
+            decoded?.exceptionOrNull() ?: recovered?.exceptionOrNull()
+        )
     }
 
     fun read(): List<Subscription> = synchronized(lock) { readLocked() }
 
-    /** Use the same serializer and recovery path as the live subscription list. */
     internal fun backupSnapshot(): Pair<String, String?> = synchronized(lock) {
         JSONArray(readLocked().map(::toJson)).toString() to prefs.getString("device_id", null)
     }
 
-    /** Serialize against UI/Worker writes; restore all stored data on a failed settings commit. */
-    internal fun restoreBackup(incoming: JSONArray, deviceId: String?,
-        saveSettings: () -> Unit): List<Subscription> = synchronized(lock) {
-        val current = readLocked()
-        val oldJson = prefs.getString(CURRENT, null)
-        val oldPrevious = prefs.getString(PREVIOUS, null)
-        val oldDevice = prefs.getString("device_id", null)
-        val merged = PhantomBackup.merge(JSONArray(current.map(::toJson)), incoming)
-        val decoded = decode(merged.toString())
-        val editor = prefs.edit().putString(CURRENT, cipher.encrypt(merged.toString()))
-        if (oldJson != null) editor.putString(PREVIOUS, cipher.encrypt(cipher.decrypt(oldJson)))
-        deviceId?.let { editor.putString("device_id", it) }
+    internal fun backupRecords(): Pair<List<Subscription>, String?> = synchronized(lock) {
+        readLocked() to prefs.getString("device_id", null)
+    }
+
+    internal fun backupJson(item: Subscription): JSONObject = toJson(item)
+
+    /** Original bytes are kept before the explicitly chosen unreadable-store recovery. */
+    private fun quarantine(values: Map<String, String?>) {
+        check(recoveryDirectory.isDirectory || recoveryDirectory.mkdirs()) {
+            "Не удалось сохранить исходные данные для восстановления"
+        }
+        val target = java.io.File(recoveryDirectory, "${System.currentTimeMillis()}-${UUID.randomUUID()}.json")
+        val atomic = android.util.AtomicFile(target)
+        val output = atomic.startWrite()
         try {
-            check(editor.commit()) { "Не удалось сохранить подписки" }
+            val raw = JSONObject().apply {
+                values.forEach { (key, value) -> put(key, value ?: JSONObject.NULL) }
+            }.toString().toByteArray(Charsets.UTF_8)
+            output.write(raw)
+            atomic.finishWrite(output)
+            check(target.length() == raw.size.toLong()) { "Не удалось проверить сохранение исходных данных" }
+        } catch (failure: Exception) {
+            atomic.failWrite(output)
+            throw failure
+        }
+    }
+
+    /** Roll back reported settings/write failures; recovery never deletes existing keys. */
+    internal fun restoreBackup(incoming: JSONArray, deviceId: String?,
+        recoverUnreadableStore: Boolean = false,
+        exportSettings: JSONObject = JSONObject(),
+        saveSettings: () -> Unit): List<Subscription> = synchronized(lock) {
+        val before = mapOf(CURRENT to prefs.getString(CURRENT, null),
+            PREVIOUS to prefs.getString(PREVIOUS, null), "device_id" to prefs.getString("device_id", null))
+        var unreadable = false
+        val current = try { readLocked() } catch (failure: IllegalStateException) {
+            if (!recoverUnreadableStore) throw failure
+            unreadable = true
+            emptyList()
+        }
+        val merged = PhantomBackup.merge(JSONArray(current.map(::toJson)), incoming)
+        PhantomBackupArchive.requireExportable(merged, exportSettings, deviceId ?: before["device_id"])
+        val decoded = decode(merged.toString())
+        // Preserve the exact old bytes before the user-selected recovery creates
+        // a separate key. No existing alias is deleted or reset.
+        if (unreadable) quarantine(before)
+        val encrypted = if (unreadable) cipher.encryptForRecovery(merged.toString())
+            else cipher.encrypt(merged.toString())
+        check(decode(encrypted) == decoded) { "Не удалось проверить восстановленную копию" }
+        val values = mutableMapOf<String, String?>(CURRENT to encrypted)
+        if (!unreadable && before[CURRENT] != null) {
+            values[PREVIOUS] = cipher.encrypt(JSONArray(current.map(::toJson)).toString())
+        } else if (unreadable) {
+            // Both originals remain in the durable private quarantine.
+            values[PREVIOUS] = encrypted
+        }
+        deviceId?.let { values["device_id"] = it }
+        try {
+            commitValues(values, "Не удалось сохранить подписки")
             saveSettings()
         } catch (failure: Exception) {
-            val rollback = prefs.edit()
-            for ((key, value) in listOf(CURRENT to oldJson, PREVIOUS to oldPrevious, "device_id" to oldDevice)) {
-                if (value == null) rollback.remove(key) else rollback.putString(key, value)
-            }
-            if (!rollback.commit()) failure.addSuppressed(IllegalStateException("Не удалось откатить подписки"))
+            runCatching { commitValues(before, "Не удалось откатить подписки") }
+                .exceptionOrNull()?.let(failure::addSuppressed)
             throw failure
         }
         decoded
@@ -108,28 +157,28 @@ class SubscriptionStore(context: Context) {
         return { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
     }
 
-    private fun writeLocked(items: List<Subscription>) {
+    private fun writeLocked(items: List<Subscription>, previous: List<Subscription>) {
         val json = JSONArray(items.map(::toJson)).toString()
         val old = prefs.getString(CURRENT, null)
         if (old != null && runCatching { cipher.decrypt(old) == json }.getOrDefault(false)) return
-        // Check validity before a backup can overwrite the last good snapshot.
-        val editor = prefs.edit().putString(CURRENT, cipher.encrypt(json))
+        CollectionBudget.requireMutation(previous, items, Utf8Size.of(json),
+            old?.let { Utf8Size.of(cipher.decrypt(it)) } ?: 0L)
+        val values = mutableMapOf<String, String?>(CURRENT to cipher.encrypt(json))
         if (old != null && runCatching { decode(old) }.isSuccess) {
-            editor.putString(PREVIOUS, cipher.encrypt(cipher.decrypt(old)))
+            values[PREVIOUS] = if (SubscriptionCipher.isEncrypted(old)) old else cipher.encrypt(old)
         }
-        check(editor.commit()) { "Не удалось сохранить подписки" }
+        commitValues(values, "Не удалось сохранить подписки")
     }
 
     fun write(items: List<Subscription>) = synchronized(lock) {
-        readLocked() // Fail closed on unrecoverable corruption, never erase keys.
-        writeLocked(items)
+        writeLocked(items, readLocked())
     }
 
-    /** Atomic UI/Worker mutation; always transform the newest saved snapshot. */
     fun update(transform: (List<Subscription>) -> List<Subscription>): List<Subscription> =
         synchronized(lock) {
-            val updated = transform(readLocked())
-            writeLocked(updated)
+            val current = readLocked()
+            val updated = transform(current)
+            writeLocked(updated, current)
             updated
         }
 

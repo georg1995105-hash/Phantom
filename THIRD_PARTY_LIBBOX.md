@@ -1,14 +1,25 @@
-# sing-box / libbox third-party integration
+# Native libbox provenance
 
-This project integrates the third-party [sing-box Android library](https://github.com/singbox-android/libbox) at version 1.14.4 for TUIC v5 and AnyTLS transports. The upstream release artifact is retrieved from its public GitHub Releases page, verified against the published SHA-256 and repackaged reproducibly at build time to avoid conflicts with the independent AndroidLibXrayLite gomobile runtime.
+Phantom builds sing-box **1.14.4** from upstream commit
+`c005f35300ce76427dc285481ec5695f5b179cd2` in `SagerNet/sing-box`.
 
-Upstream: https://github.com/singbox-android/libbox
-Library version: 1.14.4
-Upstream archive: https://github.com/singbox-android/libbox/releases/download/1.14.4/libbox.aar
-Upstream SHA-256: d2685924a657705beda44e94c6dc499e781df1ad20d65474e3591ec2f8b96465
+**License: GNU General Public License version 3** —
+https://github.com/SagerNet/sing-box/blob/c005f35300ce76427dc285481ec5695f5b179cd2/LICENSE
+The corresponding source and upstream notices remain required for distribution;
+this integration document does not grant a separate license to Phantom code.
 
-**License: GNU General Public License version 3** — https://github.com/singbox-android/libbox/blob/main/LICENSE
+The reproducible recipe is `scripts/build_libbox_minimal.sh`:
 
-Distributing an application that combines GPL-3.0 components can impose obligations on the corresponding source code and distribution. A public repository alone does not necessarily satisfy all of those obligations. The app owner must verify license compliance before distributing a build containing the library. This document does not grant an independent license to the Phantom application code.
+- Go 1.26.10 Linux amd64, SHA-256 `ccfe7ae822d2c2f41f4fe7c956199967a4dac22d0ee0d2b2bfdb440aab3b20c5`.
+- SagerNet/gomobile commit `9f03b8f25789099c5c8abef4a02085da783ba923` (v0.1.13).
+- Android NDK `28.0.13004108`, Android API 26; four ABI targets.
+- Build tags: `with_quic,with_utls,badlinkname,tfogo_checklinkname0`.
+- No optional gVisor, WireGuard, Naive, Clash API, USBIP, OpenVPN, OpenConnect or Tailscale. Phantom uses Xray for Android TUN and libbox for the existing TUIC/AnyTLS bridge and latency probes. QUIC, TLS, Shadowsocks AEAD TCP/UDP, SOCKS, HTTP inbound and CommandServer remain available. The internal loopback bridge uses a per-session AEAD key for both TCP and UDP.
+- `-trimpath`, stripped debug data, empty Go build ID, fixed archive timestamps and sorted ZIP entries.
+- Upstream licenses remain those in the pinned source. This recipe does not modify the protocol registry or upstream source code.
 
-The runtime namespace and JNI library name are modified mechanically in CI. The upstream implementation of sing-box is otherwise not modified. Source code, build instructions and attribution are available via the upstream repository.
+Both AndroidLibXrayLite and gomobile otherwise define `go.Seq` and JNI runtime exports. `scripts/isolate_libbox_aar.py` preserves the existing `sb` namespace isolation, verifies JNI exports and repairs ELF symbol hash tables. Its LIEF dependency is pinned and hash verified. The strict four-ABI and 16 KiB audits remain mandatory.
+
+The build writes `native-provenance.json` into APK assets: source and toolchain versions, build tags, recipe digest, resulting AAR digest and individual ELF byte counts/digests. A changed recipe invalidates the native cache. An isolated official signing job receives the resulting APK; it never executes the native recipe or source code.
+
+Traceability and deterministic archive normalization do not by themselves prove runtime compatibility or cross-host bit reproducibility. Accept a candidate only after compilation, strict packaging checks and transport/device tests of the exact signed APK. Measure file size independently from memory, CPU and battery use.

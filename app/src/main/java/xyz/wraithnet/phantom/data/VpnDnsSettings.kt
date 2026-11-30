@@ -82,14 +82,20 @@ data class VpnDnsSettings(
             )
         }
 
-        fun save(context: Context, value: VpnDnsSettings): Boolean {
+        fun save(context: Context, value: VpnDnsSettings, fallback: Boolean? = null): Boolean {
             require(value.validate() == null) { value.validate() ?: "Неверный DNS" }
-            return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit()
-                .putString(MODE_KEY, value.mode.name)
+            val preferences = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val before = load(context)
+            val oldFallback = preferences.getBoolean(PhantomHttp.DNS_FALLBACK_KEY, true)
+            val editor = preferences.edit().putString(MODE_KEY, value.mode.name)
                 .putString(PRIMARY_KEY, value.customPrimary.trim())
                 .putString(SECONDARY_KEY, value.customSecondary.trim())
-                .commit()
+            fallback?.let { editor.putBoolean(PhantomHttp.DNS_FALLBACK_KEY, it) }
+            if (editor.commit()) return true
+            preferences.edit().putString(MODE_KEY, before.mode.name)
+                .putString(PRIMARY_KEY, before.customPrimary).putString(SECONDARY_KEY, before.customSecondary)
+                .putBoolean(PhantomHttp.DNS_FALLBACK_KEY, oldFallback).commit()
+            return false
         }
     }
 }

@@ -30,8 +30,8 @@ internal object VpnProfilePreflight {
         val base = if (usesSingBox) {
             // Check credentials, UDP/TLS options and scheme without starting
             // a native worker or resolving a remote server address.
-            SingBoxBridgeConfig.fromShareLink(raw, VALIDATION_PORT)
-            XrayConfigBuilder.buildSocksBridge(VALIDATION_PORT)
+            SingBoxBridgeConfig.fromShareLink(raw, VALIDATION_PORT, bridgePassword = "preflight-only")
+            XrayConfigBuilder.buildEncryptedBridge(VALIDATION_PORT, "preflight-only")
         } else {
             XrayConfigBuilder.build(profile)
         }
@@ -39,7 +39,8 @@ internal object VpnProfilePreflight {
         val withDns = if (scheme == "xray" && dns.mode == VpnDnsSettings.Mode.DEFAULT)
             XrayConfigBuilder.withProviderTunDns(adapted) ?: adapted else adapted
         // Catch malformed inbound/routing adapters before TUN teardown as well.
-        XrayConfigBuilder.withConnectivityCheck(withDns, 18123, "preflight")
+        XrayConfigBuilder.withProxyEgressCheck(
+            XrayConfigBuilder.withConnectivityCheck(withDns, 18123, "preflight"), 18124, "preflight")
         return Prepared(scheme, usesSingBox, if (usesSingBox) null else base)
     }
 }

@@ -17,7 +17,13 @@ REQUIRED = ("libbox.so", "libgojni.so")
 
 
 def adb(*args):
-    return subprocess.check_output(["adb", *args], text=True).strip()
+    try:
+        return subprocess.check_output(["adb", *args], text=True, stderr=subprocess.STDOUT).strip()
+    except subprocess.CalledProcessError as error:
+        # A failed install is otherwise only reported as exit status 1, hiding
+        # the disk, ABI, version or signature failure returned by Android.
+        print(error.output or "ADB failed without diagnostic output", file=sys.stderr, flush=True)
+        raise
 
 
 def install_apk(apk, *flags):

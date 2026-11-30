@@ -25,6 +25,12 @@ class VpnProcessBridgeAndroidTest {
         val service = pm.getServiceInfo(android.content.ComponentName(
             context, PhantomVpnService::class.java), PackageManager.GET_META_DATA)
         assertEquals("${context.packageName}:vpn", service.processName)
+        val xray = pm.getServiceInfo(android.content.ComponentName(
+            context, XrayWorkerService::class.java), PackageManager.GET_META_DATA)
+        assertFalse(xray.exported)
+        assertEquals("${context.packageName}:xray", xray.processName)
+        assertEquals("Worker must share the application UID excluded from its TUN",
+            context.applicationInfo.uid, xray.applicationInfo.uid)
     }
 
     @Test fun preferenceSnapshotReflectsCurrentMainProcessSettings() {
@@ -38,6 +44,7 @@ class VpnProcessBridgeAndroidTest {
                 .putString("app_route_mode", "exclude")
                 .putStringSet("app_route_packages", setOf("com.example.synthetic"))
                 .putBoolean("keep_active", true)
+                .putBoolean("allow_lan", true)
                 .commit()
             val snapshot = VpnSettingsBridge.read(context)
             assertEquals("GOOGLE", snapshot.dns.mode.name)
@@ -45,6 +52,9 @@ class VpnProcessBridgeAndroidTest {
             assertEquals("exclude", snapshot.routeMode)
             assertEquals(setOf("com.example.synthetic"), snapshot.applications)
             assertTrue(snapshot.keepActive)
+            assertTrue(snapshot.allowLan)
+            assertTrue(prefs.edit().remove("allow_lan").commit())
+            assertFalse(VpnSettingsBridge.read(context).allowLan)
         } finally {
             val editor = prefs.edit().clear()
             for ((key, value) in old) when (value) {
