@@ -9,6 +9,7 @@ import android.os.ParcelFileDescriptor
 import android.os.PersistableBundle
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.ui.test.ComposeTimeoutException
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.lifecycle.Lifecycle
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasContentDescription
@@ -151,10 +152,77 @@ class AQuickSubscriptionUiTest {
                 assertEquals(1, store.read().size)
                 assertEquals("First", store.read().single().servers.single().name)
 
-                compose.awaitVisible(entry).performTouchInput { click() }
-                compose.awaitVisible(hasText("Из буфера обмена")).performTouchInput { click() }
-                compose.awaitVisible(hasText("Эта подписка уже добавлена"))
-                assertEquals(1, store.read().size)
+                // Observe the failing second import without retries, extra sleeps,
+                // clipboard reseeding or a longer deadline. Report only fixture
+                // identity and known UI markers, never clipboard/subscription text.
+                val duplicate = hasText("Эта подписка уже добавлена")
+                val markers = listOf(
+                    "entry" to entry,
+                    "menu" to hasText("Добавить конфигурацию"),
+                    "clipboardRow" to hasText("Из буфера обмена"),
+                    "firstSuccess" to hasText("Подписка добавлена"),
+                    "urlFallback" to hasText("Вставьте URL подписки любого совместимого сервиса."),
+                    "duplicate" to duplicate,
+                    "invalidLink" to hasText("Неверная ссылка добавления подписки"),
+                    "busy" to hasText("Добавление…")
+                )
+                val tracked = markers.map { it.second }.reduce { left, right -> left or right }
+                val tag = "PhantomNativeSmoke"
+                android.util.Log.i(tag, "Clipboard repeat: first saved; sourceMatches=" +
+                    (store.read().single().source.trim() == link))
+                try {
+                    compose.awaitVisible(entry).performTouchInput { click() }
+                    android.util.Log.i(tag, "Clipboard repeat: second entry touched")
+                    compose.awaitVisible(hasText("Из буфера обмена")).performTouchInput { click() }
+                    android.util.Log.i(tag, "Clipboard repeat: second clipboard row touched")
+                    var previousState: String? = null
+                    // Same 10 s / exactly one matching node / displayed assertion
+                    // as awaitVisible. Observe alternate outcomes during that wait.
+                    compose.waitUntil(10_000) {
+                        val nodes = compose.onAllNodes(tracked).fetchSemanticsNodes()
+                        val state = markers.joinToString(" ") { (label, matcher) ->
+                            val found = nodes.filter { matcher.matches(it) }
+                            "$label=${found.size}"
+                        }
+                        if (state != previousState) {
+                            android.util.Log.i(tag, "Clipboard repeat: $state")
+                            previousState = state
+                        }
+                        nodes.count { duplicate.matches(it) } == 1
+                    }
+                    compose.onNode(duplicate).assertIsDisplayed()
+                    assertEquals(1, store.read().size)
+                } catch (failure: Throwable) {
+                    // Collect after the original assertion fails; do not turn a
+                    // diagnostic success into a test pass.
+                    runCatching {
+                        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+                        val windows = ParcelFileDescriptor.AutoCloseInputStream(
+                            automation.executeShellCommand("dumpsys window displays")
+                        ).bufferedReader().useLines { lines ->
+                            lines.filter {
+                                it.contains("mCurrentFocus") || it.contains("mFocusedApp")
+                            }.joinToString("\n")
+                        }
+                        android.util.Log.e(tag, "Clipboard repeat: window owner:\n$windows")
+                    }.onFailure {
+                        android.util.Log.e(tag, "Clipboard repeat: window diagnostic failed: ${it.javaClass.simpleName}")
+                    }
+                    runCatching {
+                        scenario.onActivity { activity ->
+                            val clip = clipboard.primaryClip
+                            android.util.Log.e(tag, "Clipboard repeat: activityFocused=${activity.hasWindowFocus()}, " +
+                                "clipPresent=${clip != null}, " +
+                                "clipMatches=${clip?.getItemAt(0)?.text?.toString() == link}")
+                        }
+                        val saved = store.read()
+                        android.util.Log.e(tag, "Clipboard repeat: savedCount=${saved.size}, " +
+                            "sourceMatches=${saved.any { it.source.trim() == link }}")
+                    }.onFailure {
+                        android.util.Log.e(tag, "Clipboard repeat: state diagnostic failed: ${it.javaClass.simpleName}")
+                    }
+                    throw failure
+                }
                 // Explicit finish avoids ActivityScenario's synthetic DESTROYED transition
                 // while a launcher transition may leave an otherwise healthy Activity
                 // in PAUSED. Still require real Android onDestroy before passing.
