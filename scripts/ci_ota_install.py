@@ -5,7 +5,8 @@ Only disposable CI emulators are accepted. Synthetic resume/private-cache
 proofs require a standard rooted image. Public TV installation can instead
 use only system UI and public before/after exports, without root. `published` uses the real
 GitHub release check/download/delta, then grants Android's per-source install
-permission and returns with Back. `resume-fixture` seeds only an already
+permission and observes Android's automatic return or returns with Back while
+Settings is still visible. `resume-fixture` seeds only an already
 downloaded, persisted operation; it does NOT prove network/delta delivery.
 `fresh-full` downloads the public full APK on the host and opens that exact file
 in Android Files, including the ordinary source permission and installer UI.
@@ -605,7 +606,20 @@ def wait_unknown_source(ui, deadline, receipt, allow_settings_button=False):
     raise AssertionError("Android did not open the real source installation permission screen")
 
 
-def grant_source_and_back(ui, receipt):
+def verify_install_source_permission(ui, receipt):
+    source = receipt["install_source"]
+    assert source == PACKAGE or source in FILES_PACKAGES, "Unexpected installation source"
+    # Read the effective operation for the exact user/package that opened the
+    # APK. The only grant is the preceding user-facing Settings action.
+    output = adb("shell", "appops", "get", "--user", "0", source, "REQUEST_INSTALL_PACKAGES")
+    (ui.evidence / "install-source-appops.txt").write_text(source + "\n" + output + "\n")
+    modes = re.findall(r"(?:^|\n)\s*(?:Uid mode:\s*)?REQUEST_INSTALL_PACKAGES:\s*(\w+)", output)
+    assert modes and all(mode == "allow" for mode in modes), (
+        "Android did not allow REQUEST_INSTALL_PACKAGES for the exact installation source")
+    receipt["install_source_permission_verified"] = {"package": source, "user": 0, "mode": "allow"}
+
+
+def grant_source_and_return(ui, receipt):
     tree = ui.tree()
     switch = source_switch(tree, receipt["install_source"])
     assert switch is not None and switch.get("checked") == "false"
@@ -613,14 +627,36 @@ def grant_source_and_back(ui, receipt):
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         tree = ui.tree()
+        observed_at = time.monotonic()
+        button = system_action(tree, ("Install", "Update", "Установить", "Обновить"))
+        if button is not None and Ui.visible_bounds(button) is not None:
+            verify_install_source_permission(ui, receipt)
+            ui.capture("install-source-automatic-return", tree)
+            receipt["permission_return_mode"] = "automatic-return"
+            receipt["permission_return_at"] = observed_at
+            return
         checked = source_switch(tree, receipt["install_source"])
         if checked is not None and checked.get("checked") == "true":
+            verify_install_source_permission(ui, receipt)
             ui.capture("install-source-permission-granted", tree)
-            receipt["permission_back_at"] = time.monotonic()
-            adb("shell", "input", "keyevent", "KEYCODE_BACK")
-            return
+            # Capturing evidence/read-only verification takes time. Refresh
+            # before Back so an automatic return during that work cannot
+            # dismiss the genuine installer using a stale Settings snapshot.
+            latest = ui.tree()
+            checked = source_switch(latest, receipt["install_source"])
+            button = system_action(latest, ("Install", "Update", "Установить", "Обновить"))
+            if button is not None and Ui.visible_bounds(button) is not None:
+                receipt["permission_return_mode"] = "automatic-return"
+                receipt["permission_return_at"] = time.monotonic()
+                ui.capture("install-source-automatic-return", latest)
+                return
+            if checked is not None and checked.get("checked") == "true":
+                receipt["permission_return_mode"] = "back"
+                receipt["permission_return_at"] = time.monotonic()
+                adb("shell", "input", "keyevent", "KEYCODE_BACK")
+                return
         time.sleep(.3)
-    raise AssertionError("The actual Android permission switch did not become enabled")
+    raise AssertionError("Android did not show a granted source switch or return to the real installer")
 
 
 def finish_system_install(ui, info, receipt):
@@ -629,7 +665,7 @@ def finish_system_install(ui, info, receipt):
     while time.monotonic() < deadline:
         if installed() == (info["version"], info["version_code"]):
             completed = time.monotonic()
-            receipt["permission_back_to_installed_seconds"] = completed - receipt["permission_back_at"]
+            receipt["permission_return_to_installed_seconds"] = completed - receipt["permission_return_at"]
             receipt["operation_to_installed_seconds"] = completed - receipt["operation_started"]
             receipt["system_confirmation_required"] = confirmed_at is not None
             if confirmed_at is not None:
@@ -652,7 +688,7 @@ def finish_system_install(ui, info, receipt):
         if button is not None and confirmed_at is None:
             ui.capture("android-install-confirmation", tree)
             confirmed_at = ui.tap_node(button)
-            receipt["permission_back_to_confirmation_seconds"] = confirmed_at - receipt["permission_back_at"]
+            receipt["permission_return_to_confirmation_seconds"] = confirmed_at - receipt["permission_return_at"]
         time.sleep(.3)
     ui.capture("android-install-timeout")
     raise AssertionError("Permission return did not install the exact APK through Android")
@@ -1007,7 +1043,7 @@ def run(args, receipt, ui, folder):
             else:
                 raise AssertionError("Phantom's background process did not exit for the recovery test")
             receipt["process_death_before_permission_return"] = True
-    grant_source_and_back(ui, receipt)
+    grant_source_and_return(ui, receipt)
     finish_system_install(ui, info, receipt)
     if args.mode != "fresh-full":
         verify_retained_ui(ui, selected, inspect_private=not ui_only_tv)
@@ -1077,7 +1113,7 @@ def main():
         # Public fixture only: no profile stores, backup archives or private
         # preference contents are included in the evidence bundle.
         receipt.pop("operation_started", None)
-        receipt.pop("permission_back_at", None)
+        receipt.pop("permission_return_at", None)
         receipt["input_mode"] = "dpad" if ui.remote else "touch"
         if ui.remote:
             receipt["verified_remote_center_actions"] = len(ui.remote_actions)

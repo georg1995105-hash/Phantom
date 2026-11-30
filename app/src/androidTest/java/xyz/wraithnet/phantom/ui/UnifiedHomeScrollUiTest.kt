@@ -3,11 +3,15 @@ package xyz.wraithnet.phantom.ui
 import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraManager
-import android.view.KeyEvent
+import android.util.Log
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.espresso.Espresso.onView
+import androidx.test.espresso.action.ViewActions.pressBack
+import androidx.test.espresso.matcher.RootMatchers.isDialog
+import androidx.test.espresso.matcher.ViewMatchers.isRoot
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -119,7 +123,15 @@ class UnifiedHomeScrollUiTest {
                 }
                 importButton.performTouchInput { click() }
                 compose.awaitVisible(hasText("Добавить конфигурацию"))
-                InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                // Compose semantics can be visible before the new dialog window
+                // receives input focus. Synchronize one real BACK with that root;
+                // do not inject into the previous window or retry a missed key.
+                onView(isRoot()).inRoot(isDialog()).check { view, error ->
+                    if (error != null) throw error
+                    assertTrue("Import dialog must own window focus before BACK",
+                        requireNotNull(view).hasWindowFocus())
+                    Log.i("PhantomUiProof", "Import dialog focused; sending one system BACK")
+                }.perform(pressBack())
                 compose.waitUntil(5_000) {
                     compose.onAllNodesWithText("Добавить конфигурацию").fetchSemanticsNodes().isEmpty()
                 }
