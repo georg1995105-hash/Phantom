@@ -1861,8 +1861,10 @@ private fun PhantomSettings(
     }
     var allowLan by remember { mutableStateOf(prefs.getBoolean(LanRouting.PREF_KEY, false)) }
     var lanSaving by remember { mutableStateOf(false) }
+    var lanError by remember { mutableStateOf<String?>(null) }
     fun changeLan(value: Boolean) {
         if (lanSaving) return
+        lanError = null
         lanSaving = true
         settingsScope.launch {
             try {
@@ -1872,13 +1874,13 @@ private fun PhantomSettings(
                     }
                     allowLan = value
                 }
-                android.widget.Toast.makeText(context,
-                    "Применится при следующем подключении VPN",
-                    android.widget.Toast.LENGTH_SHORT).show()
+                // The switch and its description already show the saved state
+                // and the next-connection policy. Avoid a redundant Android Toast.
             } catch (cancel: CancellationException) { throw cancel }
             catch (error: Exception) {
-                android.widget.Toast.makeText(context, error.message ?: "Не удалось сохранить настройку",
-                    android.widget.Toast.LENGTH_LONG).show()
+                // Render the failure in Compose, not a Looper-bound Toast from
+                // a coroutine continuation returning from a durable disk write.
+                lanError = error.message ?: "Не удалось сохранить настройку LAN"
             } finally { lanSaving = false }
         }
     }
@@ -2173,6 +2175,10 @@ private fun PhantomSettings(
                         }
                         Spacer(Modifier.width(8.dp))
                         Switch(checked = allowLan, onCheckedChange = null, enabled = !lanSaving)
+                    }
+                    lanError?.let { error ->
+                        Text(error, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                            fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
                     }
                     // Keep the existing touch-only Switch behavior on phones/tablets.
                     // A remote can toggle the entire row on Android TV.
