@@ -16,6 +16,7 @@ ALLOWED = {
     "scripts/ci_endpoint_fixture.sh",
     "scripts/ci_geo_assets_proof.py",
     "scripts/ci_upgrade_support.py", "scripts/test_ci_upgrade_support.py",
+    "scripts/ci_lockdown_proof.py",
 }
 
 
@@ -41,3 +42,4 @@ if __name__ == "__main__":
     parser.add_argument("--proof", required=True)
     args = parser.parse_args()
     print(json.dumps(verify(args.source, args.proof), sort_keys=True))
+

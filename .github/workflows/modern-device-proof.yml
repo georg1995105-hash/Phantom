@@ -24,7 +24,7 @@ on:
         description: "Run all applicable devices, or repeat one failed device without retesting passed APK evidence"
         type: choice
         default: all
-        options: [all, phone-api26, phone-api35-ui, phone-api37, phone-api37-ui, phone-api37-core, phone-api37-late-ip, phone-api36-16k, tablet-api37, tv-api36, phone, tablet, tv]
+        options: [all, phone-api26, phone-api35-ui, phone-api35-lockdown, phone-api37, phone-api37-ui, phone-api37-core, phone-api37-late-ip, phone-api36-16k, tablet-api37, tv-api36, phone, tablet, tv]
       baseline_tag:
         description: 'Authenticated previous release for OTA; the normal device matrix keeps its own upgrade baseline'
         type: choice
@@ -121,7 +121,7 @@ jobs:
           devices.append({"device": "phone-api36-16k", "api": 36, "target": "google_apis_ps16k", "arch": "x86_64", "profile": "pixel_6", "ram": "4096M"})
           ota = [{"device": "phone", "api": 35, "target": "default", "arch": "x86_64", "profile": "pixel_6", "ram": "4096M", "memory": 4096}, {"device": "tablet", "api": 35, "target": "default", "arch": "x86_64", "profile": "pixel_c", "ram": "4096M", "memory": 4096}, {"device": "tv", "api": 30, "target": "android-tv", "arch": "x86", "profile": "tv_1080p", "ram": "3072M", "memory": 3072}]
           selected = os.environ.get("DEVICE_FILTER") or "all"
-          if selected == "phone-api35-ui" and (os.environ.get("OTA_MODE") or "none") == "none":
+          if selected in ("phone-api35-ui", "phone-api35-lockdown") and (os.environ.get("OTA_MODE") or "none") == "none":
               devices = [{"device": selected, "api": 35, "target": "default", "arch": "x86_64", "profile": "pixel_6", "ram": "4096M"}]
           elif selected in ("phone-api37-ui", "phone-api37-core", "phone-api37-late-ip") and (os.environ.get("OTA_MODE") or "none") == "none":
               # Explicit focused proofs; do not repeat them implicitly in the
@@ -414,6 +414,12 @@ jobs:
               test "$sdk" = 35
               python3 scripts/ci_upgrade.py previous.apk app/build/outputs/apk/release/phantom-universal-release.apk 2>&1 | tee "$evidence/scenario.log"
               ;;
+            phone-api35-lockdown)
+              test "$sdk" = 35
+              adb install --no-incremental -g signed/Phantom.apk
+              python3 scripts/ci_verify_installed_native.py signed/Phantom.apk
+              python3 scripts/ci_lockdown_proof.py --apk signed/Phantom.apk --expected-apk-sha256 "${APK_DIGEST#sha256:}" 2>&1 | tee "$evidence/scenario.log"
+              ;;
             tablet-api37)
               test "$sdk" = 37
               python3 scripts/ci_tablet.py 2>&1 | tee "$evidence/scenario.log"
@@ -432,7 +438,7 @@ jobs:
           bash -n "$RUNNER_TEMP/modern-device-check.sh"
 
       - name: Test modern Android phone or tablet on the real signed APK
-        if: matrix.device == 'phone-api37' || matrix.device == 'phone-api37-ui' || matrix.device == 'phone-api37-core' || matrix.device == 'phone-api37-late-ip' || matrix.device == 'phone-api35-ui' || matrix.device == 'tablet-api37'
+        if: matrix.device == 'phone-api37' || matrix.device == 'phone-api37-ui' || matrix.device == 'phone-api37-core' || matrix.device == 'phone-api37-late-ip' || matrix.device == 'phone-api35-ui' || matrix.device == 'phone-api35-lockdown' || matrix.device == 'tablet-api37'
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: ${{ matrix.api }}
@@ -444,7 +450,7 @@ jobs:
           # Android 17's larger system-data footprint exhausted the default
           # partition before PackageInstaller could stage even the old APK.
           disk-size: 6144M
-          emulator-options: ${{ matrix.device != 'tablet-api37' && '-dns-server 127.0.0.1' || '' }} -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -memory 4096 -camera-back imagefile:${{ runner.temp }}/phantom-subscription.png
+          emulator-options: ${{ matrix.device != 'tablet-api37' && '-dns-server 127.0.0.1' || '' }} -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -memory 4096 -camera-back ${{ matrix.device == 'phone-api35-lockdown' && 'none' || format('imagefile:{0}/phantom-subscription.png', runner.temp) }}
           pre-emulator-launch-script: bash scripts/ci_avd_preflight.sh
           disable-animations: true
           script: bash "$RUNNER_TEMP/modern-device-check.sh" "${{ matrix.device }}"
@@ -725,3 +731,4 @@ jobs:
           path: ota-install-evidence/
           retention-days: 7
           if-no-files-found: warn
+
