@@ -995,15 +995,30 @@ def verify_tv_public_backup(ui, selected, evidence_name):
     sha = hashlib.sha256(data).hexdigest()
     assert len(data) == int(size) and adb("shell", "sha256sum", path).split()[0] == sha
     semantic_sha = tv_backup_identity(data, Path(path).suffix, selected)
-    adb("shell", "input", "keyevent", "KEYCODE_BACK")
+    # On the pinned .47 TV the hardware BACK exits the Activity from this
+    # export subpage (actual launcher XML in the previous failed run). Use
+    # its own accessible Settings return action via real D-pad focus.
+    ui.tap("К настройкам")
+    ui.wait("Вкладка Настройки", packages={PACKAGE})
+    assert ui.named(ui.tree(), "Сохранить резервную копию", {PACKAGE}) is None, "Backup subpage did not close"
     # Neither contents nor device/profile IDs are written to CI artifacts.
     return {"path": path, "bytes": len(data), "sha256": sha, "semantic_sha256": semantic_sha,
             "subscriptions": 2, "servers": 2, "verified_selected_owner_server_favorite_theme": True}
 
 
 def verify_geo_assets_after_ui_start(ui, apk, version_code, *, legacy):
-    from ci_geo_assets_proof import verify_runtime_assets
+    from ci_geo_assets_proof import ASSET_ROOT, NAMES, verify_runtime_assets
     ui.tap("Главная")
+    # The pinned .47 test endpoint is deliberately non-routable. Its
+    # START can finish with the ordinary terminal error between XML dumps.
+    # Only for a fresh .47 baseline, independently prove that START caused
+    # both assets to materialize; never count a pre-existing file as proof.
+    cold_legacy = legacy and version_code == 74
+    if cold_legacy:
+        absence = " && ".join(shlex.join(["test", "!", "-e", ASSET_ROOT + "/" + name]) for name in NAMES)
+        assert adb("shell", absence + " && echo cold-legacy") == "cold-legacy", "Legacy geo files pre-exist START"
+    consent_accepted = False
+    observed_legacy_terminal = False
     ui.tap("Подключить VPN")
     failure = None
     try:
@@ -1017,6 +1032,7 @@ def verify_geo_assets_after_ui_start(ui, apk, version_code, *, legacy):
             if consent is not None:
                 ui.capture(f"geo-{version_code}-vpn-permission", tree)
                 ui.tap_node(consent)
+                consent_accepted = True
                 continue
             # .47 phone ConnectionPage has a disabled spinner and the exact
             # visible status "Подключение…" rather than .49's cancel action.
@@ -1028,12 +1044,28 @@ def verify_geo_assets_after_ui_start(ui, apk, version_code, *, legacy):
             if any(ui.named(tree, name, {PACKAGE}) is not None for name in start_names):
                 ui.capture(f"geo-{version_code}-ordinary-start", tree)
                 break
+            if (cold_legacy and consent_accepted and
+                    ui.named(tree, "Соединение не установлено", {PACKAGE}) is not None and
+                    ui.named(tree, "Причина ошибки", {PACKAGE}) is not None and
+                    ui.named(tree, "Подключить VPN", {PACKAGE}) is not None):
+                links = adb("shell", "ip", "-o", "link", "show", timeout=8)
+                assert not re.search(r"(?m)^\d+:\s+tun\d+(?:@[^:]+)?:", links), "Legacy error left a VPN interface"
+                assert PACKAGE not in adb("logcat", "-b", "crash", "-d", "-t", "100", timeout=5), "Legacy app crashed"
+                assert PACKAGE not in adb("shell", "dumpsys", "activity", "lastanr", timeout=5), "Legacy app ANR"
+                observed_legacy_terminal = True
+                ui.capture("geo-74-consented-start-terminal", tree)
+                break
             time.sleep(.25)
         else:
             raise AssertionError("The ordinary VPN START did not reach its active/cancellable state")
         # The reserved fixture cannot provide VPN egress. Asset installation
         # happens during preparation, so Connected is deliberately not a gate.
-        return verify_runtime_assets(apk, version_code, legacy=legacy)
+        # A terminal .47 error is not evidence on its own: both actual files
+        # must have appeared from the cold state and match the pinned APK.
+        result = verify_runtime_assets(apk, version_code, legacy=legacy)
+        if observed_legacy_terminal:
+            result["start_evidence"] = "cold assets, ordinary consent and terminal no-TUN error; both exact hashes"
+        return result
     except BaseException as error:
         failure = error
         raise
