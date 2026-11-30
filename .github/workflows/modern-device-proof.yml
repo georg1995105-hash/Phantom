@@ -120,6 +120,11 @@ jobs:
           devices = [{"device": "phone-api26", "api": 26, "target": "google_apis", "arch": "x86_64", "profile": "pixel_2", "ram": "2048M"}, {"device": "phone-api37", "api": "37.0", "target": "google_apis", "arch": "x86_64", "profile": "pixel_6", "ram": "4096M"}, {"device": "tablet-api37", "api": "37.0", "target": "google_apis", "arch": "x86_64", "profile": "pixel_c", "ram": "4096M"}, {"device": "tv-api36", "api": 36, "target": "google-tv", "arch": "x86", "profile": "tv_1080p", "ram": "3072M"}]
           devices.append({"device": "phone-api36-16k", "api": 36, "target": "google_apis_ps16k", "arch": "x86_64", "profile": "pixel_6", "ram": "4096M"})
           ota = [{"device": "phone", "api": 35, "target": "default", "arch": "x86_64", "profile": "pixel_6", "ram": "4096M", "memory": 4096}, {"device": "tablet", "api": 35, "target": "default", "arch": "x86_64", "profile": "pixel_c", "ram": "4096M", "memory": 4096}, {"device": "tv", "api": 30, "target": "android-tv", "arch": "x86", "profile": "tv_1080p", "ram": "3072M", "memory": 3072}]
+          # API30 TV lacks a stock Files activity; attempt the same strict
+          # ordinary installer proof on the previously qualified Google TV
+          # API36 profile. Keep the legacy API30 OTA upgrade unchanged.
+          if (os.environ.get("OTA_MODE") or "none") == "fresh-full":
+              ota[-1] = dict(ota[-1], api=36, target="google-tv")
           selected = os.environ.get("DEVICE_FILTER") or "all"
           if selected in ("phone-api35-ui", "phone-api35-lockdown") and (os.environ.get("OTA_MODE") or "none") == "none":
               devices = [{"device": selected, "api": 35, "target": "default", "arch": "x86_64", "profile": "pixel_6", "ram": "4096M"}]
@@ -649,7 +654,7 @@ jobs:
           "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging previous-ota.apk | grep -F "package: name='xyz.wraithnet.phantom' versionCode='$code' versionName='${BASELINE_TAG#v}' "
 
       - name: Install verified Android TV image for system installer proof
-        if: matrix.device == 'tv'
+        if: matrix.device == 'tv' && matrix.api == 30
         run: |
           set -euo pipefail
           archive=$(mktemp "$RUNNER_TEMP/android-tv-ota.XXXXXX.zip")
