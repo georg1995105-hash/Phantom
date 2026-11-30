@@ -5,7 +5,8 @@ ci_endpoint_fixture.sh and ci_protocol_peers.py must provision the selected
 fixture before emulator launch. Run the emulator with -dns-server 127.0.0.1.
 Only a disposable qemu device is accepted. Shell traffic remains UID 2000;
 `su 0` reads persisted status/timer/profile-digest fields. The optional healthy
-recovery scenario also kills only the verified owned sing-box worker process.
+recovery scenario temporarily drops only the reserved runner-loopback TUIC peer,
+then kills only the verified owned sing-box worker process to exercise its budget.
 """
 import argparse
 import hashlib
@@ -28,6 +29,7 @@ PROFILE_NAME_PREFIX = "Germany-TUIC-Fallback"
 ORIGIN = "198.18.0.1"
 HEALTHY_SCREEN_OFF_SECONDS = 16 * 60
 EXHAUSTED_OBSERVATION_SECONDS = 65
+PEER_OUTAGE_SECONDS = 50
 
 
 def processes():
@@ -124,6 +126,123 @@ def unchanged_session(anchor, expected_profile):
     assert state["since"] == anchor["since"], "Recovery reset the session timer"
     assert state["profile_sha256"] == expected_profile, "Recovery changed the active profile"
     return {**owned, "tun_index": tun[0][0], "tun_name": tun[0][1], **state}
+
+
+def physical_network_identity(ui, label):
+    raw = adb("shell", "dumpsys", "connectivity")
+    (ui.evidence / (label + "-connectivity.txt")).write_text(raw)
+    default = re.search(r"Active default network:\s*(\d+)", raw)
+    networks = []
+    for line in raw.splitlines():
+        if not line.lstrip().startswith("NetworkAgentInfo{"):
+            continue
+        identifier = re.search(r"\bnetwork\{(\d+)\}", line)
+        capabilities = line.partition(" nc{")[2]
+        if not identifier or not re.search(r"\bNOT_VPN\b", capabilities) or not re.search(r"\bINTERNET\b", capabilities):
+            continue
+        interface = re.search(r"InterfaceName:\s*([^\s}\]]+)", line)
+        transports = re.search(r"Transports:\s*(.*?)\s+Capabilities:", capabilities)
+        dns = re.search(r"DnsAddresses:\s*\[([^\]]*)\]", line)
+        assert interface and transports and dns, "Cannot identify the actual physical network from Android's dump"
+        networks.append({"network_id": int(identifier.group(1)), "interface": interface.group(1),
+                         "transports": transports.group(1), "dns": dns.group(1).split()})
+    assert default and networks, "Android did not expose an actual physical Network ID"
+    default_id = int(default.group(1))
+    assert default_id in {network["network_id"] for network in networks}, (
+        "Android's active default was not a confirmed physical network")
+    return {"default_network_id": default_id,
+            "physical_networks": sorted(networks, key=lambda network: network["network_id"])}
+
+
+def peer_outage_scenario(ui, anchor, expected_profile, receipt):
+    """One real post-Connected blackhole and restore, on this runner only."""
+    assert os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_TEMP"), (
+        "Peer outage injection is limited to the disposable GitHub Actions runner")
+    fixture = Path(os.environ["RUNNER_TEMP"]) / "phantom-endpoint-fixture"
+    assert (fixture / "dns.pid").is_file(), "This runner's endpoint fixture is not active"
+    loopback = json.loads(subprocess.check_output(["ip", "-j", "address", "show", "dev", "lo"]))
+    assert {"192.0.2.200", "192.0.2.201"}.issubset({address["local"] for link in loopback
+           for address in link["addr_info"]}), "Reserved peer addresses are not owned by runner loopback"
+    initial = unchanged_session(anchor, expected_profile)
+    assert initial["status"] == "connected" and initial.get("singbox")
+    network = physical_network_identity(ui, "peer-outage-before")
+    evidence = {"target_seconds": PEER_OUTAGE_SECONDS, "initial": initial,
+                "physical_network": network, "recovery_requests": []}
+    receipt["peer_outage"] = evidence
+
+    def guard(label):
+        state = unchanged_session(anchor, expected_profile)
+        assert state.get("singbox") == initial["singbox"], "Peer outage replaced the native worker"
+        assert physical_network_identity(ui, label) == network, "Peer outage changed Android's physical Network ID or route"
+        return state
+
+    marker = "phantom-peer-outage-" + secrets.token_hex(8)
+    rules = [["-o", "lo", "-p", "udp", selector, "192.0.2.200", port, "34204",
+              "-m", "comment", "--comment", marker + suffix, "-j", "DROP"]
+             for selector, port, suffix in (("-d", "--dport", "-request"), ("-s", "--sport", "-reply"))]
+    installed = []
+    try:
+        for rule in rules:
+            absent = subprocess.run(["sudo", "-n", "iptables", "-w", "5", "-C", "OUTPUT", *rule],
+                                    capture_output=True, timeout=10)
+            assert absent.returncode == 1, "Could not prove the outage rule is new and owned"
+            subprocess.run(["sudo", "-n", "iptables", "-w", "5", "-I", "OUTPUT", "1", *rule],
+                           check=True, capture_output=True, timeout=10)
+            installed.append(rule)
+        began = time.monotonic()
+        print("PHANTOM_PEER_OUTAGE started; one synthetic TUIC peer blocked", flush=True)
+        # Pinned quic-go defaults to 30s idle timeout; TUIC heartbeat is 10s.
+        # Fifty real seconds exceeds both, without changing native settings.
+        assert not tcp_probe(), "TCP crossed the supposedly blocked TUIC peer"
+        assert not udp_dns_probe(), "UDP DNS crossed the supposedly blocked TUIC peer"
+        before = physical_entry_payloads()
+        physical_entry_probe()
+        assert physical_entry_payloads() == before, "The unavailable peer caused physical egress leakage"
+        evidence["during"] = guard("peer-outage-during")
+        remaining = PEER_OUTAGE_SECONDS - (time.monotonic() - began)
+        if remaining > 0:
+            time.sleep(remaining)
+        evidence["after_timeout"] = guard("peer-outage-after-timeout")
+        counters = subprocess.check_output(["sudo", "-n", "iptables", "-w", "5", "-L", "OUTPUT", "-n", "-v", "-x"],
+                                           text=True, timeout=10)
+        owned_counts = [line.split()[:2] for line in counters.splitlines() if marker in line]
+        assert len(owned_counts) == 2 and sum(int(item[0]) for item in owned_counts) > 0, (
+            "No actual QUIC packets reached the precise outage rules")
+        evidence["dropped_packets"] = sum(int(item[0]) for item in owned_counts)
+        evidence["actual_outage_seconds"] = time.monotonic() - began
+    finally:
+        cleanup_errors = []
+        for rule in reversed(installed):
+            try:
+                result = subprocess.run(["sudo", "-n", "iptables", "-w", "5", "-D", "OUTPUT", *rule],
+                                        capture_output=True, text=True, timeout=10)
+                if result.returncode != 0:
+                    cleanup_errors.append(result.stderr)
+            except Exception as error:
+                cleanup_errors.append(str(error))
+        evidence["owned_rules_removed"] = not cleanup_errors
+        assert not cleanup_errors, "Could not remove exactly the owned peer-outage rules: " + repr(cleanup_errors)
+    restored = time.monotonic()
+    print("PHANTOM_PEER_OUTAGE restored; no app START, RELOAD or native kill", flush=True)
+    # Only three explicit user traffic attempts; no production polling or
+    # repeated app commands are introduced to manufacture recovery.
+    for offset in (0, 15, 45):
+        remaining = restored + offset - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+        state = guard("peer-restore-attempt-" + str(offset))
+        tcp, udp = tcp_probe(), udp_dns_probe()
+        state = unchanged_session(anchor, expected_profile)
+        assert state.get("singbox") == initial["singbox"]
+        evidence["recovery_requests"].append({"elapsed_seconds": time.monotonic() - restored,
+                                              "tcp_204": tcp, "udp_dns_a": udp, "status": state["status"]})
+        if tcp and udp and state["status"] == "connected":
+            evidence["restored"] = guard("peer-outage-restored")
+            evidence["recovery_verified_seconds"] = time.monotonic() - restored
+            evidence["tcp_udp_restored_without_network_change"] = True
+            print("PHANTOM_PEER_OUTAGE " + json.dumps(evidence), flush=True)
+            return
+    raise AssertionError("The same peer returned, but real TCP/UDP did not recover on the unchanged Android network")
 
 
 def kill_owned_worker(anchor, expected_profile):
@@ -419,6 +538,7 @@ def run(args, ui, receipt):
     assert persisted_state()["since"] == initial["since"], "Data transfer reset the recovered session timer"
     receipt["shell_uid_2000_tcp_204_udp_dns_a"] = True
     if args.healthy_recovery_scenario:
+        peer_outage_scenario(ui, initial, expected_profile, receipt)
         healthy_recovery_scenario(ui, initial, expected_profile, profile_name, receipt)
     ui.tap("Отключить VPN")
     wait_stopped(ui)
@@ -435,7 +555,7 @@ def main():
     parser.add_argument("--peers", type=Path, default=Path("app/src/androidTest/assets/peers.json"))
     parser.add_argument("--fixture", choices=("tuic-fallback-v4", "tuic-fallback-v6"), default="tuic-fallback-v4")
     parser.add_argument("--healthy-recovery-scenario", action="store_true",
-                        help="Phone37 only: real 16-minute screen-off recovery-budget and exhaustion proof")
+                        help="Phone37 only: finite peer outage, real 16-minute screen-off and crash-budget proof")
     parser.add_argument("--evidence", type=Path, default=Path("modern-device-diagnostics/endpoint-fallback"))
     args = parser.parse_args()
     if args.expected_apk_sha256 is not None:

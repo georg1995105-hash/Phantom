@@ -123,6 +123,7 @@ class SubscriptionMetadataPanelUiTest {
             compose.onNodeWithText(traffic, useUnmergedTree = true).assertIsDisplayed()
                 .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
             val layout = layouts.single()
+            captureUiProof(compose, "metadata-320dp-font160.png").recycle()
             val renderedLines = (0 until layout.lineCount).joinToString(" | ") { line ->
                 traffic.substring(layout.getLineStart(line), layout.getLineEnd(line, visibleEnd = true))
             }

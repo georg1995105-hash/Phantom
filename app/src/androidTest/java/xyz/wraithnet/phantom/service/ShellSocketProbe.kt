@@ -10,6 +10,8 @@ import android.system.StructPollfd
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /** Real shell UID socket IO. UiAutomation Runtime.exec does not parse shell quoting. */
 internal object ShellSocketProbe {
@@ -27,15 +29,26 @@ internal object ShellSocketProbe {
             // argv is a plain program and fixed numeric arguments. The exact
             // binary payload goes to stdin, never into a quoted sh -c string.
             val streams = instrumentation.uiAutomation.executeShellCommandRw(command)
+            val input = ParcelFileDescriptor.AutoCloseOutputStream(streams[1])
+            val closer = Executors.newSingleThreadScheduledExecutor { task ->
+                Thread(task, "phantom-probe-stdin").apply { isDaemon = true }
+            }
             try {
-                ParcelFileDescriptor.AutoCloseOutputStream(streams[1]).use { input ->
-                    input.write(payload)
-                    input.flush()
-                    // Keep stdin open until the response is drained. An early
-                    // FIN can tear down the encrypted bridge before its reply.
-                    return readBounded(streams[0], hardSeconds + 1)
-                }
-            } finally { streams.forEach { runCatching { it.close() } } }
+                input.write(payload)
+                input.flush()
+                // Allow the response window before FIN, but ALWAYS close our
+                // writer independently of stdout EOF. Android's UiAutomation
+                // cleanup joins its stdin copier before closing the stdout
+                // PFD; waiting for EOF with stdin open deadlocks that cleanup.
+                closer.schedule(Runnable { runCatching { input.close() } },
+                    timeoutSeconds + 1L, TimeUnit.SECONDS)
+                return readBounded(streams[0], hardSeconds + 1)
+            } finally {
+                runCatching { input.close() }
+                closer.shutdownNow()
+                streams.forEach { runCatching { it.close() } }
+                check(closer.awaitTermination(1, TimeUnit.SECONDS)) { "Shell stdin closer did not retire" }
+            }
         }
         // The public read/write UiAutomation API starts at 31. Older test
         // devices can read this disposable app-owned external script as shell;

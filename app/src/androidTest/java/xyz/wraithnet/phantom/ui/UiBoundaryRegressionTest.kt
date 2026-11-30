@@ -2,6 +2,7 @@ package xyz.wraithnet.phantom.ui
 
 import android.content.Context
 import android.content.ContextWrapper
+import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
@@ -78,7 +79,11 @@ class UiBoundaryRegressionTest {
             .putString("subscriptions_previous", "{also damaged").commit())
         try {
             compose.setContent {
-                CompositionLocalProvider(LocalContext provides isolated) { MaterialTheme { HomeScreen() } }
+                // Isolate storage without replacing the real host required by
+                // the document picker used for external backup recovery.
+                val activityResults = checkNotNull(LocalActivityResultRegistryOwner.current)
+                CompositionLocalProvider(LocalContext provides isolated,
+                    LocalActivityResultRegistryOwner provides activityResults) { MaterialTheme { HomeScreen() } }
             }
             compose.waitUntil(5_000) {
                 compose.onAllNodesWithText("Восстановить из резервной копии").fetchSemanticsNodes().isNotEmpty()

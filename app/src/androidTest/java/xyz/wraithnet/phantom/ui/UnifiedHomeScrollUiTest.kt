@@ -1,6 +1,8 @@
 package xyz.wraithnet.phantom.ui
 
 import android.content.Context
+import android.content.pm.PackageManager
+import android.hardware.camera2.CameraManager
 import android.view.KeyEvent
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -104,12 +106,17 @@ class UnifiedHomeScrollUiTest {
                     .getUnclippedBoundsInRoot().top
                 assertTrue("Bottom navigation covers the final import action",
                     importButton.getUnclippedBoundsInRoot().bottom <= navigationTop)
-                compose.onAllNodes(hasContentDescription("Сканировать QR-код подписки"))
-                    .fetchSemanticsNodes().forEach { qr ->
-                        assertTrue("Bottom navigation covers QR", qr.boundsInRoot.bottom <=
-                            compose.onNodeWithContentDescription("Вкладка Главная")
-                                .fetchSemanticsNode().boundsInRoot.top)
-                    }
+                val qrAction = hasContentDescription("Сканировать QR-код подписки")
+                val cameraAvailable = context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) &&
+                    requireNotNull(context.getSystemService(CameraManager::class.java)).cameraIdList.isNotEmpty()
+                if (cameraAvailable) {
+                    compose.onAllNodes(qrAction).assertCountEquals(1)
+                    val qr = compose.onNode(qrAction).assertIsDisplayed().assertIsEnabled()
+                    assertTrue("Bottom navigation covers QR",
+                        qr.getUnclippedBoundsInRoot().bottom <= navigationTop)
+                } else {
+                    compose.onAllNodes(qrAction).assertCountEquals(0)
+                }
                 importButton.performTouchInput { click() }
                 compose.awaitVisible(hasText("Добавить конфигурацию"))
                 InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)

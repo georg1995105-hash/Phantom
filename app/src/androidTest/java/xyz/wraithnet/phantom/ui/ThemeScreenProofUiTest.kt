@@ -18,6 +18,7 @@ import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.ComposeTestRule
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -118,12 +119,12 @@ class ThemeScreenProofUiTest {
                     compose.onNodeWithText("Тестовая подписка").assertExists()
                     val prefix = "${if (isWide) "wide-layout" else "phone"}-${mode.name.lowercase()}"
                     compose.onNodeWithText("Подключено", useUnmergedTree = true).assertIsDisplayed()
-                    val on = capture("$prefix-on.png")
+                    val on = captureUiProof(compose, "$prefix-on.png")
                     try {
                         compose.runOnIdle { connected = false }
                         compose.onNodeWithText("Отключено", useUnmergedTree = true).assertIsDisplayed()
                         compose.onNodeWithText("00:02:55", useUnmergedTree = true).assertDoesNotExist()
-                        val off = capture("$prefix-off.png")
+                        val off = captureUiProof(compose, "$prefix-off.png")
                         try {
                             assertFalse("Connected and disconnected renders must differ: $prefix", on.sameAs(off))
                         } finally {
@@ -157,7 +158,7 @@ class ThemeScreenProofUiTest {
                 compose.runOnIdle { assertEquals(mode, selected) }
                 // Each frame is a fresh render of one real card. No stitched
                 // long screenshot can duplicate a title or mismatch its preview.
-                capture("theme-choice-${mode.name.lowercase()}.png", card).recycle()
+                captureUiProof(compose, "theme-choice-${mode.name.lowercase()}.png", card).recycle()
             }
             // LazyColumn's CollectionInfo has an unknown row count; its public
             // index action still verifies that no sixth/duplicate choice exists.
@@ -167,30 +168,32 @@ class ThemeScreenProofUiTest {
         }
     }
 
-    @OptIn(ExperimentalTestApi::class)
-    private fun capture(name: String, node: SemanticsNodeInteraction = compose.onRoot()): Bitmap {
-        // CI uses API 35. MediaStore keeps these synthetic screenshots after the
-        // test APK is uninstalled; the emulator runner pulls them before exit.
-        compose.waitForIdle()
-        val instrumentation = InstrumentationRegistry.getInstrumentation()
-        // Capture the synchronized Compose root, not a possibly stale compositor buffer.
-        val bitmap = node.captureToImage().asAndroidBitmap()
-        if (Build.VERSION.SDK_INT < 29) return bitmap
-        val resolver = instrumentation.targetContext.contentResolver
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, name)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/PhantomThemeProof")
-        }
-        val uri = requireNotNull(resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values))
-        try {
-            requireNotNull(resolver.openOutputStream(uri)).use {
-                assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
-            }
-        } catch (failure: Throwable) {
-            bitmap.recycle()
-            throw failure
-        }
-        return bitmap
+}
+
+@OptIn(ExperimentalTestApi::class)
+internal fun captureUiProof(compose: ComposeTestRule, name: String,
+    node: SemanticsNodeInteraction = compose.onRoot()): Bitmap {
+    // CI uses API 35. MediaStore keeps these synthetic screenshots after the
+    // test APK is uninstalled; the emulator runner pulls them before exit.
+    compose.waitForIdle()
+    val instrumentation = InstrumentationRegistry.getInstrumentation()
+    // Capture the synchronized Compose root, not a possibly stale compositor buffer.
+    val bitmap = node.captureToImage().asAndroidBitmap()
+    if (Build.VERSION.SDK_INT < 29) return bitmap
+    val resolver = instrumentation.targetContext.contentResolver
+    val values = ContentValues().apply {
+        put(MediaStore.Images.Media.DISPLAY_NAME, name)
+        put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+        put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/PhantomThemeProof")
     }
+    val uri = requireNotNull(resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values))
+    try {
+        requireNotNull(resolver.openOutputStream(uri)).use {
+            assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+        }
+    } catch (failure: Throwable) {
+        bitmap.recycle()
+        throw failure
+    }
+    return bitmap
 }

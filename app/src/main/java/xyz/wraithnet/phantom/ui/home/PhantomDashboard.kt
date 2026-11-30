@@ -754,31 +754,33 @@ private fun SubscriptionMetadataPanel(
         shape = RoundedCornerShape(10.dp), color = c.subscriptionPanelColor(),
     ) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-        // Retain both provider actions on narrow phones; decorative icons yield first.
-        val compact = maxWidth < 310.dp
-        val padding = if (compact) 6.dp else 8.dp
-        val spacing = if (compact) 4.dp else 6.dp
-        val actionCount = (if (account != null) 1 else 0) + (if (support != null) 1 else 0)
-        val cellWidth = (maxWidth - padding * 2 - 1.dp - 38.dp * actionCount - spacing * (2 + actionCount)) / 2
-        val textWidth = with(LocalDensity.current) { (cellWidth - 12.dp).roundToPx().coerceAtLeast(1) }
-        val measurer = rememberTextMeasurer()
-        val valueStyle = LocalTextStyle.current.merge(TextStyle(fontSize = 12.sp, lineHeight = 15.sp,
-            fontWeight = FontWeight.Medium))
-        val lines = listOf(traffic, remaining).maxOf { value ->
-            measurer.measure(AnnotatedString(value), style = valueStyle, maxLines = 2,
-                constraints = Constraints(maxWidth = textWidth)).lineCount
-        }.coerceIn(1, 2)
-            Row(Modifier.fillMaxWidth().padding(horizontal = if (compact) 6.dp else 8.dp, vertical = 5.dp)
-                .heightIn(min = 48.dp).height(IntrinsicSize.Min),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp)) {
-                if (account != null) IconButton(
-                    onClick = { openUrl(account) }, modifier = Modifier.size(38.dp).tvFocusRing()
-                ) {
-                    Icon(Icons.Default.Info, "Кабинет $displayName",
-                        Modifier.size(18.dp), tint = c.primary)
-                }
-                Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.SpaceBetween) {
+            // Retain both provider actions on narrow phones; decorative icons yield first.
+            val compact = maxWidth < 310.dp
+            val padding = if (compact) 6.dp else 8.dp
+            val spacing = if (compact) 4.dp else 6.dp
+            val actionCount = (if (account != null) 1 else 0) + (if (support != null) 1 else 0)
+            val cellWidth = (maxWidth - padding * 2 - 1.dp - 38.dp * actionCount - spacing * (2 + actionCount)) / 2
+            val density = LocalDensity.current
+            val measurer = rememberTextMeasurer()
+            val valueStyle = LocalTextStyle.current.merge(TextStyle(fontSize = 12.sp, lineHeight = 15.sp,
+                fontWeight = FontWeight.Medium))
+            // NBSP alone cannot prevent Android's emergency character wrapping
+            // when a whole quantity is wider than its column. Keep the same pills
+            // and action buttons, stacking the two values only when needed.
+            val minimumTextWidth = (traffic.split(" / ") + remaining).maxOf { value ->
+                measurer.measure(AnnotatedString(value), style = valueStyle,
+                    softWrap = false, maxLines = 1).size.width
+            }
+            val stacked = minimumTextWidth > with(density) { (cellWidth - 12.dp).roundToPx() }
+            val valueWidth = if (stacked) maxWidth - padding * 2 - 38.dp * actionCount - spacing * actionCount
+                else cellWidth
+            val textWidth = with(density) { (valueWidth - 12.dp).roundToPx().coerceAtLeast(1) }
+            val lines = listOf(traffic, remaining).maxOf { value ->
+                measurer.measure(AnnotatedString(value), style = valueStyle, maxLines = 2,
+                    constraints = Constraints(maxWidth = textWidth)).lineCount
+            }.coerceIn(1, 2)
+            val trafficCell: @Composable (Modifier) -> Unit = { modifier ->
+                Column(modifier, verticalArrangement = Arrangement.SpaceBetween) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (!compact) {
                             Icon(Icons.Default.Storage, null, Modifier.size(13.dp), tint = c.onSurfaceVariant)
@@ -789,9 +791,10 @@ private fun SubscriptionMetadataPanel(
                     Spacer(Modifier.height(3.dp))
                     SubscriptionValuePill(traffic, lines)
                 }
-                Box(Modifier.width(1.dp).height(32.dp).background(c.outline.copy(alpha = .55f)))
+            }
+            val expiryCell: @Composable (Modifier) -> Unit = { modifier ->
                 Column(
-                    Modifier.weight(1f).fillMaxHeight().heightIn(min = 48.dp).tvFocusRing()
+                    modifier.heightIn(min = 48.dp).tvFocusRing()
                         .clickable(onClick = toggle)
                         .semantics { contentDescription = "Подробнее о $displayName" },
                     verticalArrangement = Arrangement.SpaceBetween,
@@ -808,6 +811,28 @@ private fun SubscriptionMetadataPanel(
                     }
                     Spacer(Modifier.height(3.dp))
                     SubscriptionValuePill(remaining, lines)
+                }
+            }
+            Row(Modifier.fillMaxWidth().padding(horizontal = padding, vertical = 5.dp)
+                .heightIn(min = 48.dp).height(IntrinsicSize.Min),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(spacing)) {
+                if (account != null) IconButton(
+                    onClick = { openUrl(account) }, modifier = Modifier.size(38.dp).tvFocusRing()
+                ) {
+                    Icon(Icons.Default.Info, "Кабинет $displayName",
+                        Modifier.size(18.dp), tint = c.primary)
+                }
+                if (stacked) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        trafficCell(Modifier.fillMaxWidth())
+                        HorizontalDivider(color = c.outline.copy(alpha = .55f))
+                        expiryCell(Modifier.fillMaxWidth())
+                    }
+                } else {
+                    trafficCell(Modifier.weight(1f).fillMaxHeight())
+                    Box(Modifier.width(1.dp).height(32.dp).background(c.outline.copy(alpha = .55f)))
+                    expiryCell(Modifier.weight(1f).fillMaxHeight())
                 }
                 if (support != null) IconButton(
                     onClick = { openUrl(support) }, modifier = Modifier.size(38.dp).tvFocusRing()
