@@ -1208,6 +1208,11 @@ def run(args, receipt, ui, folder):
             assert (previous["version"], previous["version_code"]) == ("0.3.47", 74)
         receipt["updater_under_test"] = previous
         stage_previous(args.previous, previous, receipt)
+        # Android TV API30 kills the package when REQUEST_INSTALL_PACKAGES
+        # changes (confirmed ApplicationExitInfo, reason 13). Set the cold
+        # permission state before any baseline UI work, not after export.
+        if ui_only_tv:
+            adb("shell", "appops", "set", PACKAGE, "REQUEST_INSTALL_PACKAGES", "deny")
         selected = seed_ui_data(ui, (previous["version"], previous["version_code"]),
                                 inspect_private=not ui_only_tv)
         if ui_only_tv:
@@ -1217,9 +1222,12 @@ def run(args, receipt, ui, folder):
             network(True)
             receipt["geo_assets_before"] = verify_geo_assets_after_ui_start(
                 ui, args.previous, previous["version_code"], legacy=True)
-            network(False)
+            # Keep the physical network that was already restored for the
+            # cold geo-assets START/STOP. Do not bounce Wi-Fi again just
+            # before the real release metadata request.
         receipt["install_source"] = PACKAGE
-        adb("shell", "appops", "set", PACKAGE, "REQUEST_INSTALL_PACKAGES", "deny")
+        if not ui_only_tv:
+            adb("shell", "appops", "set", PACKAGE, "REQUEST_INSTALL_PACKAGES", "deny")
         patch = None
         if args.mode in ("published", "published-full"):
             release = public_release()
@@ -1239,8 +1247,32 @@ def run(args, receipt, ui, folder):
             ui.tap("Настройки")
             ui.tap_node(ui.scroll_to("О приложении"))
             network(True)
+            # Observe the actual default network before asking the app to
+            # query GitHub. No HTTP interception, cache seeding or retry tap.
+            deadline = time.monotonic() + 30
+            while True:
+                connectivity = adb("shell", "dumpsys", "connectivity", timeout=8)
+                active = re.search(r"(?m)^\s*Active default network:\s*(\d+)\s*$", connectivity)
+                if active is not None:
+                    break
+                assert time.monotonic() < deadline, "Android has no physical default network before update check"
+                time.sleep(.25)
+            (ui.evidence / "before-update-connectivity.txt").write_text(connectivity)
+            assert not re.search(r"(?m)^\d+:\s+tun\d+(?:@[^:]+)?:", adb("shell", "ip", "-o", "link", "show", timeout=8)), "A fixture VPN is still active during OTA"
             ui.tap_node(ui.scroll_to("Проверить обновление приложения"))
-            ui.wait("Обновление Phantom", seconds=60)
+            deadline = time.monotonic() + 60
+            while True:
+                tree = ui.tree()
+                if ui.named(tree, "Обновление Phantom", {PACKAGE}) is not None:
+                    break
+                for error_label in ("Не удалось проверить обновления. Проверьте соединение.", "Установлена актуальная версия"):
+                    if ui.named(tree, error_label, {PACKAGE}) is not None:
+                        ui.capture("update-check-terminal-message", tree)
+                        raise AssertionError("Android update check returned: " + error_label)
+                if time.monotonic() >= deadline:
+                    ui.capture("update-check-timeout", tree)
+                    raise AssertionError("Missing visible UI element: Обновление Phantom")
+                time.sleep(.3)
             ui.wait("Версия " + info["version"])
             ui.capture("official-update-offer")
             update_button = ui.wait("Обновить")
