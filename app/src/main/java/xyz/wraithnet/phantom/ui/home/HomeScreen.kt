@@ -103,6 +103,7 @@ import xyz.wraithnet.phantom.data.SubscriptionMutations
 import xyz.wraithnet.phantom.data.SubscriptionQuickImport
 import xyz.wraithnet.phantom.data.SubscriptionStore
 import xyz.wraithnet.phantom.data.DurablePreferences
+import xyz.wraithnet.phantom.data.LanRouting
 import xyz.wraithnet.phantom.service.PhantomVpnService
 import xyz.wraithnet.phantom.ui.theme.PhantomThemeMode
 import xyz.wraithnet.phantom.ui.theme.SettingsIconAccent
@@ -1858,6 +1859,29 @@ private fun PhantomSettings(
             }
         }
     }
+    var allowLan by remember { mutableStateOf(prefs.getBoolean(LanRouting.PREF_KEY, false)) }
+    var lanSaving by remember { mutableStateOf(false) }
+    fun changeLan(value: Boolean) {
+        if (lanSaving) return
+        lanSaving = true
+        settingsScope.launch {
+            try {
+                settingsChanges.withLock {
+                    withContext(Dispatchers.IO) {
+                        DurablePreferences.write(prefs, mapOf(LanRouting.PREF_KEY to value))
+                    }
+                    allowLan = value
+                }
+                android.widget.Toast.makeText(context,
+                    "Применится при следующем подключении VPN",
+                    android.widget.Toast.LENGTH_SHORT).show()
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (error: Exception) {
+                android.widget.Toast.makeText(context, error.message ?: "Не удалось сохранить настройку",
+                    android.widget.Toast.LENGTH_LONG).show()
+            } finally { lanSaving = false }
+        }
+    }
     var bootConnect by remember { mutableStateOf(prefs.getBoolean(VpnBootPolicy.PREF_KEY, false)) }
     var autoApkUpdates by remember { mutableStateOf(prefs.getBoolean("auto_apk_updates", true)) }
     var betaApkUpdates by remember { mutableStateOf(
@@ -2092,7 +2116,7 @@ private fun PhantomSettings(
         ) {
             item(key = "settings-network") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SettingsTile("Подключение", "DNS, фрагментация TLS", Icons.Default.Tune,
+                    SettingsTile("Подключение", "DNS, TLS, Kill Switch, LAN", Icons.Default.Tune,
                         modifier = Modifier.focusRequester(connectionFocus)
                             .onFocusChanged { connectionHasFocus = it.hasFocus },
                         wide = true, expanded = group == "network") { toggle("network") }
@@ -2108,6 +2132,47 @@ private fun PhantomSettings(
                             .onFocusChanged { pingHasFocus = it.hasFocus }) {
                         pingHasFocus = false
                         showPing = true
+                    }
+                    // A normal VPN app cannot enable Android's system lockdown itself.
+                    // Open its real controls instead of displaying a misleading switch.
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 66.dp).tvFocusRing()
+                            .clickable { openSystemSettings(Settings.ACTION_VPN_SETTINGS) }
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Lock, null, Modifier.size(23.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.width(16.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Kill Switch", fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                            Spacer(Modifier.height(4.dp))
+                            Text("Блокировать интернет без VPN. В Android включите «Всегда включённый VPN» и «Блокировать соединения без VPN».",
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Icon(Icons.Default.ChevronRight, null, Modifier.size(22.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 66.dp).tvFocusRing()
+                            .toggleable(value = allowLan, enabled = !lanSaving,
+                                role = Role.Switch, onValueChange = ::changeLan)
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Link, null, Modifier.size(23.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.width(16.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Разрешить LAN подключения", fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium)
+                            Spacer(Modifier.height(4.dp))
+                            Text("Локальная сеть вне туннеля. При системной блокировке без VPN доступ может быть ограничен. При следующем подключении.",
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(checked = allowLan, onCheckedChange = null, enabled = !lanSaving)
                     }
                     // Keep the existing touch-only Switch behavior on phones/tablets.
                     // A remote can toggle the entire row on Android TV.

@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Bundle
 import xyz.wraithnet.phantom.data.DurablePreferences
 import xyz.wraithnet.phantom.data.AppRouting
+import xyz.wraithnet.phantom.data.LanRouting
 import xyz.wraithnet.phantom.data.FragmentationOptions
 import xyz.wraithnet.phantom.data.VpnDnsSettings
 
@@ -26,6 +27,7 @@ internal object VpnSettingsBridge {
         val applications: Set<String>,
         val keepActive: Boolean,
         val uiVisible: Boolean,
+        val allowLan: Boolean = false,
     )
 
     private fun uri(context: Context) = Uri.parse("content://${context.packageName}.vpn-settings")
@@ -76,7 +78,8 @@ internal object VpnSettingsBridge {
         }
         return Snapshot(dns, fragment, routingMode,
             b.getStringArrayList("applications").orEmpty().toSet(),
-            b.getBoolean("keepActive", false), b.getBoolean("uiVisible", false))
+            b.getBoolean("keepActive", false), b.getBoolean("uiVisible", false),
+            b.getBoolean("allowLan", false))
     }
 }
 
@@ -140,6 +143,7 @@ class VpnSettingsProvider : ContentProvider() {
             putStringArrayList("applications", ArrayList(AppRouting.packages(context)))
             putBoolean("keepActive", prefs.getBoolean("keep_active", false))
             putBoolean("uiVisible", prefs.getBoolean("ui_visible", false))
+            putBoolean("allowLan", prefs.getBoolean(LanRouting.PREF_KEY, false))
         }
     }
 

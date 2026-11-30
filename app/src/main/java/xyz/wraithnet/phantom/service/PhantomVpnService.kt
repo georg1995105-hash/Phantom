@@ -35,6 +35,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import xyz.wraithnet.phantom.data.ActiveVpnSubscriptionProxy
 import xyz.wraithnet.phantom.data.AppRouting
+import xyz.wraithnet.phantom.data.LanRouting
 import xyz.wraithnet.phantom.data.FragmentationOptions
 import xyz.wraithnet.phantom.data.TrafficBytes
 import xyz.wraithnet.phantom.data.TrafficRates
@@ -397,9 +398,16 @@ class PhantomVpnService : VpnService() {
                 .setSession("Phantom")
                 .setMtu(1400)
                 .addAddress("10.111.0.2", 30)
-                .addRoute("0.0.0.0", 0)
                 .addAddress("fd00:1111::2", 64)
-                .addRoute("::", 0)
+            // The user's explicit LAN exception never overrides Android lockdown.
+            // On API 26–28 Android itself enforces its system block.
+            val allowLan = settings.allowLan &&
+                !(Build.VERSION.SDK_INT >= 29 && isLockdownEnabled)
+            // DNS has already passed profile preflight and is a numeric address.
+            // Keep configured DNS and the VPN's internal ranges inside the TUN.
+            LanRouting.routes(allowLan, settings.dns.addresses().map {
+                InetAddress.getByName(it)
+            }).forEach { builder.addRoute(it.address, it.prefixLength) }
             AppRouting.apply(this, builder, settings.routeMode, settings.applications)
             profile to builder
         } catch (e: Exception) {

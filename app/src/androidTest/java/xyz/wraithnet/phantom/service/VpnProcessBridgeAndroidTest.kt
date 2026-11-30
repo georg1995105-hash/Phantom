@@ -44,6 +44,7 @@ class VpnProcessBridgeAndroidTest {
                 .putString("app_route_mode", "exclude")
                 .putStringSet("app_route_packages", setOf("com.example.synthetic"))
                 .putBoolean("keep_active", true)
+                .putBoolean("allow_lan", true)
                 .commit()
             val snapshot = VpnSettingsBridge.read(context)
             assertEquals("GOOGLE", snapshot.dns.mode.name)
@@ -51,6 +52,9 @@ class VpnProcessBridgeAndroidTest {
             assertEquals("exclude", snapshot.routeMode)
             assertEquals(setOf("com.example.synthetic"), snapshot.applications)
             assertTrue(snapshot.keepActive)
+            assertTrue(snapshot.allowLan)
+            assertTrue(prefs.edit().remove("allow_lan").commit())
+            assertFalse(VpnSettingsBridge.read(context).allowLan)
         } finally {
             val editor = prefs.edit().clear()
             for ((key, value) in old) when (value) {
