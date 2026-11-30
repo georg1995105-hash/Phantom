@@ -1279,7 +1279,19 @@ def run(args, receipt, ui, folder):
                 assert time.monotonic() < deadline, "Android has no physical default network before update check"
                 time.sleep(.25)
             (ui.evidence / "before-update-connectivity.txt").write_text(connectivity)
-            assert not re.search(r"(?m)^\d+:\s+tun\d+(?:@[^:]+)?:", adb("shell", "ip", "-o", "link", "show", timeout=8)), "A fixture VPN is still active during OTA"
+            if ui_only_tv:
+                # The production TV user image denies shell netlink access.
+                # Use the actual ConnectivityService current network records,
+                # not historical network requests, to establish no active VPN.
+                current = connectivity.split("Current Networks:", 1)
+                assert len(current) == 2, "Missing current network records"
+                records = re.findall(r"(?m)^\s*NetworkAgentInfo\{[^\n]+", current[1].split("Restrict background:", 1)[0])
+                assert records, "Missing live network agents"
+                default_records = [line for line in records if re.search(r"\bnetwork\{" + active.group(1) + r"\}", line)]
+                assert len(default_records) == 1 and "NOT_VPN" in default_records[0], "Default network is not physical"
+                assert all("NOT_VPN" in line and not re.search(r"InterfaceName:\s*tun\d+\b", line) for line in records), "A fixture VPN is still active during OTA"
+            else:
+                assert not re.search(r"(?m)^\d+:\s+tun\d+(?:@[^:]+)?:", adb("shell", "ip", "-o", "link", "show", timeout=8)), "A fixture VPN is still active during OTA"
             ui.tap_node(ui.scroll_to("Проверить обновление приложения"))
             deadline = time.monotonic() + 60
             while True:
