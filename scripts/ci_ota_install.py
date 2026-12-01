@@ -366,7 +366,23 @@ def wait_for_update_offer(ui):
 
 
 def require_root(receipt):
-    response = adb("root", timeout=15)
+    # AVD boot completion can race the adb daemon handshake. Retry only the
+    # explicit offline/no-device transport error for a bounded 15 seconds;
+    # reject production images without root, unrelated adb failures and
+    # non-root UID exactly as before.
+    root_deadline = time.monotonic() + 15
+    while True:
+        try:
+            response = adb("root", timeout=8)
+            break
+        except subprocess.CalledProcessError as error:
+            message = (error.output or "").lower()
+            offline = ("device offline" in message or "no devices/emulators found" in message)
+            if not offline or time.monotonic() >= root_deadline:
+                raise
+            receipt.setdefault("adb_root_transport_retries", 0)
+            receipt["adb_root_transport_retries"] += 1
+            time.sleep(.5)
     receipt["adb_root_response"] = response
     adb("wait-for-device", timeout=15)
     deadline = time.monotonic() + 10
