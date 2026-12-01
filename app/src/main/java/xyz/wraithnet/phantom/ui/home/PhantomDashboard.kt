@@ -205,7 +205,9 @@ internal fun PageTitle(
         if (page == Destination.HOME && (exit != null || checkingExit)) {
             Spacer(Modifier.width(8.dp))
             Column(
-                Modifier.widthIn(max = 166.dp).clickable(enabled = exit != null, onClick = openExit),
+                Modifier.widthIn(max = 166.dp).heightIn(min = 34.dp)
+                    .clickable(enabled = exit != null, onClick = openExit),
+                verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.End
             ) {
                 if (exit != null) {
@@ -216,7 +218,7 @@ internal fun PageTitle(
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                         fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else {
-                    Text("Определение сети…", fontSize = 11.sp,
+                    Text("Определение сети…", fontSize = 11.sp, maxLines = 1,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
@@ -305,7 +307,7 @@ internal fun ConnectionPage(status: String,
                 }
             }
             Spacer(Modifier.height(if (embedded) 10.dp else 16.dp))
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            Row(Modifier.fillMaxWidth().heightIn(min = 24.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center) {
                 if (connected) {
                     Icon(Icons.Default.CheckCircle, null, Modifier.size(17.dp), tint = c.primary)
@@ -440,6 +442,8 @@ internal fun ServersPage(
     header: (@Composable () -> Unit)? = null,
     footer: (@Composable () -> Unit)? = null,
     listState: LazyListState? = null,
+    activeSelected: Pair<Subscription, ServerProfile>? = null,
+    activeTransport: String? = null,
 ) {
     val uiVisible = rememberUiVisible()
     val expansion = rememberSubscriptionExpansionStore()
@@ -569,7 +573,12 @@ internal fun ServersPage(
                             Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
                                 Text(if (single) owner.customTitle ?: displayServerName(server) else displayServerName(server),
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Caption(rememberProtocolLabel(server))
+                                val observed = activeTransport.takeIf {
+                                    activeSelected?.first?.id == owner.id && activeSelected?.second?.id == server.id
+                                }
+                                Text(rememberProtocolLabel(server, observed).ifEmpty { " " },
+                                    color = c.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 if (tv) Caption(SubscriptionPingText.display(latency[id], measuring[id] == server.raw))
                             }
                             if (!tv) {

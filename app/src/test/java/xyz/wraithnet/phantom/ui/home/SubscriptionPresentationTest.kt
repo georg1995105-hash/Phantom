@@ -17,10 +17,10 @@ class SubscriptionPresentationTest {
         assertNull(fetcher.matchingProviderJson("invalid", listOf("Автовыбор")))
     }
 
-    @Test fun mixedProviderJsonDoesNotClaimItsFirstProtocol() {
+    @Test fun automaticProfileWaitsForObservedTransport() {
         val profile = xyz.wraithnet.phantom.data.ServerProfile("1", "Автовыбор", "xray",
             raw = """{"outbounds":[{"protocol":"shadowsocks"},{"protocol":"vless"}]}""")
-        assertEquals("Xray JSON", protocolLabel(profile))
+        assertEquals("", protocolLabel(profile))
     }
 
     @Test fun updateIntervalsKeepTheirPrecision() {

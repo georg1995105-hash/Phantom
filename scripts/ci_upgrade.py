@@ -1034,6 +1034,11 @@ node("Подключено")
 verify_tun_transfer()
 verify_tun_transfer("through-tun.phantom.test")
 print("Android system DNS resolved the provider-only name and transferred data through TUN", flush=True)
+# This profile has multiple outbounds; only the XHTTP fallback carried user traffic.
+visible_after_scroll("Выбрать сервер Автовыбор")
+node("XHTTP", attempts=10)
+show_servers()
+
 # Lose the physical network, regain it, then prove the requested VPN still transports bytes.
 adb("shell", "svc", "data", "disable")
 adb("shell", "svc", "wifi", "disable")

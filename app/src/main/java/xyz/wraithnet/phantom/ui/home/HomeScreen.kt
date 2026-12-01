@@ -149,6 +149,7 @@ fun HomeScreen(
     externalImport: String? = null,
     onExternalImportConsumed: () -> Unit = {},
     vpnStatus: String = "disconnected",
+    activeTransport: String? = null,
     vpnError: String = "",
     downloadBytes: Long = -1L,
     uploadBytes: Long = -1L,
@@ -1005,7 +1006,6 @@ fun HomeScreen(
             scope.launch { snackbar.showSnackbar("Этот протокол пока не поддерживается") }
         } else {
             val generation = ++selectionGeneration
-            val ownerChanged = selectedMatch?.first?.id != owner.id
             scope.launch {
                 try {
                     // Confirm encrypted storage before changing selection or reconnecting.
@@ -1022,12 +1022,15 @@ fun HomeScreen(
                             "selected_subscription_id" to owner.id), "Не удалось сохранить выбранный сервер")
                     }
                     if (generation != selectionGeneration) return@launch
+                    val profileDigest = withContext(Dispatchers.Default) {
+                        ActiveVpnSubscriptionProxy.digestForProfile(server.raw)
+                    }
+                    if (generation != selectionGeneration) return@launch
                     val changed = selectedMatch?.first?.id != owner.id || selected?.id != server.id ||
-                        activeProfileDigest != ActiveVpnSubscriptionProxy.digestForProfile(server.raw)
+                        activeProfileDigest != profileDigest
                     selectedId = server.id
                     selectedSubId = owner.id
                     softTap()
-                    if (ownerChanged && !tv && !wideTablet) unifiedHomeListState.scrollToItem(0)
                     if (changed && vpnStatus in setOf("connected", "degraded", "starting")) onStartVpn(server.raw)
                 } catch (cancel: CancellationException) { throw cancel }
                 catch (error: Exception) {
@@ -1038,6 +1041,8 @@ fun HomeScreen(
     }
     BackHandler(enabled = tab != Destination.HOME) { if (!deviceMutationBusy) tab = Destination.HOME }
     var showErrorDetails by remember { mutableStateOf(false) }
+    val displayVpnStatus = if (vpnStatus == "degraded" && connectedSinceElapsed == 0L && vpnError.isBlank())
+        "starting" else vpnStatus
     LaunchedEffect(tv, tab) {
         if (tv && tab == Destination.SERVERS) tab = Destination.HOME
     }
@@ -1105,7 +1110,7 @@ fun HomeScreen(
                 Destination.HOME, Destination.SERVERS -> {
                     if ((tv || wideTablet) && tab == Destination.HOME) {
                         WideHomeDashboard(
-                            status = vpnStatus,
+                            status = displayVpnStatus,
                             selected = selectedMatch,
                             download = downloadBytes,
                             upload = uploadBytes,
@@ -1113,6 +1118,7 @@ fun HomeScreen(
                             connectedSinceElapsed = connectedSinceElapsed,
                             activeServerName = activeServerName,
                             activeSelected = activeMatch,
+                            activeTransport = activeTransport,
                             subscriptions = subscriptions,
                             pinnedId = pinnedSubId,
                             favorites = favorites,
@@ -1165,7 +1171,7 @@ fun HomeScreen(
                                     exit = if (vpnStatus == "connected") exitNetwork else null,
                                     checkingExit = vpnStatus == "connected" && exitLoading,
                                     openExit = { exitDetails = true })
-                                ConnectionPage(vpnStatus, 0L,
+                                ConnectionPage(displayVpnStatus, 0L,
                                     connectedSinceElapsed = connectedSinceElapsed,
                                                     toggle = {
                                                         softTap()
@@ -1199,7 +1205,8 @@ fun HomeScreen(
                                 hasSubscriptions = true,
                                 importing = importBusy)
                         }),
-                        listState = if (tv) null else unifiedHomeListState)
+                        listState = if (tv) null else unifiedHomeListState,
+                        activeSelected = activeMatch, activeTransport = activeTransport)
                         }
                     }
                 }
@@ -1790,6 +1797,7 @@ private fun funActionRow(
 internal fun protocolLabel(server: ServerProfile): String {
     val scheme = server.scheme.lowercase(Locale.ROOT)
     val json = scheme in setOf("xray", "json")
+    if (json && ProfileSelection.isProviderAutomatic(server)) return ""
     val fallback = when (scheme) {
         "hysteria", "hysteria2", "hy2" -> "Hysteria2"
         "ss" -> "Shadowsocks"

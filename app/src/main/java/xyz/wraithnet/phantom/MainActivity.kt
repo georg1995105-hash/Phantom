@@ -51,6 +51,7 @@ class MainActivity : ComponentActivity() {
     private var statusGeneration = 0L
     private var commandGeneration = 0L
     private val activeProfileDigest = mutableStateOf<String?>(null)
+    private val transportSample = mutableStateOf<Pair<Long, String>?>(null)
     private val activeServerName = mutableStateOf("")
     private val vpnStatus = mutableStateOf(PhantomVpnService.STATUS_DISCONNECTED)
     private val vpnError = mutableStateOf("")
@@ -77,6 +78,10 @@ class MainActivity : ComponentActivity() {
     private val vpnReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == PhantomVpnService.ACTION_TRAFFIC) {
+                val since = intent.getLongExtra(PhantomVpnService.EXTRA_CONNECTED_SINCE, 0L)
+                val transport = intent.getStringExtra(PhantomVpnService.EXTRA_TRANSPORT)
+                if (since > 0 && transport != null && since == connectedSinceElapsed.longValue &&
+                    PhantomVpnService.isTunnelActive(vpnStatus.value)) transportSample.value = since to transport
                 downloadBytes.longValue = intent.getLongExtra(PhantomVpnService.EXTRA_DOWNLOAD_BYTES, -1L)
                 uploadBytes.longValue = intent.getLongExtra(PhantomVpnService.EXTRA_UPLOAD_BYTES, -1L)
                 return
@@ -155,6 +160,9 @@ class MainActivity : ComponentActivity() {
                     connectedSinceElapsed = connectedSinceElapsed.longValue,
                     activeProfileDigest = activeProfileDigest.value,
                     activeServerName = activeServerName.value,
+                    activeTransport = transportSample.value?.takeIf {
+                        it.first == connectedSinceElapsed.longValue && PhantomVpnService.isTunnelActive(vpnStatus.value)
+                    }?.second,
                     onStartVpn = ::requestVpn,
                     onStopVpn = ::stopVpnService,
                     onThemeChange = { next ->
