@@ -21,7 +21,13 @@ internal object ConnectivityProbeRace {
                 // the provider-observer retry delay on the later single checks.
                 delay(step.pauseBeforeMs + index * 200L)
                 val result = try { Result.success(probe(step)) }
-                    catch (cancel: CancellationException) { throw cancel }
+                    catch (cancel: CancellationException) {
+                        // A child cancelled independently does not cancel its
+                        // coroutineScope. Publish cancellation so receive cannot
+                        // wait forever for a result that will never arrive.
+                        results.trySend(Result.failure(cancel))
+                        throw cancel
+                    }
                     catch (error: Exception) { Result.failure(error) }
                 results.send(result)
             }
@@ -30,6 +36,7 @@ internal object ConnectivityProbeRace {
         try {
             for (i in steps.indices) {
                 val result = results.receive()
+                (result.exceptionOrNull() as? CancellationException)?.let { throw it }
                 observed += result
                 if ((result.getOrNull() ?: -1L) > 0) break
             }

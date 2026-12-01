@@ -31,6 +31,16 @@ class ConnectivityProbeRaceTest {
         assertEquals(1L, results.single().getOrThrow())
     }
 
+    @Test fun independentlyCancelledProbeCannotLeaveTheCallerWaitingForAMissingResult() = runBlocking {
+        val cancelled = CancellationException("cancelled probe fixture")
+        val result = runCatching {
+            withTimeout(2_000) {
+                ConnectivityProbeRace.check(listOf(first, second)) { throw cancelled }
+            }
+        }
+        assertSame(cancelled, result.exceptionOrNull())
+    }
+
     @Test fun allFailedChecksRemainFailuresAndLaterRetryDelayIsPreserved() = runBlocking {
         val results = ConnectivityProbeRace.check(listOf(first, second)) { throw IOException("fixture") }
         assertEquals(2, results.size)
