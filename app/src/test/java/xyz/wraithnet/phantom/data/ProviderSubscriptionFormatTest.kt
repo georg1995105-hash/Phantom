@@ -1,0 +1,95 @@
+package xyz.wraithnet.phantom.data
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import java.util.Base64
+
+class ProviderSubscriptionFormatTest {
+    private fun config(name: String) = JSONObject("""{
+        "remarks":"$name",
+        "inbounds":[{"tag":"client","protocol":"socks","port":1080}],
+        "outbounds":[{"tag":"pool-a","protocol":"vless","settings":{"vnext":[{
+            "address":"192.0.2.1","port":443,"users":[{"id":"00000000-0000-4000-8000-000000000001"}]}]}},
+            {"tag":"pool-b","protocol":"vless"},{"tag":"block","protocol":"blackhole"}],
+        "routing":{"balancers":[{"tag":"auto","selector":["pool-"]}],
+            "rules":[{"type":"field","network":"tcp,udp","balancerTag":"auto"}]},
+        "burstObservatory":{"subjectSelector":["pool-"]},
+        "dns":{"servers":["1.1.1.1"]}
+    }""")
+
+    @Test fun thirdPartyBalancersDnsAndRoutesSurviveNegotiationAndTunAdaptation() {
+        val original = config("Automatic")
+        val body = JSONArray().put(original).toString()
+        val result = ProviderSubscriptionFormat.matchingJson(body, listOf("Automatic"))!!
+        val profile = SubscriptionParser.parse(result).servers.single()
+        assertEquals("xray", profile.scheme)
+        val adapted = JSONObject(XrayConfigBuilder.build(profile))
+        for (field in listOf("outbounds", "routing", "dns", "burstObservatory")) {
+            assertEquals(field, original.get(field).toString(), adapted.get(field).toString())
+        }
+    }
+
+    @Test fun providerWrappersSingleObjectsAndBase64JsonAreAccepted() {
+        val original = config("A")
+        val array = JSONArray().put(original)
+        val forms = listOf(original.toString(), JSONObject().put("configs", array).toString(),
+            JSONObject().put("servers", array).toString(),
+            Base64.getEncoder().encodeToString(array.toString().toByteArray()))
+        for (body in forms) {
+            val result = ProviderSubscriptionFormat.matchingJson(body, listOf("A"))!!
+            assertEquals(original.toString(), JSONObject(SubscriptionParser.parse(result).servers.single().raw).toString())
+        }
+    }
+
+    @Test fun alternateEndpointOrderFollowsTheOriginalSubscriptionWithoutDroppingProfiles() {
+        val result = ProviderSubscriptionFormat.matchingJson(
+            JSONArray().put(config("B")).put(config("A")).toString(), listOf("A", "B"))!!
+        assertEquals(listOf("A", "B"), SubscriptionParser.parse(result).servers.map { it.name })
+        assertNull(ProviderSubscriptionFormat.matchingJson(
+            JSONArray().put(config("A")).put(config("A")).toString(), listOf("A", "B")))
+        assertNull(ProviderSubscriptionFormat.matchingJson(
+            JSONArray().put(config("A")).toString(), listOf("A", "B")))
+    }
+
+    @Test fun errorObjectsEmptyOutboundsAndSingBoxJsonAreRejectedBeforeSaving() {
+        for (body in listOf("""{"error":"expired"}""", """{"message":"sign in"}""",
+            """{"outbounds":[]}""", """{"outbounds":[{"type":"tuic"}]}""",
+            """[{"remarks":"A","outbounds":[{}]}]""")) {
+            assertThrows(IllegalArgumentException::class.java) { SubscriptionParser.parse(body) }
+            assertNull(ProviderSubscriptionFormat.matchingJson(body, listOf("A")))
+        }
+    }
+
+    @Test fun rawXrayOutboundUsesJsonEngineAndBomWhitespaceIsAccepted() {
+        val body = """{"protocol":"vless","settings":{"vnext":[]}}"""
+        assertEquals("xray", SubscriptionParser.parse("\uFEFF \n$body").servers.single().scheme)
+        val array = JSONArray().put(config("A")).toString()
+        assertNotNull(ProviderSubscriptionFormat.matchingJson("\uFEFF \n$array", listOf("A")))
+    }
+
+    @Test fun genericProviderSavedJsonCannotDowngradeToLinksRegardlessOfUrlShape() {
+        val saved = SubscriptionParser.parse(config("A").toString())
+        val links = SubscriptionParser.parse("vless://id@192.0.2.1:443#A").servers
+        for (source in listOf("https://other.example/", "https://other.example/sub/json", "http://other.example/sub")) {
+            assertThrows(IllegalArgumentException::class.java) {
+                ProviderSubscriptionFormat.requirePreserved(saved.copy(source = source), links)
+            }
+        }
+        ProviderSubscriptionFormat.requirePreserved(saved, saved.servers)
+        ProviderSubscriptionFormat.requirePreserved(null, links)
+    }
+
+    @Test fun mixedThirdPartyLinksAndBase64RemainUsableWithoutAJsonEndpoint() {
+        val text = "vless://id@192.0.2.1:443#A\n" +
+            "hysteria2://secret@192.0.2.2:443#B\n" +
+            "tuic://00000000-0000-4000-8000-000000000002:secret@192.0.2.3:443#C\n" +
+            "anytls://secret@192.0.2.4:443#D"
+        for (input in listOf(text, Base64.getUrlEncoder().withoutPadding().encodeToString(text.toByteArray()))) {
+            val parsed = SubscriptionParser.parse(input)
+            assertEquals(listOf("vless", "hysteria2", "tuic", "anytls"), parsed.servers.map { it.scheme })
+            ProviderSubscriptionFormat.requirePreserved(parsed, parsed.servers)
+        }
+    }
+}

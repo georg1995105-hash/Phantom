@@ -48,8 +48,8 @@ def screenshot(name):
     assert Path("tv-screens/" + name + ".png").stat().st_size > 2000
 
 
-def verify_tun_transfer():
-    """A second Android UID reaches an origin routable only behind the XHTTP peer."""
+def verify_tun_transfer(protocol="XHTTP"):
+    """A second Android UID reaches an origin routable only behind the test peer."""
     payload = secrets.token_bytes(1048576)
     request = ("POST /VpnTransfer HTTP/1.1\r\nHost: 198.18.0.1:34301\r\n"
                f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode() + payload
@@ -58,10 +58,11 @@ def verify_tun_transfer():
         ["adb", "shell", "-T", "toybox", "nc", "-w", "5", "-W", "12", "198.18.0.1", "34301"],
         input=request, capture_output=True, timeout=25)
     headers, _, body = response.stdout.partition(b"\r\n\r\n")
-    assert (response.returncode == 0 and re.match(rb"HTTP/1\.[01] 200\b", headers) and
-            body == hashlib.sha256(payload).digest() * 32768), (
-        f"TV TUN transfer failed: code={response.returncode}, bytes={len(body)}")
-    print(f"TV signed APK: second UID transferred 1 MiB up/down through TUN and XHTTP in "
+    if not (response.returncode == 0 and re.match(rb"HTTP/1\.[01] 200\b", headers) and
+            body == hashlib.sha256(payload).digest() * 32768):
+        report_singbox_exit()
+        raise AssertionError(f"TV TUN transfer failed: code={response.returncode}, bytes={len(body)}")
+    print(f"TV signed APK: second UID transferred 1 MiB up/down through TUN and {protocol} in "
           f"{time.monotonic() - started:.2f}s", flush=True)
 
 
@@ -296,26 +297,25 @@ def report_singbox_exit():
              if re.search(r"Fatal signal|SIGABRT|SIGSEGV|Abort message|FATAL EXCEPTION|"
                           r"panic:|runtime:|libbox|libgojni|AndroidRuntime", s, re.I)]
     print("TV crash signatures:", fatal[-25:], flush=True)
-    if page_size_16k:
-        # libbox redirects Go's crash output to its app-private file. A Go
-        # fatal signal can therefore leave the Android crash buffer empty.
-        report = read("shell", "su", "0", "head", "-c", "32768",
-                      f"/data/user/0/{PACKAGE}/files/singbox/CrashReport-.log")
-        frames = []
-        for line in report:
-            value = line.strip()
-            if re.match(r"^(?:fatal error:|panic:|runtime:|SIG[A-Z]+\b|\[signal |unexpected fault)", value):
-                frames.append(redact(value))
-            elif re.match(r"^(?:created by )?[\w./-]+[.(]", value) and "(" in value:
-                frames.append(redact(value.split("(", 1)[0]))
-            elif source := re.search(r"([^/\s]+\.(?:go|s|c):\d+)\b", value):
-                frames.append(source.group(1))
-        print("16 KiB signed APK Go crash frames:", frames[:36], flush=True)
-        system = read("logcat", "-b", "all", "-d", "-v", "brief")
-        errors = [redact(line) for line in system if re.search(
-            r"\bcrash_dump(?:32|64)?\b|\btombstoned\b|Fatal signal|SIGSEGV|"
-            r"(?:libbox|singbox).*?(?:failed|died|killed|crash|panic|SIGSEGV)", line, re.I)]
-        print("16 KiB Android crash diagnostics:", errors[-32:], flush=True)
+    # libbox redirects Go's crash output to its app-private file. A Go
+    # fatal signal can therefore leave the Android crash buffer empty.
+    report = read("shell", "su", "0", "head", "-c", "32768",
+                  f"/data/user/0/{PACKAGE}/files/singbox/CrashReport-.log")
+    frames = []
+    for line in report:
+        value = line.strip()
+        if re.match(r"^(?:fatal error:|panic:|runtime:|SIG[A-Z]+\b|\[signal |unexpected fault)", value):
+            frames.append(redact(value))
+        elif re.match(r"^(?:created by )?[\w./-]+[.(]", value) and "(" in value:
+            frames.append(redact(value.split("(", 1)[0]))
+        elif source := re.search(r"([^/\s]+\.(?:go|s|c):\d+)\b", value):
+            frames.append(source.group(1))
+    print("Signed APK Go crash frames:", frames[:36], flush=True)
+    system = read("logcat", "-b", "all", "-d", "-v", "brief")
+    errors = [redact(line) for line in system if re.search(
+        r"\bcrash_dump(?:32|64)?\b|\btombstoned\b|Fatal signal|SIGSEGV|"
+        r"(?:libbox|singbox).*?(?:failed|died|killed|crash|panic|SIGSEGV)", line, re.I)]
+    print("Android crash diagnostics:", errors[-32:], flush=True)
 
 
 def wait_label(label):
@@ -472,16 +472,20 @@ for index, (protocol, label) in enumerate(protocol_cases):
         wait_power_focus()
         key("DPAD_CENTER")
     try:
-        # On wide TV the state is inside the clickable power control. Its
-        # semantics action changes from "Подключить" to "Отключить".
-        wait_label("Подключено" if page_size_16k else "Отключить VPN")
+        # The disconnect action is also present in degraded/recovery state.
+        # Only the verified status proves that this transport has connected.
+        wait_label("Подключено")
     except AssertionError as ex:
         raise AssertionError(f"{device} {protocol} tunnel did not connect: {ex}") from ex
-    if protocol == "VLESS-XHTTP":
-        verify_tun_transfer()
+    if protocol in ("VLESS-XHTTP", "tuic"):
+        verify_tun_transfer(protocol)
     processes = [PACKAGE]
     if protocol == "tuic":
-        worker_pid = adb("shell", "pidof", "-s", PACKAGE + ":singbox")
+        try:
+            worker_pid = adb("shell", "pidof", "-s", PACKAGE + ":singbox")
+        except subprocess.CalledProcessError:
+            report_singbox_exit()
+            raise AssertionError(f"{device} TUIC worker disappeared after verified connection")
         assert worker_pid.isdecimal()
         processes.append(worker_pid)
     for process in processes:

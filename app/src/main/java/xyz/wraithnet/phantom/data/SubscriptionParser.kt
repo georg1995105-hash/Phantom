@@ -8,7 +8,7 @@ object SubscriptionParser {
     fun parse(input: String, title: String? = null): Subscription {
         require(input.length <= JsonInputBudget.PROFILE_BYTES &&
             Utf8Size.of(input) <= JsonInputBudget.PROFILE_BYTES) { "Подписка слишком большая" }
-        val normalized = input.trim().removePrefix("\uFEFF")
+        val normalized = input.trim().removePrefix("\uFEFF").trimStart()
         require(normalized.isNotEmpty()) { "Вставьте ссылку или конфигурацию" }
 
         val decoded = decodeIfBase64(normalized)
@@ -86,18 +86,23 @@ object SubscriptionParser {
     }
 
     private fun parseJsonConfig(config: JSONObject, index: Int): ServerProfile {
+        val outbounds = config.optJSONArray("outbounds")
+        require(if (config.has("outbounds")) outbounds != null && outbounds.length() > 0 &&
+            (0 until outbounds.length()).all { !outbounds.optJSONObject(it)?.optString("protocol").isNullOrBlank() }
+            else config.optString("protocol").isNotBlank()) {
+            "Не найден профиль Xray JSON. Нужна полная конфигурация Xray или поддерживаемые ссылки серверов."
+        }
         val remark = config.optString("remarks")
             .ifBlank { config.optString("name") }
             .ifBlank { config.optString("tag") }
             .ifBlank { "Сервер ${index + 1}" }
         require(remark.length <= 4096) { "Название сервера слишком длинное" }
-        val outbound = config.optJSONArray("outbounds")?.optJSONObject(0) ?: config
-        val type = if (config.has("outbounds")) "xray" else outbound.optString("protocol").ifBlank { outbound.optString("type", "xray") }
+        val outbound = outbounds?.optJSONObject(0) ?: config
         val address = outbound.optString("address").ifBlank { outbound.optString("server") }
         return ServerProfile(
             id = "json-$index-${remark.hashCode()}",
             name = remark,
-            scheme = type,
+            scheme = "xray",
             address = address,
             port = outbound.optInt("port").takeIf { it > 0 },
             raw = config.toString(),
@@ -108,7 +113,7 @@ object SubscriptionParser {
     private fun decodeIfBase64(value: String): String {
         if (value.startsWith("http://") || value.startsWith("https://") || value.contains("://")) return value
         return runCatching {
-            val decoded = ShareLinkCodec.base64Text(value).trim().removePrefix("\uFEFF")
+            val decoded = ShareLinkCodec.base64Text(value).trim().removePrefix("\uFEFF").trimStart()
             if (decoded.startsWith("{") || decoded.startsWith("[") ||
                 decoded.lineSequence().any {
                     val scheme = it.trim().substringBefore("://", "").lowercase()

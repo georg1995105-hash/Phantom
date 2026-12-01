@@ -67,12 +67,12 @@ object SubscriptionFetcher {
             callTimeoutMs = if (manual) 15_000L else 60_000L, vpnRoute = vpnRoute, manual = manual
         ) { response -> readSubscription(response, url, previous) }
         val source = url.toHttpUrl()
-        if (usesProviderJson(url) || !source.isHttps || source.pathSegments.lastOrNull { it.isNotBlank() }
-                in listOf(null, "json") || primary.body.trimStart().firstOrNull() in listOf('{', '[')) return primary
         val links = withContext(Dispatchers.Default) { SubscriptionParser.parse(primary.body).servers }
-        if (links.any { it.scheme == "xray" }) return primary
+        val canNegotiate = !usesProviderJson(url) && source.isHttps &&
+            source.pathSegments.lastOrNull { it.isNotBlank() } !in listOf(null, "json") &&
+            links.none { it.scheme == "xray" }
         val candidate = source.newBuilder().encodedPath(source.encodedPath.trimEnd('/') + "/json").build()
-        val full = try {
+        val full = if (!canNegotiate) null else try {
             PhantomHttp.get(context, candidate.toString(), headers, callTimeoutMs = 4_000L,
                 vpnRoute = vpnRoute, manual = true, allowRedirects = false) { response ->
                 val body = response.body?.byteStream()?.use {
@@ -88,25 +88,12 @@ object SubscriptionFetcher {
             null
         }
         if (full != null) return primary.copy(body = full)
-        require(previous?.servers?.any { it.scheme == "xray" } != true) {
-            "Провайдер вернул только ссылки. Сохранённая JSON-конфигурация оставлена без изменений."
-        }
+        ProviderSubscriptionFormat.requirePreserved(previous?.takeIf { it.source == url }, links)
         return primary
     }
 
-    internal fun matchingProviderJson(body: String, names: List<String>): String? {
-        val text = body.trim().removePrefix("\uFEFF")
-        if (!text.startsWith("[")) return null
-        JsonInputBudget.validate(text)
-        val configs = try { JSONArray(text) } catch (_: org.json.JSONException) { return null }
-        if (configs.length() != names.size || names.isEmpty()) return null
-        for (index in names.indices) {
-            val config = configs.optJSONObject(index) ?: return null
-            if (config.optString("remarks") != names[index] ||
-                (config.optJSONArray("outbounds")?.length() ?: 0) == 0) return null
-        }
-        return text
-    }
+    internal fun matchingProviderJson(body: String, names: List<String>): String? =
+        ProviderSubscriptionFormat.matchingJson(body, names)
 
     private fun readSubscription(response: okhttp3.Response, url: String,
         previous: Subscription?): DownloadedSubscription {
