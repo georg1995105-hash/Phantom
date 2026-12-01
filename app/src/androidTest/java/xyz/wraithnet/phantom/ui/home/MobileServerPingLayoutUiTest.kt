@@ -72,13 +72,13 @@ class MobileServerPingLayoutUiTest {
             }
         }
         compose.waitUntil(5_000) {
-            compose.onAllNodesWithText("VLESS · XHTTP · REALITY", useUnmergedTree = true)
+            compose.onAllNodesWithText("VLESS · XHTTP · REALITY · JSON", useUnmergedTree = true)
                 .fetchSemanticsNodes().isNotEmpty()
         }
         fun assertAligned(value: String, starDescription: String) {
             val name = compose.onNodeWithText("Финляндия", useUnmergedTree = true)
                 .assertIsDisplayed().getUnclippedBoundsInRoot()
-            val protocol = compose.onNodeWithText("VLESS · XHTTP · REALITY", useUnmergedTree = true)
+            val protocol = compose.onNodeWithText("VLESS · XHTTP · REALITY · JSON", useUnmergedTree = true)
                 .assertIsDisplayed().getUnclippedBoundsInRoot()
             val ping = compose.onNode(
                 hasText(value) and hasAnyAncestor(hasContentDescription("Выбрать сервер Финляндия")),

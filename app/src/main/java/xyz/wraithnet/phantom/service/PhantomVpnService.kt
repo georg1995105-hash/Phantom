@@ -889,7 +889,7 @@ class PhantomVpnService : VpnService() {
                 .getOrDefault(emptyList())
             var verified = false
             var checked = 0
-            var failure = "контрольный HTTPS-адрес не подтвердил ответ"
+            val failures = linkedMapOf<String, Int>()
             for (step in checks) {
                 if (!isActive || revokedByAndroid || epoch != commandEpoch.get()) return@launch
                 if (step.pauseBeforeMs > 0L) delay(step.pauseBeforeMs)
@@ -904,7 +904,7 @@ class PhantomVpnService : VpnService() {
                     break
                 }
                 // No URLs, credentials, or arbitrary native exception messages.
-                failure = when (val error = result.exceptionOrNull()) {
+                val failure = when (val error = result.exceptionOrNull()) {
                     is java.net.SocketTimeoutException,
                     is java.io.InterruptedIOException -> "тайм-аут HTTPS"
                     is java.net.UnknownHostException -> "ошибка DNS"
@@ -914,8 +914,10 @@ class PhantomVpnService : VpnService() {
                     null -> "неверный ответ контрольного HTTPS-адреса"
                     else -> "ошибка проверки HTTPS"
                 }
+                failures[failure] = (failures[failure] ?: 0) + 1
             }
             if (!isActive || revokedByAndroid || epoch != commandEpoch.get()) return@launch
+            val failure = failures.entries.joinToString { (reason, count) -> "$reason × $count" }
             val diagnosis = if (verified) "" else if (singBoxPort != null) {
                 // Native worker health is a separate signal. Avoid another
                 // long external probe on the startup critical path.

@@ -1788,25 +1788,30 @@ private fun funActionRow(
 }
 
 internal fun protocolLabel(server: ServerProfile): String {
-    if (server.scheme.lowercase() !in setOf("xray", "json")) return when (server.scheme.lowercase()) {
+    val scheme = server.scheme.lowercase(Locale.ROOT)
+    val json = scheme in setOf("xray", "json")
+    val fallback = when (scheme) {
         "hysteria", "hysteria2", "hy2" -> "Hysteria2"
-        else -> server.scheme.uppercase()
+        "ss" -> "Shadowsocks"
+        else -> scheme.uppercase(Locale.ROOT)
+    }
+    if (!json && scheme !in setOf("vless", "vmess", "trojan")) return fallback
+    fun describe(proxy: JSONObject): String {
+        val stream = proxy.optJSONObject("streamSettings")
+        return listOf(proxy.optString("protocol"), stream?.optString("network"),
+            stream?.optString("security")).filterNot {
+            it.isNullOrBlank() || it.equals("none", true)
+        }.joinToString(" · ") { it!!.uppercase(Locale.ROOT) }
     }
     return runCatching {
+        if (!json) return@runCatching describe(xyz.wraithnet.phantom.data.XrayConfigBuilder.shareOutbound(server))
         val root = JSONObject(server.raw)
-        val array = root.optJSONArray("outbounds")
-        val proxy = (0 until (array?.length() ?: 0)).mapNotNull { array?.optJSONObject(it) }
-            .firstOrNull { it.optString("protocol") !in setOf("freedom", "blackhole", "dns") }
-            ?: root
-        val protocol = proxy.optString("protocol").ifBlank { "Xray" }
-        val stream = proxy.optJSONObject("streamSettings")
-        val transport = stream?.optString("method")?.ifBlank { stream.optString("network") }
-        val security = stream?.optString("security")
-        listOf(protocol, transport, security)
-            .filterNot { it.isNullOrBlank() || it.equals("none", true) || it.equals("raw", true) }
-            .map { it!!.uppercase(Locale.ROOT) }
-            .distinct().joinToString(" · ").ifBlank { "Xray" }
-    }.getOrDefault("Xray")
+        val outbounds = root.optJSONArray("outbounds") ?: return@runCatching "Xray JSON"
+        val variants = (0 until outbounds.length()).mapNotNull { outbounds.optJSONObject(it) }
+            .filter { it.optString("protocol") !in setOf("freedom", "blackhole", "dns", "loopback") }
+            .map(::describe).filter(String::isNotBlank).distinct()
+        variants.singleOrNull()?.let { "$it · JSON" } ?: "Xray JSON"
+    }.getOrDefault(fallback)
 }
 
 internal fun sizeLabel(bytes: Long): String {

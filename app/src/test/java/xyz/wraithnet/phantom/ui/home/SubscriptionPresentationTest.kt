@@ -8,6 +8,12 @@ import xyz.wraithnet.phantom.data.Subscription
 import org.junit.Test
 
 class SubscriptionPresentationTest {
+    @Test fun mixedProviderJsonDoesNotClaimItsFirstProtocol() {
+        val profile = xyz.wraithnet.phantom.data.ServerProfile("1", "Автовыбор", "xray",
+            raw = """{"outbounds":[{"protocol":"shadowsocks"},{"protocol":"vless"}]}""")
+        assertEquals("Xray JSON", protocolLabel(profile))
+    }
+
     @Test fun updateIntervalsKeepTheirPrecision() {
         assertEquals("Каждый час", intervalLabel(3600))
         assertEquals("Каждые 2 ч.", intervalLabel(7200))

@@ -61,7 +61,7 @@ object SubscriptionFetcher {
             "x-device-os" to "Android",
             "x-device-model" to Build.MODEL,
             "x-ver-os" to (Build.VERSION.RELEASE ?: "unknown"),
-            "Accept" to "text/plain, application/json, */*",
+            "Accept" to "application/json, text/plain;q=0.9, */*;q=0.1",
         ),
         callTimeoutMs = if (manual) 15_000L else 60_000L,
         vpnRoute = vpnRoute,
