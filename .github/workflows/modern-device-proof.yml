@@ -691,7 +691,8 @@ jobs:
             fresh-full) ;;
             *) printf 'Refusing unspecified OTA scenario: %s\n' "$OTA_MODE" >&2; exit 1 ;;
           esac
-          if [[ "$OTA_MODE" == published && "$OTA_DEVICE" == phone && "$BASELINE_TAG" == v0.3.47 ]]; then
+          if [[ "$OTA_MODE" == published && "$OTA_DEVICE" == phone && "$BASELINE_TAG" == v0.3.47 ]] &&
+              grep -Eq '^[[:space:]]*versionName = "0\.3\.48"$' app/build.gradle.kts; then
             args+=(--verify-geo-assets)
           fi
           python3 -u scripts/ci_ota_install.py "${args[@]}" 2>&1 | tee "$evidence/scenario.log"
