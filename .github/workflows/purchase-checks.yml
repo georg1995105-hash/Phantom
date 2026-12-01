@@ -87,7 +87,7 @@ jobs:
             test -n "$FOCUSED_UI_CLASSES";
             ./gradlew --no-daemon --max-workers=1 -PnativeSmoke "-Pandroid.testInstrumentationRunnerArguments.class=$FOCUSED_UI_CLASSES" :app:connectedDebugAndroidTest;
             elif [ "${{ contains(github.event.pull_request.labels.*.name, 'full-device-ci') }}" = true ]; then
-            ./gradlew --no-daemon --max-workers=1 -PnativeSmoke -Pandroid.testInstrumentationRunnerArguments.class=xyz.wraithnet.phantom.ui.NativeDevicesUiTest,xyz.wraithnet.phantom.ui.NativePurchaseUiTest,xyz.wraithnet.phantom.ui.SubscriptionStorefrontUiTest,xyz.wraithnet.phantom.ui.MultipleSubscriptionsUiTest,xyz.wraithnet.phantom.ui.UnifiedHomeScrollUiTest,xyz.wraithnet.phantom.ui.home.TvSubscriptionTextUiTest,xyz.wraithnet.phantom.data.NativeCheckoutPersistenceTest,xyz.wraithnet.phantom.data.PurchaseVaultTest,xyz.wraithnet.phantom.data.SubscriptionStoreSafetyTest,xyz.wraithnet.phantom.data.PhantomBackupRestoreTest :app:connectedDebugAndroidTest;
+            ./gradlew --no-daemon --max-workers=1 -PnativeSmoke -Pandroid.testInstrumentationRunnerArguments.class=xyz.wraithnet.phantom.ui.NativeDevicesUiTest,xyz.wraithnet.phantom.ui.NativePurchaseUiTest,xyz.wraithnet.phantom.ui.SubscriptionStorefrontUiTest,xyz.wraithnet.phantom.ui.MultipleSubscriptionsUiTest,xyz.wraithnet.phantom.ui.UnifiedHomeScrollUiTest,xyz.wraithnet.phantom.ui.home.MobileServerPingLayoutUiTest,xyz.wraithnet.phantom.ui.home.TvSubscriptionTextUiTest,xyz.wraithnet.phantom.data.NativeCheckoutPersistenceTest,xyz.wraithnet.phantom.data.PurchaseVaultTest,xyz.wraithnet.phantom.data.SubscriptionStoreSafetyTest,xyz.wraithnet.phantom.data.PhantomBackupRestoreTest :app:connectedDebugAndroidTest;
             adb shell wm size 1920x1200;
             adb shell wm density 240;
             ./gradlew --no-daemon --max-workers=1 -PnativeSmoke -Pandroid.testInstrumentationRunnerArguments.class=xyz.wraithnet.phantom.ui.NativeDevicesUiTest,xyz.wraithnet.phantom.ui.NativePurchaseUiTest :app:connectedDebugAndroidTest;
@@ -102,7 +102,7 @@ jobs:
             if [ "${{ contains(github.event.pull_request.labels.*.name, 'native-focus-ci') }}" = true ]; then
             addressed_ui=,xyz.wraithnet.phantom.ui.UiBoundaryRegressionTest,xyz.wraithnet.phantom.ui.SubscriptionMetadataPanelUiTest,xyz.wraithnet.phantom.ui.UnifiedHomeScrollUiTest,xyz.wraithnet.phantom.ui.SettingsDashboardUiTest,xyz.wraithnet.phantom.ui.ThemeScreenProofUiTest;
             fi;
-            ./gradlew --no-daemon --max-workers=1 -PnativeSmoke "-Pandroid.testInstrumentationRunnerArguments.class=$access,$purchase,$sberpay,$bank_browser,$renewal,$dismiss$addressed_ui" :app:connectedDebugAndroidTest;
+            ./gradlew --no-daemon --max-workers=1 -PnativeSmoke "-Pandroid.testInstrumentationRunnerArguments.class=$access,$purchase,$sberpay,$bank_browser,$renewal,$dismiss$addressed_ui,xyz.wraithnet.phantom.ui.home.MobileServerPingLayoutUiTest" :app:connectedDebugAndroidTest;
             fi
       - name: Keep actual instrumentation results
         if: always()
