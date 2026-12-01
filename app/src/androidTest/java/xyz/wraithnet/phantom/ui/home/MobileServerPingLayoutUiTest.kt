@@ -56,7 +56,7 @@ class MobileServerPingLayoutUiTest {
                                 Column {
                                     PageTitle(Destination.HOME)
                                     ConnectionPage(status.value, 37, {}, null, true, embedded = true,
-                        subscriptionLabel = "VpnKavkaz 🚀", serverLabel = "🇳🇱 Нидерланды")
+                        subscriptionLabel = "VpnKavkaz 🚀", serverLabel = "🌐 Автовыбор")
                                 }
                             })
                     }
@@ -79,7 +79,7 @@ class MobileServerPingLayoutUiTest {
             MaterialTheme {
                 Box(Modifier.width(360.dp)) {
                     ConnectionPage(status.value, 37, {}, null, true, embedded = true,
-                                        subscriptionLabel = "VpnKavkaz 🚀", serverLabel = "🌐 Автовыбор")
+                                        subscriptionLabel = "VpnKavkaz 🚀", serverLabel = "🇳🇱 Нидерланды")
                 }
             }
         }
