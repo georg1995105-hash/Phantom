@@ -1009,7 +1009,45 @@ node("Подключено")
 node("Germany-TUIC-v5")
 show_servers()
 screenshot("forest-servers")
-tap_in_list("Выбрать сервер Sweden-AnyTLS")
+# Observe the running, officially signed APK without navigating away or resetting
+# scroll between the tap and geometry checks. Compose tests cover each transient
+# state deterministically; these samples cover the real service/Activity path.
+switch_label = "Выбрать сервер Sweden-AnyTLS"
+visible_after_scroll(switch_label)
+layout_evidence = Path("upgrade-screens")
+layout_evidence.mkdir(exist_ok=True)
+def visible_server_rows(root):
+    rows = {}
+    for item in root.iter("node"):
+        labels = item.get("content-desc", "").splitlines()
+        label = next((value for value in labels if value.startswith("Выбрать сервер ")), None)
+        if label is not None and item.get("package") == PACKAGE:
+            rows[label] = tile_bounds(item)
+    return rows
+
+before_switch_xml = fresh_ui_xml(PACKAGE)
+(layout_evidence / "switch-before.xml").write_text(before_switch_xml)
+anchored_rows = visible_server_rows(ET.fromstring(before_switch_xml))
+assert switch_label in anchored_rows, "Switch target must be visible before the tap"
+screenshot("switch-before")
+tap(switch_label)
+layout_samples = []
+for sample in range(5):
+    switch_xml = fresh_ui_xml(PACKAGE)
+    (layout_evidence / f"switch-sample-{sample}.xml").write_text(switch_xml)
+    root = ET.fromstring(switch_xml)
+    rows = visible_server_rows(root)
+    texts = [item.get("text", "") for item in root.iter("node") if item.get("package") == PACKAGE]
+    layout_samples.append({"sample": sample, "before": anchored_rows, "after": rows,
+                           "status": [value for value in texts if value in
+                                      ("Подключение…", "Проверка связи…", "Подключено")]})
+    (layout_evidence / "switch-layout.json").write_text(json.dumps(layout_samples, ensure_ascii=False, indent=2))
+    assert "Причина ошибки" not in texts, "Normal country switching displayed an error action"
+    assert all(rows.get(label) == bounds for label, bounds in anchored_rows.items()), (
+        "Visible server rows moved while switching country: " + repr(layout_samples[-1]))
+    time.sleep(.25)
+screenshot("switch-after")
+print("Signed APK: visible server rows retained their bounds through country switching", flush=True)
 tap("Главная")
 node("Sweden-AnyTLS", forbidden="Причина ошибки")
 node("Подключено", forbidden="Причина ошибки")
