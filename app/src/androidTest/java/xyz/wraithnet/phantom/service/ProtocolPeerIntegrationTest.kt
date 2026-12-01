@@ -25,11 +25,28 @@ class ProtocolPeerIntegrationTest {
         val body = assets.open("provider-balance.json").bufferedReader().use { it.readText() }
         val profile = SubscriptionParser.parse(body).servers.single()
         val config = JSONObject(XrayConfigBuilder.build(profile))
-        val port = ServerSocket(0).use { it.localPort }
-        // Exercise the effective routing in the real core without changing Android VPN consent.
-        val inbound = config.getJSONArray("inbounds").getJSONObject(0)
+        val (port, tcpPort) = ServerSocket(0).use { first ->
+            ServerSocket(0).use { second -> first.localPort to second.localPort }
+        }
+        // Two local HTTP inputs make the route change deterministic in the same
+        // running core. The first still uses the real provider balancer and its fallback.
+        val inbounds = config.getJSONArray("inbounds")
+        val inbound = inbounds.getJSONObject(0)
         inbound.put("protocol", "http").put("listen", "127.0.0.1").put("port", port)
         inbound.remove("settings")
+        inbounds.put(JSONObject().put("tag", "test-tcp").put("protocol", "http")
+            .put("listen", "127.0.0.1").put("port", tcpPort))
+        val cases = JSONObject(assets.open("peers.json").bufferedReader().use { it.readText() })
+        val tcpProfile = SubscriptionParser.parse(cases.getString("VLESS-TCP")).servers.single()
+        config.getJSONArray("outbounds").put(XrayConfigBuilder.shareOutbound(tcpProfile).put("tag", "test-tcp-egress"))
+        val routing = config.getJSONObject("routing")
+        val previousRules = routing.getJSONArray("rules")
+        val rules = JSONArray().put(JSONObject().put("type", "field")
+            .put("inboundTag", JSONArray().put("test-tcp")).put("outboundTag", "test-tcp-egress"))
+        for (i in 0 until previousRules.length()) rules.put(previousRules.getJSONObject(i))
+        routing.put("rules", rules)
+        val serialized = config.toString()
+        val counters = XrayTransportCounters.fromConfig(serialized)
         XrayEnvironment.initialize(instrumentation.targetContext)
         val core = Libv2ray.newCoreController(object : CoreCallbackHandler {
             override fun startup(): Long = 0
@@ -37,16 +54,21 @@ class ProtocolPeerIntegrationTest {
             override fun onEmitStatus(code: Long, message: String): Long = 0
         })
         try {
-            core.startLoop(config.toString(), 0)
-            val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port))
-            val request = URL("http://127.0.0.1:34301/ProviderRouting").openConnection(proxy)
-                as HttpURLConnection
-            try {
-                request.connectTimeout = 4_000
-                request.readTimeout = 4_000
-                assertEquals(204, request.responseCode)
-            } finally {
-                request.disconnect()
+            core.startLoop(serialized, 0)
+            for ((inputPort, transport) in listOf(port to "XHTTP", tcpPort to "TCP", port to "XHTTP")) {
+                core.queryAllOutboundTrafficStats()
+                val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", inputPort))
+                val request = URL("http://127.0.0.1:34301/ProviderRouting").openConnection(proxy)
+                    as HttpURLConnection
+                try {
+                    request.connectTimeout = 4_000
+                    request.readTimeout = 4_000
+                    assertEquals(204, request.responseCode)
+                } finally {
+                    request.disconnect()
+                }
+                assertEquals("Observed transport must follow the actual native traffic", transport,
+                    counters.observed(core.queryAllOutboundTrafficStats()))
             }
         } finally {
             core.stopLoop()

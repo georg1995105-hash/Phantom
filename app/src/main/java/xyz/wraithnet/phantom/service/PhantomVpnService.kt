@@ -448,8 +448,8 @@ class PhantomVpnService : VpnService() {
         val previousClosed = stopLocked(false, preserveBlocking = true)
         sessionServerName = VpnServerLabel.fromRaw(raw)
         sessionShortName = VpnServerLabel.short(sessionServerName)
-        if (blockingInterface != null)
-            setState(STATUS_DEGRADED, "Переключение сервера: трафик временно заблокирован")
+        // A protected handover is pending, not a connection failure.
+        if (blockingInterface != null) setState(STATUS_DEGRADED)
         else setState(STATUS_STARTING)
         updateNotification(if (blockingInterface != null) "VPN · переключение" else "VPN · подключение")
         try {
@@ -1167,7 +1167,8 @@ class PhantomVpnService : VpnService() {
             while (isActive) {
                 delay(1500L)
                 val worker = mutex.withLock { if (running) controller else null } ?: continue
-                val delta = worker.traffic()
+                val sample = worker.traffic()
+                val delta = sample?.bytes
                 mutex.withLock {
                     if (!running || controller !== worker) return@withLock
                     val now = SystemClock.elapsedRealtime()
@@ -1180,6 +1181,8 @@ class PhantomVpnService : VpnService() {
                             .putExtra(EXTRA_UPLOAD_BYTES, sessionBytes?.upload ?: -1L)
                             .putExtra(EXTRA_DOWNLOAD_BPS, rate?.downloadBytesPerSecond ?: -1L)
                             .putExtra(EXTRA_UPLOAD_BPS, rate?.uploadBytesPerSecond ?: -1L)
+                            .putExtra(EXTRA_CONNECTED_SINCE, connectedSince)
+                            .putExtra(EXTRA_TRANSPORT, sample?.transport)
                     )
                 }
             }
@@ -1353,6 +1356,7 @@ class PhantomVpnService : VpnService() {
         const val EXTRA_DOWNLOAD_BYTES = "session_download_bytes"
         const val EXTRA_UPLOAD_BYTES = "session_upload_bytes"
         const val EXTRA_DOWNLOAD_BPS = "download_bytes_per_second"
+        const val EXTRA_TRANSPORT = "active_transport"
         const val EXTRA_UPLOAD_BPS = "upload_bytes_per_second"
         const val EXTRA_CONNECTED_SINCE = "connected_since_elapsed"
         const val EXTRA_PROFILE = "profile"

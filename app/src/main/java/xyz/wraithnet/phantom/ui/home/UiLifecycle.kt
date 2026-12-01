@@ -13,12 +13,15 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import xyz.wraithnet.phantom.data.ServerProfile
+import xyz.wraithnet.phantom.data.ProfileSelection
 import java.util.Locale
 
 /** Full provider JSON can be large; only a small fallback label is derived on Main. */
 @Composable
-internal fun rememberProtocolLabel(server: ServerProfile?): String {
+internal fun rememberProtocolLabel(server: ServerProfile?, observedTransport: String? = null): String {
     if (server == null) return ""
+    if ((server.scheme.equals("xray", true) || server.scheme.equals("json", true)) &&
+        ProfileSelection.isProviderAutomatic(server)) return observedTransport.orEmpty()
     var label by remember(server.raw, server.scheme) { mutableStateOf(server.scheme.uppercase(Locale.ROOT)) }
     LaunchedEffect(server.raw, server.scheme) {
         label = withContext(Dispatchers.Default) { protocolLabel(server) }

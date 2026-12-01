@@ -118,16 +118,19 @@ internal class XrayBridge(private val context: Context, private val onUnexpected
         } finally { waiting = emptyList() }
     }
 
-    fun traffic(): TrafficBytes? {
+    data class TrafficSample(val bytes: TrafficBytes, val transport: String?)
+
+    fun traffic(): TrafficSample? {
         val remote = peer ?: return null
         val done = CountDownLatch(1)
-        val result = AtomicReference<TrafficBytes?>(null)
+        val result = AtomicReference<TrafficSample?>(null)
         val response = Messenger(object : Handler(Looper.getMainLooper()) {
             override fun handleMessage(message: Message) {
                 if (message.what == XrayWorkerService.STATS_RESULT && message.arg1 == workerPid) {
                     val down = message.data.getLong(XrayWorkerService.DOWNLOAD, -1)
                     val up = message.data.getLong(XrayWorkerService.UPLOAD, -1)
-                    if (down >= 0 && up >= 0) result.set(TrafficBytes(down, up))
+                    if (down >= 0 && up >= 0) result.set(TrafficSample(
+                        TrafficBytes(down, up), message.data.getString(XrayWorkerService.TRANSPORT)))
                 }
                 done.countDown()
             }

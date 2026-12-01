@@ -29,6 +29,7 @@ class XrayWorkerService : Service() {
     @Volatile private var bound = false
     @Volatile private var destroyed = false
     @Volatile private var core: CoreController? = null
+    private var transports = XrayTransportCounters(emptyMap())
     private var tun: ParcelFileDescriptor? = null
     private val orphan = Runnable {
         if (!bound && !destroyed) retire()
@@ -110,6 +111,7 @@ class XrayWorkerService : Service() {
                                 override fun shutdown() = 0L
                                 override fun onEmitStatus(code: Long, message: String) = 0L
                             })
+                            transports = XrayTransportCounters.fromConfig(json)
                             core = controller
                             controller.startLoop(json, tunnel.fd)
                             if (!destroyed && owner == session) reply(recipient, STARTED)
@@ -135,10 +137,12 @@ class XrayWorkerService : Service() {
                         reply(recipient, ERROR)
                     } else if (!submit {
                         try {
-                            val bytes = runCatching { core?.queryAllOutboundTrafficStats()?.let(TrafficRates::bytesFromReport) }.getOrNull()
+                            val report = runCatching { core?.queryAllOutboundTrafficStats() }.getOrNull()
+                            val bytes = report?.let(TrafficRates::bytesFromReport)
                             reply(recipient, STATS_RESULT, Bundle().apply {
                                 putLong(DOWNLOAD, bytes?.download ?: -1L)
                                 putLong(UPLOAD, bytes?.upload ?: -1L)
+                                if (bytes != null && report != null) putString(TRANSPORT, transports.observed(report))
                             })
                         } finally { statsInFlight.set(false) }
                     }) {
@@ -189,5 +193,6 @@ class XrayWorkerService : Service() {
         const val TEST_DELAY = "test_start_delay"
         const val DOWNLOAD = "download"
         const val UPLOAD = "upload"
+        const val TRANSPORT = "transport"
     }
 }

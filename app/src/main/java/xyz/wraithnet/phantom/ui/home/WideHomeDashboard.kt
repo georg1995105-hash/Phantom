@@ -66,6 +66,7 @@ internal fun WideHomeDashboard(
     connectedSinceElapsed: Long = 0L,
     activeServerName: String = "",
     activeSelected: Pair<Subscription, ServerProfile>? = null,
+    activeTransport: String? = null,
     subscriptions: List<Subscription>,
     pinnedId: String?,
     favorites: Set<String>,
@@ -282,7 +283,7 @@ internal fun WideHomeDashboard(
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = if (tv) 3 else 1, overflow = TextOverflow.Ellipsis)
                         }
-                        Text(rememberProtocolLabel(shown?.second),
+                        Text(rememberProtocolLabel(shown?.second, activeTransport.takeIf { active }),
                             color = scheme.onSurfaceVariant, fontSize = 12.sp,
                             maxLines = if (tv) 3 else 1, overflow = TextOverflow.Ellipsis)
                         Spacer(Modifier.height(7.dp))
@@ -540,7 +541,10 @@ internal fun WideHomeDashboard(
                                                         else FontWeight.Medium,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis)
-                                                Text(rememberProtocolLabel(server),
+                                                val observed = activeTransport.takeIf {
+                                                    activeSelected?.first?.id == owner.id && activeSelected?.second?.id == server.id
+                                                }
+                                                Text(rememberProtocolLabel(server, observed).ifEmpty { " " },
                                                     fontSize = 10.sp,
                                                     maxLines = if (tv) 3 else 1,
                                                     overflow = TextOverflow.Ellipsis,

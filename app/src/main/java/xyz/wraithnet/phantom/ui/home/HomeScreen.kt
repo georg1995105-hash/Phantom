@@ -149,6 +149,7 @@ fun HomeScreen(
     externalImport: String? = null,
     onExternalImportConsumed: () -> Unit = {},
     vpnStatus: String = "disconnected",
+    activeTransport: String? = null,
     vpnError: String = "",
     downloadBytes: Long = -1L,
     uploadBytes: Long = -1L,
@@ -240,7 +241,8 @@ fun HomeScreen(
     var pinnedSubId by remember { mutableStateOf(prefs.getString("pinned_sub_id", null)) }
     val selectedMatch = ProfileSelection.resolve(subscriptions, selectedSubId, selectedId, pinnedSubId)
     val selected = selectedMatch?.second
-    var activeMatch by remember { mutableStateOf<Pair<Subscription, ServerProfile>?>(null) }
+    // Never attribute the new session's counters to the previously matched row.
+    var activeMatch by remember(activeProfileDigest) { mutableStateOf<Pair<Subscription, ServerProfile>?>(null) }
     LaunchedEffect(subscriptions, activeProfileDigest) {
         activeMatch = withContext(Dispatchers.Default) {
             activeProfileDigest?.let { digest ->
@@ -330,14 +332,14 @@ fun HomeScreen(
     var checkedExitAt by remember { mutableLongStateOf(0L) }
     // The app UID is outside Android TUN. Never request network identity without
     // the active authenticated proxy: it would show the mobile/Wi-Fi provider.
-    LaunchedEffect(tab, vpnStatus, activeMatch?.second?.raw, connectedSinceElapsed, uiVisible) {
-        val profile = activeMatch?.second?.raw
-        if (vpnStatus != "connected" || profile.isNullOrBlank() || connectedSinceElapsed <= 0L) {
+    LaunchedEffect(tab, vpnStatus, activeProfileDigest, connectedSinceElapsed, uiVisible) {
+        val profileDigest = activeProfileDigest
+        if (vpnStatus != "connected" || profileDigest.isNullOrBlank() || connectedSinceElapsed <= 0L) {
             exitNetwork = null
             exitLoading = false
             checkedExitKey = null
         } else if (tab == Destination.HOME && uiVisible) {
-            val key = profile + ":" + connectedSinceElapsed
+            val key = "$profileDigest:$connectedSinceElapsed"
             val now = SystemClock.elapsedRealtime()
             if (key != checkedExitKey || now - checkedExitAt > 10 * 60_000L) {
                 exitNetwork = null
@@ -345,7 +347,7 @@ fun HomeScreen(
                 checkedExitKey = key
                 checkedExitAt = now
                 try {
-                    exitNetwork = ExitNetworkLookup.query(context, profile)
+                    exitNetwork = ExitNetworkLookup.query(context, profileDigest)
                 } finally {
                     exitLoading = false
                 }
@@ -1000,44 +1002,67 @@ fun HomeScreen(
     val wideTablet = !tv &&
         LocalConfiguration.current.smallestScreenWidthDp >= 600
     var selectionGeneration by remember { mutableLongStateOf(0L) }
+    var stopGeneration by remember { mutableLongStateOf(0L) }
+    val selectionWrites = remember { Mutex() }
+    val latestStatus by rememberUpdatedState(vpnStatus)
+    val latestActiveDigest by rememberUpdatedState(activeProfileDigest)
+    fun stopFromHome() {
+        // A selection already saving may still become the default for the next start.
+        // It must not turn a VPN back on after the user pressed Stop.
+        stopGeneration++
+        onStopVpn()
+    }
     val onServerPicked: (Subscription, ServerProfile) -> Unit = { owner, server ->
         if (!ProtocolSupport.isSupported(server.scheme)) {
             scope.launch { snackbar.showSnackbar("Этот протокол пока не поддерживается") }
         } else {
             val generation = ++selectionGeneration
-            val ownerChanged = selectedMatch?.first?.id != owner.id
+            val stopAtPick = stopGeneration
             scope.launch {
                 try {
-                    // Confirm encrypted storage before changing selection or reconnecting.
-                    persist { current ->
-                        require(current.any { it.id == owner.id && it.source == owner.source &&
-                            it.servers.any { profile -> profile.id == server.id && profile.raw == server.raw } }) {
-                            "Список серверов изменился. Выберите сервер ещё раз."
+                    selectionWrites.withLock {
+                        if (generation != selectionGeneration) return@withLock
+                        // Confirm encrypted storage before changing selection or reconnecting.
+                        persist { current ->
+                            require(current.any { it.id == owner.id && it.source == owner.source &&
+                                it.servers.any { profile -> profile.id == server.id && profile.raw == server.raw } }) {
+                                "Список серверов изменился. Выберите сервер ещё раз."
+                            }
+                            current.map {
+                                if (it.id == owner.id && it.selectedServerId != server.id) it.copy(selectedServerId = server.id)
+                                else it
+                            }
                         }
-                        current.map { if (it.id == owner.id) it.copy(selectedServerId = server.id) else it }
+                        if (generation != selectionGeneration) return@withLock
+                        val profileDigest = withContext(Dispatchers.IO) {
+                            DurablePreferences.write(prefs, mapOf("selected_server_id" to server.id,
+                                "selected_subscription_id" to owner.id), "Не удалось сохранить выбранный сервер")
+                            ActiveVpnSubscriptionProxy.digestForProfile(server.raw)
+                        }
+                        if (generation != selectionGeneration) return@withLock
+                        val changed = selectedSubId != owner.id || selectedId != server.id ||
+                            latestActiveDigest != profileDigest
+                        selectedId = server.id
+                        selectedSubId = owner.id
+                        softTap()
+                        if (changed && stopAtPick == stopGeneration &&
+                            (PhantomVpnService.isTunnelActive(latestStatus) || latestStatus == PhantomVpnService.STATUS_STARTING)) {
+                            onStartVpn(server.raw)
+                        }
                     }
-                    if (generation != selectionGeneration) return@launch
-                    withContext(Dispatchers.IO) {
-                        DurablePreferences.write(prefs, mapOf("selected_server_id" to server.id,
-                            "selected_subscription_id" to owner.id), "Не удалось сохранить выбранный сервер")
-                    }
-                    if (generation != selectionGeneration) return@launch
-                    val changed = selectedMatch?.first?.id != owner.id || selected?.id != server.id ||
-                        activeProfileDigest != ActiveVpnSubscriptionProxy.digestForProfile(server.raw)
-                    selectedId = server.id
-                    selectedSubId = owner.id
-                    softTap()
-                    if (ownerChanged && !tv && !wideTablet) unifiedHomeListState.scrollToItem(0)
-                    if (changed && vpnStatus in setOf("connected", "degraded", "starting")) onStartVpn(server.raw)
                 } catch (cancel: CancellationException) { throw cancel }
                 catch (error: Exception) {
-                    snackbar.showSnackbar(error.message ?: "Не удалось сохранить выбранный сервер")
+                    if (generation == selectionGeneration) {
+                        snackbar.showSnackbar(error.message ?: "Не удалось сохранить выбранный сервер")
+                    }
                 }
             }
         }
     }
     BackHandler(enabled = tab != Destination.HOME) { if (!deviceMutationBusy) tab = Destination.HOME }
     var showErrorDetails by remember { mutableStateOf(false) }
+    val displayVpnStatus = if (vpnStatus == "degraded" && connectedSinceElapsed == 0L && vpnError.isBlank())
+        "starting" else vpnStatus
     LaunchedEffect(tv, tab) {
         if (tv && tab == Destination.SERVERS) tab = Destination.HOME
     }
@@ -1105,7 +1130,7 @@ fun HomeScreen(
                 Destination.HOME, Destination.SERVERS -> {
                     if ((tv || wideTablet) && tab == Destination.HOME) {
                         WideHomeDashboard(
-                            status = vpnStatus,
+                            status = displayVpnStatus,
                             selected = selectedMatch,
                             download = downloadBytes,
                             upload = uploadBytes,
@@ -1113,6 +1138,7 @@ fun HomeScreen(
                             connectedSinceElapsed = connectedSinceElapsed,
                             activeServerName = activeServerName,
                             activeSelected = activeMatch,
+                            activeTransport = activeTransport,
                             subscriptions = subscriptions,
                             pinnedId = pinnedSubId,
                             favorites = favorites,
@@ -1129,7 +1155,7 @@ fun HomeScreen(
                             onToggle = {
                                 softTap()
                                 when {
-                                    (PhantomVpnService.isTunnelActive(vpnStatus) || vpnStatus == PhantomVpnService.STATUS_STARTING) -> onStopVpn()
+                                    (PhantomVpnService.isTunnelActive(vpnStatus) || vpnStatus == PhantomVpnService.STATUS_STARTING) -> stopFromHome()
                                     selected == null -> showImportMenu = true
                                     else -> onStartVpn(selected.raw)
                                 }
@@ -1165,12 +1191,12 @@ fun HomeScreen(
                                     exit = if (vpnStatus == "connected") exitNetwork else null,
                                     checkingExit = vpnStatus == "connected" && exitLoading,
                                     openExit = { exitDetails = true })
-                                ConnectionPage(vpnStatus, 0L,
+                                ConnectionPage(displayVpnStatus, 0L,
                                     connectedSinceElapsed = connectedSinceElapsed,
                                                     toggle = {
                                                         softTap()
                                                         when {
-                                                            (PhantomVpnService.isTunnelActive(vpnStatus) || vpnStatus == PhantomVpnService.STATUS_STARTING) -> onStopVpn()
+                                                            (PhantomVpnService.isTunnelActive(vpnStatus) || vpnStatus == PhantomVpnService.STATUS_STARTING) -> stopFromHome()
                                                             selected == null -> { showImportMenu = true }
                                                             else -> onStartVpn(selected.raw)
                                                         }
@@ -1199,7 +1225,8 @@ fun HomeScreen(
                                 hasSubscriptions = true,
                                 importing = importBusy)
                         }),
-                        listState = if (tv) null else unifiedHomeListState)
+                        listState = if (tv) null else unifiedHomeListState,
+                        activeSelected = activeMatch, activeTransport = activeTransport)
                         }
                     }
                 }
@@ -1740,7 +1767,7 @@ fun HomeScreen(
                     else "Удалить подписку?") },
             text = { Text("Конфигурация будет удалена с устройства.") },
             confirmButton = { TextButton(onClick = {
-                if (selectedMatch?.first?.id == id && PhantomVpnService.isTunnelActive(vpnStatus)) onStopVpn()
+                if (selectedMatch?.first?.id == id && PhantomVpnService.isTunnelActive(vpnStatus)) stopFromHome()
                 scope.launch {
                     try {
                         persist { current -> current.filterNot { sub -> sub.id == id } }
@@ -1790,6 +1817,7 @@ private fun funActionRow(
 internal fun protocolLabel(server: ServerProfile): String {
     val scheme = server.scheme.lowercase(Locale.ROOT)
     val json = scheme in setOf("xray", "json")
+    if (json && ProfileSelection.isProviderAutomatic(server)) return ""
     val fallback = when (scheme) {
         "hysteria", "hysteria2", "hy2" -> "Hysteria2"
         "ss" -> "Shadowsocks"

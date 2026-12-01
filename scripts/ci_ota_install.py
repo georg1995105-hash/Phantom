@@ -331,6 +331,40 @@ def network(enabled):
         adb("shell", "svc", medium, "enable" if enabled else "disable")
 
 
+def wait_for_public_network(evidence):
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        raw = adb("shell", "dumpsys", "connectivity", timeout=8)
+        default = re.search(r"Active default network:\s*(\d+)", raw)
+        if default:
+            marker = "network{" + default.group(1) + "}"
+            for line in raw.splitlines():
+                if line.lstrip().startswith("NetworkAgentInfo{") and marker in line:
+                    caps = set(re.findall(r"\b\w+\b", line.partition(" nc{")[2].split("}", 1)[0]))
+                    if {"NOT_VPN", "INTERNET", "VALIDATED"} <= caps:
+                        (evidence / "ota-connectivity.txt").write_text(raw)
+                        return
+        time.sleep(1)
+    (evidence / "ota-connectivity.txt").write_text(raw)
+    raise AssertionError("Android did not validate its physical default network before the public OTA check")
+
+
+def wait_for_update_offer(ui):
+    deadline = time.monotonic() + 150
+    failures = ("Не удалось проверить обновления. Проверьте соединение.",
+                "Установлена актуальная версия")
+    while time.monotonic() < deadline:
+        tree = ui.tree()
+        if ui.named(tree, "Обновление Phantom", {PACKAGE}) is not None:
+            return
+        for failure in failures:
+            if ui.named(tree, failure, {PACKAGE}) is not None:
+                ui.capture("update-check-failed", tree)
+                raise AssertionError("Public updater reported: " + failure)
+    ui.capture("update-offer-timeout", tree)
+    raise AssertionError("Public updater produced no visible update offer within 150 seconds")
+
+
 def require_root(receipt):
     response = adb("root", timeout=15)
     receipt["adb_root_response"] = response
@@ -492,7 +526,7 @@ def system_action(tree, labels):
 
 
 class OtaPhaseObserver:
-    """Bracket legacy updater file publications without changing app files.
+    """Bracket updater file publications without changing app files.
 
     .45/.46/.47 share PhantomUpdates blob e931b595262234b812234134112cbc598eebe9c3:
     patchPart.renameTo(patchFile) follows the patch SHA check; publication of
@@ -502,7 +536,7 @@ class OtaPhaseObserver:
     POLL_SECONDS = .2
     ADB_TIMEOUT = 2
 
-    def __init__(self, info, patch, timeout):
+    def __init__(self, info, patch, timeout, *, patch_removed_after_success=False):
         version, sha = info["version"], info["sha256"]
         patch_sha = patch["digest"].removeprefix("sha256:")
         assert re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", version)
@@ -526,6 +560,7 @@ class OtaPhaseObserver:
             'elif [ -e "$p" ]; then exit 73; else printf "0\\n"; fi; done'
         )
         self.timeout, self.samples, self.error = timeout, [], None
+        self.patch_removed_after_success = patch_removed_after_success
         self.stop = threading.Event()
         self.thread = None
 
@@ -588,7 +623,9 @@ class OtaPhaseObserver:
         boundaries = {}
         for key in ("patch", "apk"):
             first = next((i for i, sample in enumerate(self.samples) if sample[key]), None)
-            if first is None or first == 0 or any(not sample[key] for sample in self.samples[first:]):
+            may_disappear = key == "patch" and self.patch_removed_after_success
+            lost = first is not None and any(not sample[key] for sample in self.samples[first:])
+            if first is None or first == 0 or (lost and not may_disappear):
                 result["reason"] = "Missing or non-monotonic publication boundary: " + key
                 return result
             absent, present = self.samples[first - 1], self.samples[first]
@@ -861,7 +898,7 @@ def seed_pending_operation(target, info, directory):
         adb("shell", "rm", "-f", staged, staged_xml)
 
 
-def verify_prepared_ota(info, patch, receipt, require_full=False):
+def verify_prepared_ota(info, patch, receipt, require_full=False, *, patch_removed_after_success=False):
     record = json.loads(read_prefs("phantom_ota_install")["permission_request"])
     assert record["version"] == info["version"] and record["sha256"] == info["sha256"]
     assert record["size"] == info["bytes"] and record["beta"] is False
@@ -871,10 +908,18 @@ def verify_prepared_ota(info, patch, receipt, require_full=False):
     if patch is not None:
         patch_sha = patch["digest"].removeprefix("sha256:")
         patch_path = f"{cache}/delta-{info['version']}-{patch_sha[:16]}.apkdelta"
-        assert adb("shell", "sha256sum", patch_path).split()[0] == patch_sha
         events = json.loads(read_prefs("phantom_diagnostics").get("recent_events", "[]"))
         messages = [item.get("reason", "") for item in events]
-        assert any(message.startswith("Delta OTA:") for message in messages), "No successful delta reconstruction event"
+        if patch_removed_after_success:
+            # .51 verifies the patch digest from published metadata, verifies the
+            # exact rebuilt APK, then deletes the patch before opening the installer.
+            prefix = f"Delta OTA: получено {patch['size']} байт;"
+            assert any(message.startswith(prefix) and message.endswith("SHA-256 и подпись верны")
+                       for message in messages), "No exact-size verified delta reconstruction event"
+            receipt["delta_digest_verification"] = "official updater; temporary patch removed after reconstruction"
+        else:
+            assert adb("shell", "sha256sum", patch_path).split()[0] == patch_sha
+            assert any(message.startswith("Delta OTA:") for message in messages), "No successful delta reconstruction event"
         assert not any("полный APK" in message or "Полная загрузка" in message for message in messages), (
             "The nominal delta scenario fell back to full download")
         receipt["verified_delta_asset_bytes"] = patch["size"]
@@ -1144,6 +1189,7 @@ def run(args, receipt, ui, folder):
         receipt["install_source"] = PACKAGE
         adb("shell", "appops", "set", PACKAGE, "REQUEST_INSTALL_PACKAGES", "deny")
         patch = None
+        patch_removed_after_success = previous["version"] == "0.3.51"
         if args.mode in ("published", "published-full"):
             release = public_release()
             full_asset = bind_release(info, release)
@@ -1162,15 +1208,17 @@ def run(args, receipt, ui, folder):
             ui.tap("Настройки")
             ui.tap_node(ui.scroll_to("О приложении"))
             network(True)
-            ui.tap_node(ui.scroll_to("Проверить обновление приложения"))
-            ui.wait("Обновление Phantom", seconds=60)
+            wait_for_public_network(ui.evidence)
+            if ui.named(ui.tree(), "Обновление Phantom", {PACKAGE}) is None:
+                ui.tap_node(ui.scroll_to("Проверить обновление приложения"))
+                wait_for_update_offer(ui)
             ui.wait("Версия " + info["version"])
             ui.capture("official-update-offer")
             update_button = ui.wait("Обновить")
             observer = (FullOtaPhaseObserver(info, args.timeout) if args.mode == "published-full" else
-                        OtaPhaseObserver(info, patch, args.timeout)
-                        if args.form_factor == "phone" and previous["version"] in ("0.3.45", "0.3.46", "0.3.47")
-                        else None)
+                        OtaPhaseObserver(info, patch, args.timeout,
+                                         patch_removed_after_success=patch_removed_after_success)
+                        if args.form_factor == "phone" else None)
             phase_key = "android_full_phase_bounds" if args.mode == "published-full" else "android_delta_phase_bounds"
             try:
                 if observer is not None:
@@ -1200,7 +1248,8 @@ def run(args, receipt, ui, folder):
                 receipt["published_expected_delta_bytes"] = patch["size"]
                 receipt["published_expected_delta_sha256"] = patch["digest"].removeprefix("sha256:")
         else:
-            verify_prepared_ota(info, patch, receipt, require_full=args.mode == "published-full")
+            verify_prepared_ota(info, patch, receipt, require_full=args.mode == "published-full",
+                                patch_removed_after_success=patch_removed_after_success)
             if "android_delta_phase_bounds" in receipt:
                 receipt["android_delta_phase_bounds"]["payload_identity_verified"] = True
             if "android_full_phase_bounds" in receipt:
