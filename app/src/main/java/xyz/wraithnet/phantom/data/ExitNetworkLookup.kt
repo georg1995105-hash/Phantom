@@ -1,6 +1,9 @@
 package xyz.wraithnet.phantom.data
 
 import android.content.Context
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import xyz.wraithnet.phantom.service.VpnRuntimeBridge
 import org.json.JSONObject
 import java.util.Locale
 
@@ -29,8 +32,10 @@ internal object ExitNetworkLookup {
         }.joinToString("")
     }
 
-    suspend fun query(context: Context, profileRaw: String): Info? {
-        val route = ActiveVpnSubscriptionProxy.forProfile(context, profileRaw) ?: return null
+    suspend fun query(context: Context, profileDigest: String): Info? {
+        val route = withContext(Dispatchers.IO) {
+            VpnRuntimeBridge.routeForDigest(context, profileDigest)
+        } ?: return null
         return runCatching {
             PhantomHttp.get(
                 context = context,

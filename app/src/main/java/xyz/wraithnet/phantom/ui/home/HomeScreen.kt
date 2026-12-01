@@ -331,14 +331,14 @@ fun HomeScreen(
     var checkedExitAt by remember { mutableLongStateOf(0L) }
     // The app UID is outside Android TUN. Never request network identity without
     // the active authenticated proxy: it would show the mobile/Wi-Fi provider.
-    LaunchedEffect(tab, vpnStatus, activeMatch?.second?.raw, connectedSinceElapsed, uiVisible) {
-        val profile = activeMatch?.second?.raw
-        if (vpnStatus != "connected" || profile.isNullOrBlank() || connectedSinceElapsed <= 0L) {
+    LaunchedEffect(tab, vpnStatus, activeProfileDigest, connectedSinceElapsed, uiVisible) {
+        val profileDigest = activeProfileDigest
+        if (vpnStatus != "connected" || profileDigest.isNullOrBlank() || connectedSinceElapsed <= 0L) {
             exitNetwork = null
             exitLoading = false
             checkedExitKey = null
         } else if (tab == Destination.HOME && uiVisible) {
-            val key = profile + ":" + connectedSinceElapsed
+            val key = "$profileDigest:$connectedSinceElapsed"
             val now = SystemClock.elapsedRealtime()
             if (key != checkedExitKey || now - checkedExitAt > 10 * 60_000L) {
                 exitNetwork = null
@@ -346,7 +346,7 @@ fun HomeScreen(
                 checkedExitKey = key
                 checkedExitAt = now
                 try {
-                    exitNetwork = ExitNetworkLookup.query(context, profile)
+                    exitNetwork = ExitNetworkLookup.query(context, profileDigest)
                 } finally {
                     exitLoading = false
                 }
