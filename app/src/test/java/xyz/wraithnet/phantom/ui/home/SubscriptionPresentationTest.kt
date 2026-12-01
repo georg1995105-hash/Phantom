@@ -75,6 +75,13 @@ class SubscriptionPresentationTest {
         assertEquals(0L, hugeAccess.daysRemaining)
     }
 
+    @Test fun carbonBadgeUsesRealProviderTitleForAnySubscription() {
+        assertEquals("V", connectionSubscriptionMonogram("VpnKavkaz 🚀"))
+        assertEquals("P", connectionSubscriptionMonogram("Phantom VPN"))
+        assertEquals("М", connectionSubscriptionMonogram("  Моя подписка"))
+        assertEquals("•", connectionSubscriptionMonogram("🚀"))
+    }
+
     @Test fun customProviderTitleIsDisplayedWithoutAnyBrandOverride() {
         val original = Subscription(id = "provider-1", title = "Phantom VPN",
             customTitle = "Мой выбранный провайдер",

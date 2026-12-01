@@ -2,6 +2,10 @@ package xyz.wraithnet.phantom.ui.home
 
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.width
@@ -21,6 +25,9 @@ import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import xyz.wraithnet.phantom.ui.captureUiProof
+import xyz.wraithnet.phantom.ui.theme.PhantomTheme
+import xyz.wraithnet.phantom.ui.theme.PhantomThemeMode
 import xyz.wraithnet.phantom.data.ServerProfile
 import xyz.wraithnet.phantom.data.Subscription
 import xyz.wraithnet.phantom.data.ExitNetworkLookup
@@ -30,6 +37,76 @@ import kotlin.math.abs
 @RunWith(AndroidJUnit4::class)
 class MobileServerPingLayoutUiTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun compactPhoneShowsSixCountriesAndKeepsFullTransportText() {
+        val status = mutableStateOf("disconnected")
+        val names = listOf("Автовыбор", "Эстония", "Теневой маршрут", "Германия", "Нидерланды", "Польша (Gemini)", "Финляндия")
+        val servers = names.mapIndexed { index, name ->
+            ServerProfile("compact-$index", name, "xray", raw = """{"outbounds":[{"protocol":"vless","streamSettings":{"network":"xhttp","security":"reality"}}]}""")
+        }
+        val owner = Subscription(UUID.randomUUID().toString(), "VpnKavkaz 🚀", "https://example.invalid/sub", servers,
+            downloadBytes = 6_000_000_000_000L, totalBytes = 0L)
+        compose.setContent {
+            PhantomTheme(PhantomThemeMode.FOREST) {
+                Column(Modifier.width(360.dp).height(780.dp).background(MaterialTheme.colorScheme.background)) {
+                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                        ServersPage(listOf(owner), owner to servers.first(), null, emptySet(), emptyMap(),
+                            emptySet(), emptyMap(), emptySet(), emptySet(), {}, {}, {}, {}, {}, { _, _ -> }, {},
+                            header = {
+                                Column {
+                                    PageTitle(Destination.HOME)
+                                    ConnectionPage(status.value, 37, {}, null, true, embedded = true,
+                        subscriptionLabel = "VpnKavkaz 🚀", serverLabel = "🌐 Автовыбор")
+                                }
+                            })
+                    }
+                    TabBar(Destination.HOME) {}
+                }
+            }
+        }
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("VLESS · XHTTP · REALITY · JSON", useUnmergedTree = true)
+            .fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithContentDescription("Выбрать сервер Польша (Gemini)").assertIsDisplayed()
+        captureUiProof(compose, "compact-phone-disconnected").recycle()
+        compose.runOnIdle { status.value = "connected" }
+        compose.onNodeWithContentDescription("Выбрать сервер Польша (Gemini)").assertIsDisplayed()
+        captureUiProof(compose, "compact-phone-connected").recycle()
+    }
+
+    @Test fun disconnectedPowerIconIsCenteredAndConnectionDoesNotMoveTheOuterControl() {
+        val status = mutableStateOf("disconnected")
+        compose.setContent {
+            MaterialTheme {
+                Box(Modifier.width(360.dp)) {
+                    ConnectionPage(status.value, 37, {}, null, true, embedded = true,
+                                        subscriptionLabel = "VpnKavkaz 🚀", serverLabel = "🇳🇱 Нидерланды")
+                }
+            }
+        }
+        compose.onNodeWithTag("phantom-carbon-card").assertExists()
+        compose.onNodeWithText("VpnKavkaz 🚀").assertIsDisplayed()
+        compose.onNodeWithText("🇳🇱 Нидерланды").assertIsDisplayed()
+        val control = compose.onNodeWithContentDescription("Подключить VPN")
+        val circle = control.getUnclippedBoundsInRoot()
+        val icon = compose.onNodeWithTag("phone-power-icon", useUnmergedTree = true)
+        fun assertIconCentered() {
+            // Layout uses integer pixels: opposite odd/even sizes can differ
+            // by half a pixel even with Alignment.Center. Compare in pixels.
+            val outer = compose.onNodeWithContentDescription(
+                if (status.value == "connected") "Отключить VPN" else "Подключить VPN"
+            ).fetchSemanticsNode().boundsInRoot
+            val inner = icon.fetchSemanticsNode().boundsInRoot
+            assertEquals(outer.center.x, inner.center.x, 0.5f)
+            assertEquals(outer.center.y, inner.center.y, 0.5f)
+        }
+        assertIconCentered()
+        compose.runOnIdle { status.value = "connected" }
+        assertEquals(circle, compose.onNodeWithContentDescription("Отключить VPN").getUnclippedBoundsInRoot())
+        assertIconCentered()
+        compose.onNodeWithText("00:00:37", useUnmergedTree = true).assertIsDisplayed()
+        compose.runOnIdle { status.value = "disconnected" }
+        assertIconCentered()
+    }
 
     @Test fun mixedJsonDescriptionsStayVisibleAndFollowOnlyTheirOwnActiveProfile() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext

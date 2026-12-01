@@ -3,6 +3,7 @@ package xyz.wraithnet.phantom.ui.home
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.TextUnit
 import androidx.lifecycle.Lifecycle
@@ -45,7 +46,8 @@ internal fun rememberUiVisible(): Boolean {
 
 /** The ticking state is read only here; the entire server list need not recompose each second. */
 @Composable
-internal fun ConnectionTimer(connectedSinceElapsed: Long, fallbackSeconds: Long, fontSize: TextUnit, color: Color) {
+internal fun ConnectionTimer(connectedSinceElapsed: Long, fallbackSeconds: Long, fontSize: TextUnit,
+    color: Color, fontFamily: FontFamily = FontFamily.Default) {
     val visible = rememberUiVisible()
     var seconds by remember(connectedSinceElapsed, fallbackSeconds) { mutableLongStateOf(fallbackSeconds) }
     LaunchedEffect(visible, connectedSinceElapsed) {
@@ -56,5 +58,5 @@ internal fun ConnectionTimer(connectedSinceElapsed: Long, fallbackSeconds: Long,
         }
     }
     Text(String.format(Locale.ROOT, "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60),
-        fontSize = fontSize, color = color, maxLines = 1)
+        fontSize = fontSize, color = color, fontFamily = fontFamily, maxLines = 1)
 }

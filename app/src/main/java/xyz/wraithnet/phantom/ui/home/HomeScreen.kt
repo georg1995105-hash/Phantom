@@ -83,6 +83,7 @@ import android.net.ConnectivityManager
 import xyz.wraithnet.phantom.service.PhantomAutoUpdateWorker
 import xyz.wraithnet.phantom.data.ProtocolSupport
 import xyz.wraithnet.phantom.data.ProfileSelection
+import xyz.wraithnet.phantom.data.UpdatePromptPolicy
 import xyz.wraithnet.phantom.data.PhantomUpdates
 import xyz.wraithnet.phantom.data.PhantomRelease
 import xyz.wraithnet.phantom.data.CountryFlags
@@ -137,6 +138,7 @@ private object OtaUiState {
     val lastOtaCheck = mutableLongStateOf(0L)
     val lastOtaAttempt = mutableLongStateOf(0L)
     val otaChannelEpoch = mutableIntStateOf(0)
+    var handledChannelEpoch = 0
 }
 
 private fun isSubscriptionLink(source: String): Boolean =
@@ -888,10 +890,14 @@ fun HomeScreen(
                     otaMinimized = false
                 }
                 availableUpdate = result
-                if (result != null && !otaDismissed) {
+                val channelRequested = requestEpoch != OtaUiState.handledChannelEpoch
+                OtaUiState.handledChannelEpoch = requestEpoch
+                if (result != null && (channelRequested || UpdatePromptPolicy.shouldShow(
+                        System.currentTimeMillis(), prefs.getLong(UpdatePromptPolicy.LAST_SHOWN, 0L)))) {
+                    otaDismissed = false
                     // Switching channels from Settings should show a newly
                     // available update right away, without leaving Settings.
-                    otaManuallyRequested = requestEpoch > 0
+                    otaManuallyRequested = channelRequested
                     showOtaSheet = true
                 }
                 otaError = null
@@ -1057,6 +1063,19 @@ fun HomeScreen(
     var showErrorDetails by remember { mutableStateOf(false) }
     val displayVpnStatus = if (vpnStatus == "degraded" && connectedSinceElapsed == 0L && vpnError.isBlank())
         "starting" else vpnStatus
+    // A connected card describes the owner of the actual TUN profile, not
+    // a different subscription tapped while the VPN is running.
+    val carbonProfile = if (vpnStatus == "connected" || vpnStatus == "degraded") {
+        activeMatch ?: selectedMatch.takeIf { activeProfileDigest.isNullOrBlank() }
+    } else selectedMatch
+    val carbonSubscription = carbonProfile?.first?.let {
+        subscriptionDisplayName(it, subscriptions)
+    } ?: if (vpnStatus == "connected" || vpnStatus == "degraded") "Подписка определяется"
+        else "Подписка не выбрана"
+    val carbonServer = carbonProfile?.second?.let { profile ->
+        listOf(profile.countryFlag.trim(), displayServerName(profile))
+            .filter { it.isNotBlank() }.joinToString(" ")
+    } ?: "Сервер не выбран"
     LaunchedEffect(tv, tab) {
         if (tv && tab == Destination.SERVERS) tab = Destination.HOME
     }
@@ -1200,7 +1219,9 @@ fun HomeScreen(
                                                     tvFocusEpoch = refreshVersion,
                                                     tvModalVisible = showTvPairing || showImportMenu ||
                                                         importMode != null || qrSource != null || activeSubMenu != null,
-                                    embedded = true)
+                                    embedded = true,
+                                    subscriptionLabel = carbonSubscription,
+                                    serverLabel = carbonServer)
                                 if (subscriptions.isEmpty()) {
                                     ConnectionImportActions(
                                         onOpenImport = { showImportMenu = true },
@@ -1356,6 +1377,9 @@ fun HomeScreen(
     if (showOtaSheet && availableUpdate != null &&
         (tab != Destination.SETTINGS || otaManuallyRequested) &&
         !showImportMenu && activeSubMenu == null && importMode == null) {
+        LaunchedEffect(availableUpdate!!.version) {
+            prefs.edit().putLong(UpdatePromptPolicy.LAST_SHOWN, System.currentTimeMillis()).apply()
+        }
         AppUpdateSheet(
             release = availableUpdate!!,
             downloading = otaDownload,

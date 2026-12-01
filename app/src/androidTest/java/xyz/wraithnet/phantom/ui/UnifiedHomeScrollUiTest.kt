@@ -47,15 +47,15 @@ class UnifiedHomeScrollUiTest {
         assertEquals(listOf(remoteA.id, remoteB.id, keyA.id, keyB.id), result.map { it.id })
     }
 
-    @Test fun selectedRemoteOwnerRisesUnlessAnotherRemoteOwnerIsPinned() {
+    @Test fun selectingAndConnectingNeverReordersSubscriptionsButExplicitPinDoes() {
         val a = Subscription("a", "A", "https://a.example/sub", emptyList())
         val b = Subscription("b", "B", "https://b.example/sub", emptyList())
         val key = Subscription("key", "Key", "vless://test", emptyList())
         val list = listOf(key, a, b)
-        assertEquals(listOf(b, a, key), orderedSubscriptions(list, null, b.id))
-        assertEquals(listOf(a, b, key), orderedSubscriptions(list, a.id, b.id))
-        assertEquals(listOf(b, a, key), orderedSubscriptions(list, key.id, b.id))
-        assertEquals(listOf(a, b, key), orderedSubscriptions(list, null, key.id))
+        // Connection state and selected owner are intentionally NOT sort inputs.
+        assertEquals(listOf(a, b, key), orderedSubscriptions(list, null))
+        assertEquals(listOf(b, a, key), orderedSubscriptions(list, b.id))
+        assertEquals(listOf(a, b, key), orderedSubscriptions(list, key.id))
     }
 
     @Test fun pendingHttpsVerificationIsNotPresentedAsFailure() {

@@ -36,6 +36,7 @@ import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
@@ -192,7 +193,7 @@ internal fun PageTitle(
     val exitSlotHeight = with(LocalDensity.current) { 34.sp.toDp() }.coerceAtLeast(34.dp)
     Row(Modifier.fillMaxWidth().padding(
         horizontal = if (tv) 10.dp else 18.dp,
-        vertical = if (tv) 8.dp else 14.dp),
+        vertical = if (tv) 8.dp else 10.dp),
         verticalAlignment = Alignment.CenterVertically) {
         if (page == Destination.HOME) {
             Icon(painterResource(R.drawable.ic_stat_phantom), null, Modifier.size(34.dp),
@@ -202,7 +203,8 @@ internal fun PageTitle(
         Text(if (page == Destination.HOME) "Phantom" else page.title,
             modifier = Modifier.weight(1f),
             maxLines = 1, overflow = TextOverflow.Ellipsis,
-            style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+            style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold,
+            fontSize = if (tv) 24.sp else 21.sp)
         if (page == Destination.HOME) {
             if (exit != null || checkingExit) Spacer(Modifier.width(8.dp))
             Column(
@@ -233,9 +235,19 @@ internal fun ConnectionPage(status: String,
     seconds: Long, toggle: () -> Unit, error: (() -> Unit)?,
     hasSubscriptions: Boolean,
     tvFocusEpoch: Int = 0, tvModalVisible: Boolean = false,
-    embedded: Boolean = false, connectedSinceElapsed: Long = 0L) {
-    val c = MaterialTheme.colorScheme
+    embedded: Boolean = false, connectedSinceElapsed: Long = 0L,
+    subscriptionLabel: String = "Подписка не выбрана",
+    serverLabel: String = "Сервер не выбран") {
     val tv = isTelevision()
+    if (embedded && !tv) {
+        PhantomCarbonConnectionCard(
+            status = status, subscriptionLabel = subscriptionLabel, serverLabel = serverLabel,
+            connectedSinceElapsed = connectedSinceElapsed, fallbackSeconds = seconds,
+            toggle = toggle, error = error,
+        )
+        return
+    }
+    val c = MaterialTheme.colorScheme
     val initialFocus = remember { FocusRequester() }
     val ownerView = LocalView.current
     val inputMode = LocalInputModeManager.current
@@ -258,7 +270,7 @@ internal fun ConnectionPage(status: String,
             Spacer(Modifier.height(gap))
             val rim = if (connected || starting) ring else ring.copy(alpha = .75f)
             val fixedPowerLayout = embedded && !tv
-            Box(Modifier.size(if (tv) 104.dp else if (embedded) 122.dp else if (!hasSubscriptions) 112.dp else 150.dp)
+            Box(Modifier.size(if (tv) 104.dp else if (embedded) 106.dp else if (!hasSubscriptions) 112.dp else 150.dp)
                 .clip(CircleShape).background(powerInteriorBrush(center, middle, edge))
                 .border(if (connected) 2.dp else 1.dp, rim, CircleShape).focusRequester(initialFocus)
                 .onFocusChanged { powerFocused = it.isFocused }.tvFocusRing(CircleShape)
@@ -266,25 +278,32 @@ internal fun ConnectionPage(status: String,
                 .clickable { toggle() }
                 .semantics { contentDescription = if (starting) "Отменить подключение" else if (active) "Отключить VPN" else "Подключить VPN" },
                 contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center) {
-                    if (starting && !fixedPowerLayout) {
-                        CircularProgressIndicator(Modifier.size(26.dp), strokeWidth = 2.dp)
-                    } else {
-                        Icon(Icons.Default.PowerSettingsNew, when {
-                            active -> "Отключить VPN"
-                            else -> "Подключить VPN"
-                        }, Modifier.size(if (embedded) 44.dp else 52.dp),
-                            tint = if (connected) c.onSurface else c.onSurfaceVariant)
+                if (fixedPowerLayout) {
+                    Icon(Icons.Default.PowerSettingsNew, null,
+                        Modifier.size(36.dp).align(Alignment.Center).testTag("phone-power-icon"),
+                        tint = if (connected) c.onSurface else c.onSurfaceVariant)
+                    if (active) Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp)) {
+                        ConnectionTimer(connectedSinceElapsed, seconds, fontSize = 11.sp, color = c.onSurface)
                     }
-                    // Only the power control shows the connection timer.
-                    if (active || fixedPowerLayout) {
-                        Spacer(Modifier.height(3.dp))
-                        val timerHeight = if (fixedPowerLayout)
-                            with(LocalDensity.current) { 24.sp.toDp() } else 0.dp
-                        Box(Modifier.heightIn(min = timerHeight), contentAlignment = Alignment.Center) {
-                            if (active) ConnectionTimer(connectedSinceElapsed, seconds,
-                                fontSize = if (tv) 11.sp else 13.sp, color = c.onSurface)
+                } else {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center) {
+                        if (starting) {
+                            CircularProgressIndicator(Modifier.size(26.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Default.PowerSettingsNew, when {
+                                active -> "Отключить VPN"
+                                else -> "Подключить VPN"
+                            }, Modifier.size(if (embedded) 44.dp else 52.dp),
+                                tint = if (connected) c.onSurface else c.onSurfaceVariant)
+                        }
+                        // Only the power control shows the connection timer.
+                        if (active) {
+                            Spacer(Modifier.height(3.dp))
+                            Box(contentAlignment = Alignment.Center) {
+                                if (active) ConnectionTimer(connectedSinceElapsed, seconds,
+                                    fontSize = if (tv) 11.sp else 13.sp, color = c.onSurface)
+                            }
                         }
                     }
                 }
@@ -315,7 +334,7 @@ internal fun ConnectionPage(status: String,
                     }
                 }
             }
-            Spacer(Modifier.height(if (embedded) 10.dp else 16.dp))
+            Spacer(Modifier.height(if (embedded) 6.dp else 16.dp))
             Row(Modifier.fillMaxWidth().heightIn(min = 24.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center) {
                 if (connected) {
@@ -329,7 +348,8 @@ internal fun ConnectionPage(status: String,
                     "error" -> "Соединение не установлено"
                     else -> "Отключено"
                 }, color = if (connected) c.primary else c.onBackground,
-                    textAlign = TextAlign.Center, fontWeight = FontWeight.SemiBold)
+                    textAlign = TextAlign.Center, fontWeight = FontWeight.SemiBold,
+                    fontSize = if (embedded && !tv) 13.sp else 16.sp)
             }
             if (error != null) TextButton(onClick = error) { Text("Причина ошибки") }
             // The current country is already displayed in PageTitle on phones.
@@ -410,19 +430,18 @@ private fun Caption(text: String) {
 internal fun vpnVerificationLabel(hasFailure: Boolean): String =
     if (hasFailure) "Связь не подтверждена" else "Проверка связи…"
 
-/** Remote subscriptions precede single keys. Explicit pins win within their
- * category, then the selected owner, with the remaining import order stable.
+/** Remote subscriptions precede single keys, with explicit pins first inside their
+ * category. Selecting/connecting a server never rearranges provider cards.
+ * Stable sort preserves imported order for all other owners.
  */
 internal fun orderedSubscriptions(
     subscriptions: List<Subscription>,
     pinnedId: String?,
-    selectedOwnerId: String? = null,
 ): List<Subscription> = subscriptions.sortedWith(
     compareByDescending<Subscription> {
         it.source.startsWith("https://", ignoreCase = true) ||
             it.source.startsWith("http://", ignoreCase = true)
     }.thenByDescending { it.id == pinnedId }
-        .thenByDescending { it.id == selectedOwnerId }
 )
 
 /** Identical subscription titles are distinguished without exposing private URLs. */
@@ -463,8 +482,8 @@ internal fun ServersPage(
     val entryOwnerId = remember(subscriptions.isEmpty()) {
         selected?.first?.id ?: pinnedId ?: subscriptions.firstOrNull()?.id
     }
-    val groups = remember(subscriptions, pinnedId, selected?.first?.id, favorites) {
-        orderedSubscriptions(subscriptions, pinnedId, selected?.first?.id).map { owner ->
+    val groups = remember(subscriptions, pinnedId, favorites) {
+        orderedSubscriptions(subscriptions, pinnedId).map { owner ->
             owner to owner.servers.sortedWith(compareByDescending<ServerProfile>(ProfileSelection::isProviderAutomatic)
                 .thenByDescending { "${owner.id}:${it.id}" in favorites })
         }
@@ -582,22 +601,24 @@ internal fun ServersPage(
                         .padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                         Spacer(Modifier.width(3.dp).height(24.dp)
                             .background(marker, RoundedCornerShape(2.dp)))
-                        Row(Modifier.weight(1f).heightIn(min = if (tv) 48.dp else 54.dp).tvFocusRing().combinedClickable(
+                        Row(Modifier.weight(1f).heightIn(min = 48.dp).tvFocusRing().combinedClickable(
                                 onClick = { choose(owner, server) },
                                 onLongClickLabel = "Открыть JSON конфигурации",
                                 onLongClick = { inspectedServer = server },
                             )
                             .semantics { contentDescription = "Выбрать сервер ${displayServerName(server)}" }
                             .padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(CountryFlags.flag(server), fontSize = 19.sp)
+                            Text(CountryFlags.flag(server), fontSize = if (tv) 19.sp else 18.sp)
                             Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
                                 Text(if (single) owner.customTitle ?: displayServerName(server) else displayServerName(server),
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    fontSize = if (tv) 16.sp else 14.sp, lineHeight = if (tv) 20.sp else 17.sp,
+                                    fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 val observed = activeTransport.takeIf {
                                     activeSelected?.first?.id == owner.id && activeSelected?.second?.id == server.id
                                 }
                                 Text(rememberProtocolLabel(server, observed).ifEmpty { " " },
                                     color = c.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                                    fontSize = if (tv) 12.sp else 10.sp, lineHeight = if (tv) 16.sp else 13.sp,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 if (tv) Caption(SubscriptionPingText.display(latency[id], measuring[id] == server.raw))
                             }
@@ -607,9 +628,9 @@ internal fun ServersPage(
                                 // not move the label when a new measurement begins.
                                 Text(
                                     text = SubscriptionPingText.display(latency[id], measuring[id] == server.raw),
-                                    modifier = Modifier.widthIn(min = if (single) 0.dp else 48.dp),
+                                    modifier = Modifier.widthIn(min = if (single) 0.dp else 40.dp),
                                     color = c.onSurfaceVariant,
-                                    style = MaterialTheme.typography.bodySmall,
+                                    style = MaterialTheme.typography.bodySmall, fontSize = 10.sp,
                                     textAlign = TextAlign.End,
                                     maxLines = 1,
                                     softWrap = false,
