@@ -1205,11 +1205,27 @@ def run(args, receipt, ui, folder):
             else:
                 patch = release_asset(release, delta_name)
                 assert 92 <= patch["size"] < info["bytes"] * .8, "Published delta is not eligible for the normal app path"
-            ui.tap("Настройки")
-            ui.tap_node(ui.scroll_to("О приложении"))
+            if args.mode == "published":
+                ui.tap("Настройки")
+                ui.tap_node(ui.scroll_to("О приложении"))
             network(True)
             wait_for_public_network(ui.evidence)
-            if ui.named(ui.tree(), "Обновление Phantom", {PACKAGE}) is None:
+            if args.mode == "published-full":
+                # The synthetic profiles were saved offline. Start the unchanged
+                # .44 updater on the validated network without any requests or DNS
+                # state carried over from that offline fixture setup.
+                adb("shell", "am", "force-stop", PACKAGE)
+                adb("shell", "am", "start", "-W", "-n", ACTIVITY)
+                receipt["public_full_delivery"]["update_check"] = "cold online foreground launch"
+                try:
+                    wait_for_update_offer(ui)
+                except AssertionError:
+                    (ui.evidence / "update-connectivity-after.txt").write_text(
+                        adb("shell", "dumpsys", "connectivity", timeout=8))
+                    (ui.evidence / "update-network-log.txt").write_text(
+                        adb("logcat", "-d", "-t", "400", "-s", "ConnectivityService", "NetworkMonitor", timeout=8))
+                    raise
+            elif ui.named(ui.tree(), "Обновление Phantom", {PACKAGE}) is None:
                 ui.tap_node(ui.scroll_to("Проверить обновление приложения"))
                 wait_for_update_offer(ui)
             ui.wait("Версия " + info["version"])
