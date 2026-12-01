@@ -84,13 +84,18 @@ class MobileServerPingLayoutUiTest {
         val control = compose.onNodeWithContentDescription("Подключить VPN")
         val circle = control.getUnclippedBoundsInRoot()
         val icon = compose.onNodeWithTag("phone-power-icon", useUnmergedTree = true)
-        assertEquals(circle.center, icon.getUnclippedBoundsInRoot().center)
+        fun assertIconCentered() {
+            val bounds = icon.getUnclippedBoundsInRoot()
+            assertEquals((circle.left + circle.right) / 2, (bounds.left + bounds.right) / 2)
+            assertEquals((circle.top + circle.bottom) / 2, (bounds.top + bounds.bottom) / 2)
+        }
+        assertIconCentered()
         compose.runOnIdle { status.value = "connected" }
         assertEquals(circle, compose.onNodeWithContentDescription("Отключить VPN").getUnclippedBoundsInRoot())
-        assertEquals(circle.center, icon.getUnclippedBoundsInRoot().center)
+        assertIconCentered()
         compose.onNodeWithText("00:00:37", useUnmergedTree = true).assertIsDisplayed()
         compose.runOnIdle { status.value = "disconnected" }
-        assertEquals(circle.center, icon.getUnclippedBoundsInRoot().center)
+        assertIconCentered()
     }
 
     @Test fun mixedJsonDescriptionsStayVisibleAndFollowOnlyTheirOwnActiveProfile() {
