@@ -112,8 +112,8 @@ internal fun WideHomeDashboard(
     var selectedForJson by remember { mutableStateOf<ServerProfile?>(null) }
     val expansion = rememberSubscriptionExpansionStore()
     var showDetails by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
-    val sortedGroups = remember(subscriptions, pinnedId, selected?.first?.id, favorites) {
-        orderedSubscriptions(subscriptions, pinnedId, selected?.first?.id).map { owner ->
+    val sortedGroups = remember(subscriptions, pinnedId, favorites) {
+        orderedSubscriptions(subscriptions, pinnedId).map { owner ->
             owner to owner.servers.sortedWith(
                 compareByDescending<ServerProfile>(ProfileSelection::isProviderAutomatic)
                     .thenByDescending { (owner.id + ":" + it.id) in favorites })

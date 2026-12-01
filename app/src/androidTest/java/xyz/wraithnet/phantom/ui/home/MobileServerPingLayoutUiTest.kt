@@ -44,7 +44,7 @@ class MobileServerPingLayoutUiTest {
         val servers = names.mapIndexed { index, name ->
             ServerProfile("compact-$index", name, "xray", raw = """{"outbounds":[{"protocol":"vless","streamSettings":{"network":"xhttp","security":"reality"}}]}""")
         }
-        val owner = Subscription(UUID.randomUUID().toString(), "Пример подписки", "https://example.invalid/sub", servers,
+        val owner = Subscription(UUID.randomUUID().toString(), "VpnKavkaz 🚀", "https://example.invalid/sub", servers,
             downloadBytes = 6_000_000_000_000L, totalBytes = 0L)
         compose.setContent {
             PhantomTheme(PhantomThemeMode.FOREST) {
@@ -55,7 +55,8 @@ class MobileServerPingLayoutUiTest {
                             header = {
                                 Column {
                                     PageTitle(Destination.HOME)
-                                    ConnectionPage(status.value, 37, {}, null, true, embedded = true)
+                                    ConnectionPage(status.value, 37, {}, null, true, embedded = true,
+                        subscriptionLabel = "VpnKavkaz 🚀", serverLabel = "🇳🇱 Нидерланды")
                                 }
                             })
                     }
@@ -77,10 +78,14 @@ class MobileServerPingLayoutUiTest {
         compose.setContent {
             MaterialTheme {
                 Box(Modifier.width(360.dp)) {
-                    ConnectionPage(status.value, 37, {}, null, true, embedded = true)
+                    ConnectionPage(status.value, 37, {}, null, true, embedded = true,
+                                        subscriptionLabel = "VpnKavkaz 🚀", serverLabel = "🌐 Автовыбор")
                 }
             }
         }
+        compose.onNodeWithTag("phantom-carbon-card").assertExists()
+        compose.onNodeWithText("VpnKavkaz 🚀").assertIsDisplayed()
+        compose.onNodeWithText("🇳🇱 Нидерланды").assertIsDisplayed()
         val control = compose.onNodeWithContentDescription("Подключить VPN")
         val circle = control.getUnclippedBoundsInRoot()
         val icon = compose.onNodeWithTag("phone-power-icon", useUnmergedTree = true)

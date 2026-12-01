@@ -235,9 +235,19 @@ internal fun ConnectionPage(status: String,
     seconds: Long, toggle: () -> Unit, error: (() -> Unit)?,
     hasSubscriptions: Boolean,
     tvFocusEpoch: Int = 0, tvModalVisible: Boolean = false,
-    embedded: Boolean = false, connectedSinceElapsed: Long = 0L) {
-    val c = MaterialTheme.colorScheme
+    embedded: Boolean = false, connectedSinceElapsed: Long = 0L,
+    subscriptionLabel: String = "Подписка не выбрана",
+    serverLabel: String = "Сервер не выбран") {
     val tv = isTelevision()
+    if (embedded && !tv) {
+        PhantomCarbonConnectionCard(
+            status = status, subscriptionLabel = subscriptionLabel, serverLabel = serverLabel,
+            connectedSinceElapsed = connectedSinceElapsed, fallbackSeconds = seconds,
+            toggle = toggle, error = error,
+        )
+        return
+    }
+    val c = MaterialTheme.colorScheme
     val initialFocus = remember { FocusRequester() }
     val ownerView = LocalView.current
     val inputMode = LocalInputModeManager.current
@@ -420,19 +430,18 @@ private fun Caption(text: String) {
 internal fun vpnVerificationLabel(hasFailure: Boolean): String =
     if (hasFailure) "Связь не подтверждена" else "Проверка связи…"
 
-/** Remote subscriptions precede single keys. Explicit pins win within their
- * category, then the selected owner, with the remaining import order stable.
+/** Remote subscriptions precede single keys, with explicit pins first inside their
+ * category. Selecting/connecting a server never rearranges provider cards.
+ * Stable sort preserves imported order for all other owners.
  */
 internal fun orderedSubscriptions(
     subscriptions: List<Subscription>,
     pinnedId: String?,
-    selectedOwnerId: String? = null,
 ): List<Subscription> = subscriptions.sortedWith(
     compareByDescending<Subscription> {
         it.source.startsWith("https://", ignoreCase = true) ||
             it.source.startsWith("http://", ignoreCase = true)
     }.thenByDescending { it.id == pinnedId }
-        .thenByDescending { it.id == selectedOwnerId }
 )
 
 /** Identical subscription titles are distinguished without exposing private URLs. */
@@ -473,8 +482,8 @@ internal fun ServersPage(
     val entryOwnerId = remember(subscriptions.isEmpty()) {
         selected?.first?.id ?: pinnedId ?: subscriptions.firstOrNull()?.id
     }
-    val groups = remember(subscriptions, pinnedId, selected?.first?.id, favorites) {
-        orderedSubscriptions(subscriptions, pinnedId, selected?.first?.id).map { owner ->
+    val groups = remember(subscriptions, pinnedId, favorites) {
+        orderedSubscriptions(subscriptions, pinnedId).map { owner ->
             owner to owner.servers.sortedWith(compareByDescending<ServerProfile>(ProfileSelection::isProviderAutomatic)
                 .thenByDescending { "${owner.id}:${it.id}" in favorites })
         }

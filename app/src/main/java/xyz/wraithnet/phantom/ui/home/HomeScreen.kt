@@ -1063,6 +1063,19 @@ fun HomeScreen(
     var showErrorDetails by remember { mutableStateOf(false) }
     val displayVpnStatus = if (vpnStatus == "degraded" && connectedSinceElapsed == 0L && vpnError.isBlank())
         "starting" else vpnStatus
+    // A connected card describes the owner of the actual TUN profile, not
+    // a different subscription tapped while the VPN is running.
+    val carbonProfile = if (vpnStatus == "connected" || vpnStatus == "degraded") {
+        activeMatch ?: selectedMatch.takeIf { activeProfileDigest.isNullOrBlank() }
+    } else selectedMatch
+    val carbonSubscription = carbonProfile?.first?.let {
+        subscriptionDisplayName(it, subscriptions)
+    } ?: if (vpnStatus == "connected" || vpnStatus == "degraded") "Подписка определяется"
+        else "Подписка не выбрана"
+    val carbonServer = carbonProfile?.second?.let { profile ->
+        listOf(profile.countryFlag.trim(), displayServerName(profile))
+            .filter { it.isNotBlank() }.joinToString(" ")
+    } ?: "Сервер не выбран"
     LaunchedEffect(tv, tab) {
         if (tv && tab == Destination.SERVERS) tab = Destination.HOME
     }
@@ -1206,7 +1219,9 @@ fun HomeScreen(
                                                     tvFocusEpoch = refreshVersion,
                                                     tvModalVisible = showTvPairing || showImportMenu ||
                                                         importMode != null || qrSource != null || activeSubMenu != null,
-                                    embedded = true)
+                                    embedded = true,
+                                    subscriptionLabel = carbonSubscription,
+                                    serverLabel = carbonServer)
                                 if (subscriptions.isEmpty()) {
                                     ConnectionImportActions(
                                         onOpenImport = { showImportMenu = true },
