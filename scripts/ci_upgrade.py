@@ -625,9 +625,13 @@ def verify_active_label_ownership(apk, active_raw):
     path = Path("upgrade-screens/active-session-ownership.json")
     expected_profile = hashlib.sha256(active_raw.encode()).hexdigest()
     rejected_name = "Sweden-Rejected-Provider"
-    # Same malformed provider as the native preflight regression, with only a
-    # unique display remark. Import and selection use the normal application UI.
-    rejected_profile = json.dumps({"remarks": rejected_name, "outbounds": []}, separators=(",", ":"))
+    # Structurally valid provider JSON must reach native preflight, where the
+    # unsupported transport is rejected without replacing the active tunnel.
+    # Empty outbounds are now correctly rejected earlier by the importer.
+    rejected_profile = json.dumps({"remarks": rejected_name, "outbounds": [
+        {"protocol": "vless", "settings": {"vnext": [{"address": "192.0.2.1", "port": 443,
+            "users": [{"id": "00000000-0000-4000-8000-000000000001"}]}]},
+            "streamSettings": {"network": "quic"}}]}, separators=(",", ":"))
     try:
         assert adb("shell", "getprop", "ro.kernel.qemu").strip() == "1", "Refusing a physical device"
         assert adb("shell", "id", "-u").strip() == "2000", "TUN test traffic must remain a separate shell UID"

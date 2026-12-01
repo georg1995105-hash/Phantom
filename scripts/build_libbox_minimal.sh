@@ -12,7 +12,7 @@ go_version=1.26.10
 go_hash=ccfe7ae822d2c2f41f4fe7c956199967a4dac22d0ee0d2b2bfdb440aab3b20c5
 ndk_version=28.0.13004108
 tags=with_quic,with_utls,badlinkname,tfogo_checklinkname0
-recipe=$(cat "$0" "$project/scripts/isolate_libbox_aar.py" | sha256sum | cut -d' ' -f1)
+recipe=$(cat "$0" "$project/scripts/isolate_libbox_aar.py" "$project/scripts/patch_sing_android_386.py" | sha256sum | cut -d' ' -f1)
 if python3 - "$output" "$manifest" "$recipe" <<'PY'
 import hashlib, json, pathlib, sys
 apk, manifest, recipe = sys.argv[1:]
@@ -67,6 +67,20 @@ done
 )
 (
     cd "$work/sing-box"
+    # Keep upstream checkout/module sums immutable. Patch only a private copy
+    # of the pinned dependency, selected through an alternate module file.
+    sing_version=v0.9.7-0.20261023115459-5dc452e537bf
+    sing_dir=$(go mod download -json "github.com/sagernet/sing@$sing_version" | python3 -c 'import json,sys; print(json.load(sys.stdin)["Dir"])')
+    rm -rf "$work/sing-android-compat"
+    cp -a "$sing_dir" "$work/sing-android-compat"
+    chmod -R u+w "$work/sing-android-compat"
+    python3 "$project/scripts/patch_sing_android_386.py" "$work/sing-android-compat"
+    python3 "$project/scripts/check_android_socketcall.py" "$work/sing-android-compat"
+    cp go.mod "$work/sing-box-android.mod"
+    cp go.sum "$work/sing-box-android.sum"
+    go mod edit -modfile="$work/sing-box-android.mod" \
+        -replace="github.com/sagernet/sing=$work/sing-android-compat"
+    export GOFLAGS="$GOFLAGS -modfile=$work/sing-box-android.mod"
     export CGO_LDFLAGS='-Wl,-z,max-page-size=16384'
     gomobile bind -v -o "$work/libbox-original.aar" \
         -target android/arm,android/arm64,android/386,android/amd64 -androidapi 26 \
@@ -108,6 +122,7 @@ provenance = dict(upstream='SagerNet/sing-box', upstream_commit=revision,
     build_tags=tags.split(','), recipe_sha256=recipe,
     aar_sha256=hashlib.sha256(data).hexdigest(), elf=elf,
     jni_namespace='sb (scripts/isolate_libbox_aar.py)')
+provenance['compatibility_patches'] = ['sing-android-386-socketcall-v1']
 pathlib.Path(manifest).write_text(json.dumps(provenance, indent=2, sort_keys=True)+'\n')
 print(json.dumps(provenance, indent=2, sort_keys=True))
 PY

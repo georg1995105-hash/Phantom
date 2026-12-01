@@ -78,7 +78,7 @@ jobs:
           path: |
             app/libs/libbox-minimal.aar
             app/build/generated/nativeAssets/native-provenance.json
-          key: libbox-minimal-linux-v1-${{ hashFiles('scripts/build_libbox_minimal.sh', 'scripts/isolate_libbox_aar.py') }}
+          key: libbox-minimal-linux-v1-${{ hashFiles('scripts/build_libbox_minimal.sh', 'scripts/isolate_libbox_aar.py', 'scripts/patch_sing_android_386.py') }}
 
       - name: Build pinned minimal libbox and verify provenance
         run: bash scripts/build_libbox_minimal.sh
@@ -90,7 +90,7 @@ jobs:
           path: |
             app/libs/libbox-minimal.aar
             app/build/generated/nativeAssets/native-provenance.json
-          key: libbox-minimal-linux-v1-${{ hashFiles('scripts/build_libbox_minimal.sh', 'scripts/isolate_libbox_aar.py') }}
+          key: libbox-minimal-linux-v1-${{ hashFiles('scripts/build_libbox_minimal.sh', 'scripts/isolate_libbox_aar.py', 'scripts/patch_sing_android_386.py') }}
 
       - name: Verify release notes match APK version
         run: |

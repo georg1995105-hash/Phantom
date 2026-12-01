@@ -69,6 +69,14 @@ class ProviderSubscriptionFormatTest {
         assertNotNull(ProviderSubscriptionFormat.matchingJson("\uFEFF \n$array", listOf("A")))
     }
 
+    @Test fun structurallyValidUnsupportedTransportIsRejectedByPreflight() {
+        val body = """{"remarks":"Rejected provider","outbounds":[{"protocol":"vless",
+            "streamSettings":{"network":"quic"}}]}"""
+        val imported = SubscriptionParser.parse(body).servers.single()
+        assertEquals("xray", imported.scheme)
+        assertThrows(IllegalArgumentException::class.java) { XrayConfigBuilder.build(imported) }
+    }
+
     @Test fun genericProviderSavedJsonCannotDowngradeToLinksRegardlessOfUrlShape() {
         val saved = SubscriptionParser.parse(config("A").toString())
         val links = SubscriptionParser.parse("vless://id@192.0.2.1:443#A").servers
