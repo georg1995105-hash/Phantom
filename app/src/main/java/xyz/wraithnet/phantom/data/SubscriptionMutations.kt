@@ -66,7 +66,8 @@ object SubscriptionMutations {
             updateIntervalSeconds =
                 latest.customIntervalSeconds ?: downloaded.updateIntervalSeconds,
             servers = retainServerIds(
-                latest.servers, downloaded.servers, SubscriptionFetcher.usesProviderJson(latest.source)
+                latest.servers, downloaded.servers, SubscriptionFetcher.usesProviderJson(latest.source) ||
+                    downloaded.servers.all { it.scheme == "xray" }
             ),
         )
         return current.toMutableList().apply { set(ownerIndex, saved) }

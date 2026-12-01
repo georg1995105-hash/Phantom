@@ -19,6 +19,7 @@ import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -46,14 +47,18 @@ class MultipleSubscriptionsUiTest {
         val now = System.currentTimeMillis()
         val server = MockWebServer()
         val releaseResponses = CountDownLatch(1)
-        val refreshedLink = "vless://00000000-0000-0000-0000-000000000003@c.example:443#Финляндия"
+        // This owner already contains a full JSON profile. A successful
+        // refresh must keep JSON rather than exercise a destructive downgrade.
+        val refreshedJson = """{"remarks":"Финляндия","outbounds":[{
+            "protocol":"vless","settings":{"vnext":[{"address":"c.example","port":443,
+            "users":[{"id":"00000000-0000-0000-0000-000000000003"}]}]}}]}"""
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 if (!releaseResponses.await(12, TimeUnit.SECONDS)) {
                     return MockResponse().setResponseCode(500)
                 }
                 return when (request.path) {
-                    "/first" -> MockResponse().setBody(refreshedLink)
+                    "/first" -> MockResponse().setBody("[$refreshedJson]")
                     "/second" -> MockResponse().setResponseCode(503)
                     else -> MockResponse().setResponseCode(404)
                 }
@@ -193,7 +198,8 @@ class MultipleSubscriptionsUiTest {
                 compose.awaitVisible(refreshFirst and isEnabled())
                 val subscriptions = store.read()
                 assertEquals(2, subscriptions.size)
-                assertEquals(refreshedLink, subscriptions.first().servers.single().raw)
+                assertEquals(JSONObject(refreshedJson).toString(), subscriptions.first().servers.single().raw)
+                assertEquals("xray", subscriptions.first().servers.single().scheme)
                 assertEquals(second.copy(selectedServerId = "same-server-id"), subscriptions.last())
                 val secondMenu = hasContentDescription("Управление подпиской $secondTitle")
                 compose.onNode(hasScrollAction()).performScrollToNode(secondMenu)

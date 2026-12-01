@@ -19,10 +19,7 @@ import java.util.Locale
 @Composable
 internal fun rememberProtocolLabel(server: ServerProfile?): String {
     if (server == null) return ""
-    if (!server.scheme.equals("xray", true) && !server.scheme.equals("json", true)) {
-        return remember(server.scheme) { protocolLabel(server) }
-    }
-    var label by remember(server.raw, server.scheme) { mutableStateOf("Xray") }
+    var label by remember(server.raw, server.scheme) { mutableStateOf(server.scheme.uppercase(Locale.ROOT)) }
     LaunchedEffect(server.raw, server.scheme) {
         label = withContext(Dispatchers.Default) { protocolLabel(server) }
     }

@@ -190,6 +190,7 @@ object PhantomHttp {
         vpnRoute: ActiveVpnSubscriptionProxy.Route? = null,
         manual: Boolean = false,
         acceptedStatusCodes: Set<Int> = emptySet(),
+        allowRedirects: Boolean = true,
         read: (Response) -> T,
     ): T = withContext(Dispatchers.IO) {
         val request = Request.Builder().url(url).get().apply {
@@ -208,7 +209,9 @@ object PhantomHttp {
                 .connectTimeout(5, TimeUnit.SECONDS)
                 .readTimeout(10, TimeUnit.SECONDS)
                 .build() else baseClient
-            val call = requestClient.newCall(request)
+            val client = if (allowRedirects) requestClient else requestClient.newBuilder()
+                .followRedirects(false).build()
+            val call = client.newCall(request)
             if (callTimeoutMs > 0L) call.timeout().timeout(callTimeoutMs, TimeUnit.MILLISECONDS)
             val responseReceived = java.util.concurrent.atomic.AtomicBoolean(false)
             try {
