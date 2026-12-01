@@ -6,6 +6,18 @@ on:
         description: 'Exact instrumentation classes or class#method selectors for an addressed UI diagnosis'
         required: true
         type: string
+      api_level:
+        description: 'Android emulator API; select 37.0 for Android 17 UI acceptance'
+        required: false
+        type: choice
+        default: '35'
+        options: ['35', '37.0']
+      font_scale:
+        description: 'System font scale for targeted modern UI accessibility testing'
+        required: false
+        type: choice
+        default: '1.0'
+        options: ['1.0', '1.6']
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, labeled]
@@ -72,9 +84,10 @@ jobs:
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         env:
           FOCUSED_UI_CLASSES: ${{ inputs.test_classes }}
+          FOCUSED_FONT_SCALE: ${{ inputs.font_scale || '1.0' }}
         with:
-          api-level: 35
-          target: default
+          api-level: ${{ inputs.api_level || '35' }}
+          target: ${{ inputs.api_level == '37.0' && 'google_apis' || 'default' }}
           arch: x86_64
           profile: pixel_6
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
@@ -85,6 +98,8 @@ jobs:
             trap collect_ui EXIT;
             if [ "${{ github.event_name }}" = workflow_dispatch ]; then
             test -n "$FOCUSED_UI_CLASSES";
+            adb shell settings put system font_scale "$FOCUSED_FONT_SCALE";
+            test "$(adb shell settings get system font_scale | tr -d '\r')" = "$FOCUSED_FONT_SCALE";
             ./gradlew --no-daemon --max-workers=1 -PnativeSmoke "-Pandroid.testInstrumentationRunnerArguments.class=$FOCUSED_UI_CLASSES" :app:connectedDebugAndroidTest;
             elif [ "${{ contains(github.event.pull_request.labels.*.name, 'full-device-ci') }}" = true ]; then
             ./gradlew --no-daemon --max-workers=1 -PnativeSmoke -Pandroid.testInstrumentationRunnerArguments.class=xyz.wraithnet.phantom.ui.NativeDevicesUiTest,xyz.wraithnet.phantom.ui.NativePurchaseUiTest,xyz.wraithnet.phantom.ui.SubscriptionStorefrontUiTest,xyz.wraithnet.phantom.ui.MultipleSubscriptionsUiTest,xyz.wraithnet.phantom.ui.UnifiedHomeScrollUiTest,xyz.wraithnet.phantom.ui.home.MobileServerPingLayoutUiTest,xyz.wraithnet.phantom.ui.home.TvSubscriptionTextUiTest,xyz.wraithnet.phantom.data.NativeCheckoutPersistenceTest,xyz.wraithnet.phantom.data.PurchaseVaultTest,xyz.wraithnet.phantom.data.SubscriptionStoreSafetyTest,xyz.wraithnet.phantom.data.PhantomBackupRestoreTest :app:connectedDebugAndroidTest;

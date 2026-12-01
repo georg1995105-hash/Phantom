@@ -13,6 +13,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.test.*
@@ -55,7 +58,10 @@ class MobileServerPingLayoutUiTest {
                             emptySet(), emptyMap(), emptySet(), emptySet(), {}, {}, {}, {}, {}, { _, _ -> }, {},
                             header = {
                                 Column {
-                                    PageTitle(Destination.HOME)
+                                    PageTitle(Destination.HOME,
+                                        exit = if (status.value == "connected")
+                                            ExitNetworkLookup.Info("203.0.113.2", "SE", "ALEXHOST S.R.L.", "AS123")
+                                        else null)
                                     ConnectionPage(status.value, 37, {}, null, true, embedded = true,
                         subscriptionLabel = "VpnKavkaz 🚀")
                                 }
@@ -71,7 +77,48 @@ class MobileServerPingLayoutUiTest {
         captureUiProof(compose, "compact-phone-disconnected").recycle()
         compose.runOnIdle { status.value = "connected" }
         compose.onNodeWithContentDescription("Выбрать сервер Польша (Gemini)").assertIsDisplayed()
+        // Unlike the previous stripped-down proof, the connected screenshot
+        // must include the complete header with exit country and provider.
+        compose.onNodeWithText("Сеть · ALEXHOST S.R.L.").assertIsDisplayed()
+        compose.onNodeWithText("Швеция", substring = true).assertIsDisplayed()
         captureUiProof(compose, "compact-phone-connected").recycle()
+    }
+
+    @Test fun carbonUsesCurrentThemePaletteAndKeepsExitHeader() {
+        val theme = mutableStateOf(PhantomThemeMode.FOREST)
+        val expectedSurfaceColor = mutableStateOf(0)
+        val exit = ExitNetworkLookup.Info("203.0.113.2", "SE", "ALEXHOST S.R.L.", "AS123")
+        compose.setContent {
+            PhantomTheme(theme.value) {
+                val surfaceArgb = MaterialTheme.colorScheme.surface.toArgb()
+                SideEffect { expectedSurfaceColor.value = surfaceArgb }
+                Column(Modifier.width(360.dp).background(MaterialTheme.colorScheme.background)) {
+                    PageTitle(Destination.HOME, exit = exit)
+                    Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                        ConnectionPage("connected", 37L, {}, null, true, embedded = true,
+                            subscriptionLabel = "VpnKavkaz 🚀")
+                    }
+                }
+            }
+        }
+        for (mode in listOf(PhantomThemeMode.FOREST, PhantomThemeMode.NIGHT,
+                PhantomThemeMode.GRAPHITE, PhantomThemeMode.LIGHT, PhantomThemeMode.AUTO)) {
+            compose.runOnIdle { theme.value = mode }
+            compose.waitForIdle()
+            compose.onNodeWithText("Сеть · ALEXHOST S.R.L.").assertIsDisplayed()
+            compose.onNodeWithText("Швеция", substring = true).assertIsDisplayed()
+            val card = compose.onNodeWithTag("phantom-carbon-card").captureToImage().asAndroidBitmap()
+            // Sample the free left edge of the first row: outside icon, text
+            // and border. It must match this theme's surface, not fixed navy.
+            val actual = card.getPixel(10, card.height / 3)
+            val expected = expectedSurfaceColor.value
+            fun channel(color: Int, shift: Int): Int = (color shr shift) and 255
+            for (shift in listOf(16, 8, 0)) {
+                assertTrue("Carbon ${mode.name} ignores its theme palette",
+                    kotlin.math.abs(channel(actual, shift) - channel(expected, shift)) <= 25)
+            }
+            captureUiProof(compose, "carbon-theme-${mode.name.lowercase()}").recycle()
+        }
     }
 
     @Test fun disconnectedPowerIconIsCenteredAndConnectionDoesNotMoveTheOuterControl() {
