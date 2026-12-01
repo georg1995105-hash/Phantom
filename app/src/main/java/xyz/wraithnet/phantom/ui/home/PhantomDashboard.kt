@@ -189,6 +189,7 @@ internal fun PageTitle(
     openExit: () -> Unit = {},
 ) {
     val tv = isTelevision()
+    val exitSlotHeight = with(LocalDensity.current) { 34.sp.toDp() }.coerceAtLeast(34.dp)
     Row(Modifier.fillMaxWidth().padding(
         horizontal = if (tv) 10.dp else 18.dp,
         vertical = if (tv) 8.dp else 14.dp),
@@ -202,10 +203,10 @@ internal fun PageTitle(
             modifier = Modifier.weight(1f),
             maxLines = 1, overflow = TextOverflow.Ellipsis,
             style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
-        if (page == Destination.HOME && (exit != null || checkingExit)) {
-            Spacer(Modifier.width(8.dp))
+        if (page == Destination.HOME) {
+            if (exit != null || checkingExit) Spacer(Modifier.width(8.dp))
             Column(
-                Modifier.widthIn(max = 166.dp).heightIn(min = 34.dp)
+                Modifier.widthIn(max = 166.dp).height(exitSlotHeight)
                     .clickable(enabled = exit != null, onClick = openExit),
                 verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.End
@@ -213,12 +214,12 @@ internal fun PageTitle(
                 if (exit != null) {
                     Text(exit.flag() + " " + exit.countryName(),
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.SemiBold)
                     Text("Сеть · " + exit.network.split(" trading as ", ignoreCase = true).first(),
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                } else {
-                    Text("Определение сети…", fontSize = 11.sp, maxLines = 1,
+                        fontSize = 10.sp, lineHeight = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else if (checkingExit) {
+                    Text("Определение сети…", fontSize = 11.sp, lineHeight = 16.sp, maxLines = 1,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
@@ -256,6 +257,7 @@ internal fun ConnectionPage(status: String,
             horizontalAlignment = Alignment.CenterHorizontally) {
             Spacer(Modifier.height(gap))
             val rim = if (connected || starting) ring else ring.copy(alpha = .75f)
+            val fixedPowerLayout = embedded && !tv
             Box(Modifier.size(if (tv) 104.dp else if (embedded) 122.dp else if (!hasSubscriptions) 112.dp else 150.dp)
                 .clip(CircleShape).background(powerInteriorBrush(center, middle, edge))
                 .border(if (connected) 2.dp else 1.dp, rim, CircleShape).focusRequester(initialFocus)
@@ -266,7 +268,7 @@ internal fun ConnectionPage(status: String,
                 contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center) {
-                    if (starting) {
+                    if (starting && !fixedPowerLayout) {
                         CircularProgressIndicator(Modifier.size(26.dp), strokeWidth = 2.dp)
                     } else {
                         Icon(Icons.Default.PowerSettingsNew, when {
@@ -276,11 +278,18 @@ internal fun ConnectionPage(status: String,
                             tint = if (connected) c.onSurface else c.onSurfaceVariant)
                     }
                     // Only the power control shows the connection timer.
-                    if (active) {
+                    if (active || fixedPowerLayout) {
                         Spacer(Modifier.height(3.dp))
-                        ConnectionTimer(connectedSinceElapsed, seconds,
-                            fontSize = if (tv) 11.sp else 13.sp, color = c.onSurface)
+                        val timerHeight = if (fixedPowerLayout)
+                            with(LocalDensity.current) { 24.sp.toDp() } else 0.dp
+                        Box(Modifier.heightIn(min = timerHeight), contentAlignment = Alignment.Center) {
+                            if (active) ConnectionTimer(connectedSinceElapsed, seconds,
+                                fontSize = if (tv) 11.sp else 13.sp, color = c.onSurface)
+                        }
                     }
+                }
+                if (starting && fixedPowerLayout) {
+                    CircularProgressIndicator(Modifier.matchParentSize().padding(4.dp), strokeWidth = 2.dp)
                 }
             }
             // QR pairing and subscription dialogs remove D-pad focus. Restore
@@ -449,8 +458,13 @@ internal fun ServersPage(
     val expansion = rememberSubscriptionExpansionStore()
     var details by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     var inspectedServer by remember { mutableStateOf<ServerProfile?>(null) }
-    val groups = remember(subscriptions, pinnedId, selected?.first?.id, favorites) {
-        orderedSubscriptions(subscriptions, pinnedId, selected?.first?.id).map { owner ->
+    // Use the entry selection for order and initial expansion. A tap inside the
+    // visible list changes the selection marker without moving either group.
+    val entryOwnerId = remember(subscriptions.isEmpty()) {
+        selected?.first?.id ?: pinnedId ?: subscriptions.firstOrNull()?.id
+    }
+    val groups = remember(subscriptions, pinnedId, entryOwnerId, favorites) {
+        orderedSubscriptions(subscriptions, pinnedId, entryOwnerId).map { owner ->
             owner to owner.servers.sortedWith(compareByDescending<ServerProfile>(ProfileSelection::isProviderAutomatic)
                 .thenByDescending { "${owner.id}:${it.id}" in favorites })
         }
@@ -471,9 +485,7 @@ internal fun ServersPage(
         groups.forEach { (owner, servers) ->
             val remote = owner.source.startsWith("https://", true) || owner.source.startsWith("http://", true)
             val single = !remote && servers.size == 1
-            val defaultExpanded = owner.id == (
-                selected?.first?.id ?: pinnedId ?: subscriptions.firstOrNull()?.id
-            )
+            val defaultExpanded = owner.id == entryOwnerId
             val show = expansion.isExpanded(owner.id, defaultExpanded)
             val name = subscriptionDisplayName(owner, subscriptions)
             if (!single) item(key = "header:${owner.id}") {

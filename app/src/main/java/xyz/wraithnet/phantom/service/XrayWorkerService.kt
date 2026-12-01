@@ -142,7 +142,7 @@ class XrayWorkerService : Service() {
                             reply(recipient, STATS_RESULT, Bundle().apply {
                                 putLong(DOWNLOAD, bytes?.download ?: -1L)
                                 putLong(UPLOAD, bytes?.upload ?: -1L)
-                                if (bytes != null && report != null) putString(TRANSPORT, transports.observed(report))
+                                if (bytes != null && report != null) putString(TRANSPORT, transports.stableLabel(report))
                             })
                         } finally { statsInFlight.set(false) }
                     }) {

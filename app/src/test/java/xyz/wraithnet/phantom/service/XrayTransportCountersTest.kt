@@ -19,8 +19,15 @@ class XrayTransportCountersTest {
         assertEquals("TCP", counters.observed("first,downlink,44"))
     }
 
-    @Test fun concurrentTransportsAreNotReportedAsASingleRoute() {
-        assertEquals("TCP / XHTTP", counters.observed("second,downlink,83;first,downlink,21"))
+    @Test fun briefTcpSamplesDoNotReplaceAnEstablishedXhttpLabel() {
+        assertEquals("XHTTP", counters.stableLabel("second,downlink,1000;first,downlink,21"))
+        assertEquals("XHTTP", counters.stableLabel("first,downlink,83"))
+        assertEquals("XHTTP", counters.stableLabel("second,uplink,18"))
+        assertEquals("XHTTP", counters.stableLabel("first,uplink,200;second,downlink,100"))
+        assertEquals("XHTTP", counters.stableLabel(""))
+        assertEquals("TCP", counters.stableLabel("first,downlink,16384;second,uplink,21"))
+        assertEquals("TCP", counters.stableLabel("second,uplink,80"))
+        assertEquals("XHTTP", counters.stableLabel("second,downlink,95"))
     }
 
     @Test fun idleAndDirectTrafficProvideNoProxyTransport() {

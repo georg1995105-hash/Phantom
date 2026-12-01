@@ -23,12 +23,72 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import xyz.wraithnet.phantom.data.ServerProfile
 import xyz.wraithnet.phantom.data.Subscription
+import xyz.wraithnet.phantom.data.ExitNetworkLookup
 import java.util.UUID
 import kotlin.math.abs
 
 @RunWith(AndroidJUnit4::class)
 class MobileServerPingLayoutUiTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun changingCountryKeepsBothVisibleSubscriptionRowsInPlace() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        assumeTrue(context.packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN) &&
+            !context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK))
+        val id = UUID.randomUUID().toString()
+        val germany = ServerProfile("de", "Германия", "vless", raw = "vless://id@germany.invalid:443")
+        val sweden = ServerProfile("se", "Швеция", "vless", raw = "vless://id@sweden.invalid:443")
+        val first = Subscription("$id-de", "Первая", "https://germany.invalid/sub", listOf(germany))
+        val second = Subscription("$id-se", "Вторая", "https://sweden.invalid/sub", listOf(sweden))
+        val selected = mutableStateOf(first to germany)
+        val status = mutableStateOf("connected")
+        val exit = mutableStateOf<ExitNetworkLookup.Info?>(
+            ExitNetworkLookup.Info("203.0.113.1", "DE", "Network A", "AS1"))
+        compose.setContent {
+            MaterialTheme {
+                Box(Modifier.width(320.dp).fillMaxHeight()) {
+                    ServersPage(
+                        subscriptions = listOf(first, second), selected = selected.value,
+                        pinnedId = null, favorites = emptySet(), latency = emptyMap(),
+                        probing = emptySet(), measuring = emptyMap(), refreshing = emptySet(), failed = emptySet(),
+                        onRefresh = {}, manage = {}, onAutoProbe = {}, onManualPing = {}, favorite = {},
+                        choose = { owner, server ->
+                            selected.value = owner to server
+                            status.value = "starting"
+                            exit.value = null
+                        }, openUrl = {},
+                        header = {
+                            androidx.compose.foundation.layout.Column {
+                                PageTitle(Destination.HOME, exit.value,
+                                    checkingExit = status.value == "connected" && exit.value == null)
+                                ConnectionPage(status.value, 0L, toggle = {}, error = null,
+                                    hasSubscriptions = true, embedded = true)
+                            }
+                        },
+                    )
+                }
+            }
+        }
+        compose.onNodeWithContentDescription("Раскрыть подписку Вторая").performClick()
+        val firstRow = compose.onNodeWithContentDescription("Выбрать сервер Германия")
+        val secondRow = compose.onNodeWithContentDescription("Выбрать сервер Швеция")
+        val before = listOf(firstRow, secondRow).map { it.assertIsDisplayed().getUnclippedBoundsInRoot() }
+        fun assertRowsStayedInPlace() {
+            assertEquals(before, listOf(firstRow, secondRow).map { it.assertIsDisplayed().getUnclippedBoundsInRoot() })
+        }
+        secondRow.performClick()
+        compose.onNodeWithText("Подключение…").assertIsDisplayed()
+        assertRowsStayedInPlace()
+        compose.runOnIdle { status.value = "degraded" }
+        compose.onNodeWithText("Проверка связи…").assertIsDisplayed()
+        assertRowsStayedInPlace()
+        compose.runOnIdle { status.value = "connected" }
+        compose.onNodeWithText("Определение сети…").assertIsDisplayed()
+        assertRowsStayedInPlace()
+        compose.runOnIdle { exit.value = ExitNetworkLookup.Info("203.0.113.2", "SE", "Network B", "AS2") }
+        compose.onNodeWithText("Сеть · Network B").assertIsDisplayed()
+        assertRowsStayedInPlace()
+    }
 
     @Test fun pingStaysBesideFavoriteOnNarrowPhoneAndPreservesActions() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
