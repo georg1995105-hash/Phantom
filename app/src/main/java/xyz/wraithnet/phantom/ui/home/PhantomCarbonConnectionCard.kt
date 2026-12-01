@@ -9,7 +9,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.InfoOutline
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -151,7 +151,7 @@ internal fun PhantomCarbonConnectionCard(
                             onClick = error,
                             modifier = Modifier.size(32.dp),
                         ) {
-                            Icon(Icons.Default.InfoOutline, "Причина ошибки",
+                            Icon(Icons.Default.Info, "Причина ошибки",
                                 tint = muted, modifier = Modifier.size(18.dp))
                         }
                     }
