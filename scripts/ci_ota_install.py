@@ -494,7 +494,11 @@ def seed_ui_data(ui, baseline_version, inspect_private=True):
         favorites = [node for node in tree.iter("node")
                      if node.get("package") == PACKAGE and node.get("content-desc") == "В избранное"
                      and (box := ui.visible_bounds(node)) is not None
-                     and left <= box[0] < box[2] <= right and top <= box[1] < box[3] <= bottom]
+                     # The TV favorite control is a sibling immediately to
+                     # the right of the server-selection rectangle, not a child.
+                     # Keep a strict same-row and near-right ownership check.
+                     and right <= box[0] < box[2] <= right + (bottom - top)
+                     and top <= (box[1] + box[3]) // 2 <= bottom]
         assert len(favorites) == 1, "The chosen TV server must expose its own favorite action"
         ui.tap_node(favorites[0])
     ui.tap("Настройки")
