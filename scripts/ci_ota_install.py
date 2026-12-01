@@ -1087,8 +1087,8 @@ def run(args, receipt, ui, folder):
     assert info["sha256"] == args.target_sha256, "Target is not the accepted exact signed candidate"
     receipt["target"] = info
     if args.verify_geo_assets:
-        assert (args.mode, args.form_factor, info["version"], info["version_code"]) == (
-            "published", "phone", "0.3.48", 75), "Geo-assets proof requires the official .47 to .48 phone OTA"
+        assert (args.mode, args.form_factor) == ("published", "phone") and info["version_code"] >= 75, (
+            "Geo-assets proof requires an official .47 phone OTA to versionCode 75 or newer")
     if args.mode == "fresh-full":
         resolver = adb("shell", "cmd", "package", "resolve-activity", "--brief", *files_directory_intent())
         components = [line for line in resolver.splitlines() if re.fullmatch(r"[\w.]+/[\w.$]+", line)]
@@ -1253,7 +1253,7 @@ def main():
     parser.add_argument("--reset-fixture", action="store_true")
     parser.add_argument("--kill-before-return", action="store_true")
     parser.add_argument("--verify-geo-assets", action="store_true",
-                        help="verify old/new geo files through ordinary START/STOP on official .47 to .48 published phone OTA")
+                        help="verify old/new geo files through ordinary START/STOP on official .47 to newer published phone OTA")
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--evidence", type=Path, default=Path("ota-install-evidence"))
     args = parser.parse_args()
