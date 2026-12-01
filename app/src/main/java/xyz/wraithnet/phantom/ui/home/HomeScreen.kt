@@ -1635,9 +1635,8 @@ fun HomeScreen(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = .2f))
                     // Global expansion belongs in the existing subscription menu,
                     // not in a separate row between the Carbon and first owner.
-                    val expandableIds = subscriptions.filter { owner ->
-                        isSubscriptionLink(owner.source) || owner.servers.size != 1
-                    }.map { it.id }
+                    // Wide tablet/TV also has collapsible single-key groups.
+                    val expandableIds = subscriptions.map { it.id }
                     if (expandableIds.isNotEmpty()) {
                         funActionRow("Свернуть все", Icons.Default.KeyboardArrowUp) {
                             subscriptionExpansion.setAllExpanded(expandableIds, false)
