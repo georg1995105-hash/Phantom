@@ -38,7 +38,12 @@ class ConnectivityProbeRaceTest {
                 ConnectivityProbeRace.check(listOf(first, second)) { throw cancelled }
             }
         }
-        assertSame(cancelled, result.exceptionOrNull())
+        val failure = result.exceptionOrNull()
+        // Coroutine stack-trace recovery may copy the exception. Its type and
+        // cause/message, rather than object identity, define cancellation.
+        assertTrue("Expected probe cancellation, got $failure", failure is CancellationException)
+        assertFalse("A missing child result must not wait for the caller timeout", failure is TimeoutCancellationException)
+        assertEquals(cancelled.message, failure?.message)
     }
 
     @Test fun allFailedChecksRemainFailuresAndLaterRetryDelayIsPreserved() = runBlocking {
