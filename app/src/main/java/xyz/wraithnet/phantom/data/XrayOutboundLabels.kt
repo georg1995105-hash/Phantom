@@ -13,6 +13,7 @@ internal object XrayOutboundLabels {
             ?.optString("network").orEmpty().lowercase(Locale.ROOT)) {
             "", "raw", "tcp" -> when (protocol) {
                 "hysteria", "hysteria2", "tuic", "anytls" -> protocol.uppercase(Locale.ROOT)
+                "wireguard" -> "UDP"
                 else -> "TCP"
             }
             "splithttp", "xhttp" -> "XHTTP"

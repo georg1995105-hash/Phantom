@@ -243,15 +243,9 @@ fun HomeScreen(
     val selected = selectedMatch?.second
     // Never attribute the new session's counters to the previously matched row.
     var activeMatch by remember(activeProfileDigest) { mutableStateOf<Pair<Subscription, ServerProfile>?>(null) }
-    LaunchedEffect(subscriptions, activeProfileDigest) {
+    LaunchedEffect(subscriptions, activeProfileDigest, selectedMatch?.first?.id, selectedMatch?.second?.id) {
         activeMatch = withContext(Dispatchers.Default) {
-            activeProfileDigest?.let { digest ->
-                subscriptions.firstNotNullOfOrNull { owner ->
-                    owner.servers.firstOrNull {
-                        ActiveVpnSubscriptionProxy.digestForProfile(it.raw) == digest
-                    }?.let { owner to it }
-                }
-            }
+            ProfileSelection.resolveActive(subscriptions, selectedMatch, activeProfileDigest)
         }
     }
     var refreshing by remember { mutableStateOf(setOf<String>()) }

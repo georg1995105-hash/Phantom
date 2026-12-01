@@ -18,6 +18,7 @@ class XrayOutboundLabelsTest {
             assertTrue(label.endsWith(" · TLS"))
             assertTrue(label.contains(XrayOutboundLabels.transport(outbound)))
         }
+        assertEquals("WIREGUARD · UDP", XrayOutboundLabels.describe(JSONObject("""{"protocol":"wireguard"}""")))
         assertNull(XrayOutboundLabels.describe(JSONObject("""{"protocol":"freedom"}""")))
         assertEquals("VLESS · TCP", XrayOutboundLabels.describe(JSONObject("""{"protocol":"vless"}""")))
     }
