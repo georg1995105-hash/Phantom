@@ -87,7 +87,9 @@ class MobileServerPingLayoutUiTest {
         compose.onNodeWithText("VpnKavkaz 🚀").assertIsDisplayed()
         compose.onNodeWithText("🇳🇱 Нидерланды").assertDoesNotExist()
         val carbonBounds = compose.onNodeWithTag("phantom-carbon-card").getUnclippedBoundsInRoot()
-        assertEquals(320f, (carbonBounds.right - carbonBounds.left).value, 1f)
+        // Subscription cards are inset 16 dp; Carbon adds 20 dp on both sides.
+        assertEquals(36f, carbonBounds.left.value, 1f)
+        assertEquals(288f, (carbonBounds.right - carbonBounds.left).value, 1f)
         assertTrue("Carbon should be compact but readable",
             (carbonBounds.bottom - carbonBounds.top).value in 118f..134f)
         val control = compose.onNodeWithContentDescription("Подключить VPN")

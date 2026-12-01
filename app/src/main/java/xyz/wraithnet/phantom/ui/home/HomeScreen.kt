@@ -1220,6 +1220,7 @@ fun HomeScreen(
                                                         importMode != null || qrSource != null || activeSubMenu != null,
                                     embedded = true,
                                     subscriptionLabel = carbonSubscription)
+                                if (subscriptions.isNotEmpty()) Spacer(Modifier.height(5.dp))
                                 if (subscriptions.isEmpty()) {
                                     ConnectionImportActions(
                                         onOpenImport = { showImportMenu = true },
