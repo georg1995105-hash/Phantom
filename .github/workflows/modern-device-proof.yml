@@ -29,7 +29,7 @@ on:
         description: 'Authenticated previous release for OTA; the normal device matrix keeps its own upgrade baseline'
         type: choice
         default: v0.3.47
-        options: [v0.3.44, v0.3.45, v0.3.46, v0.3.47, v0.3.51]
+        options: [v0.3.44, v0.3.45, v0.3.46, v0.3.47, v0.3.51, v0.3.52]
 
 # Acceptance is explicitly dispatched with a signed candidate (or published
 # stable). A PR trigger has no candidate identity and would repeatedly retest
@@ -636,6 +636,7 @@ jobs:
             v0.3.46) expected=e12bb66c98095c67502ffa82c948c980798c860bd1e4f8f248949694a073d538; code=73 ;;
             v0.3.47) expected=ac8670b1ec773d9c5ebcf2ee2e308b51d8172c908b13e964b3d4394f0b434be4; code=74 ;;
             v0.3.51) expected=2e55d7b9902f3dd7b1e7c8911957cf4b3379849085adeb8cdb234cb392cda571; code=78 ;;
+            v0.3.52) expected=e478c5a4dde8927b8512be2c3f08700b60254327309812f5e1a261a08de56e33; code=79 ;;
             *) echo 'Unsupported baseline' >&2; exit 1 ;;
           esac
           gh release download "$BASELINE_TAG" --repo "$GITHUB_REPOSITORY" --pattern phantom-universal-release.apk --output previous-ota.apk
