@@ -29,7 +29,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: purchase-ui-${{ github.event.pull_request.number }}
+  group: purchase-ui-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 jobs:
   ui:
