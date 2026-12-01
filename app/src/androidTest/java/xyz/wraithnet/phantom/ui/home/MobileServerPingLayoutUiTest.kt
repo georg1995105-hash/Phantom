@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
@@ -77,7 +78,8 @@ class MobileServerPingLayoutUiTest {
         val status = mutableStateOf("disconnected")
         compose.setContent {
             MaterialTheme {
-                Box(Modifier.width(360.dp)) {
+                // LazyColumn has 16 dp horizontal padding before Carbon's own 20 dp.
+                Box(Modifier.width(360.dp).padding(horizontal = 16.dp)) {
                     ConnectionPage(status.value, 37, {}, null, true, embedded = true,
                                         subscriptionLabel = "VpnKavkaz 🚀")
                 }

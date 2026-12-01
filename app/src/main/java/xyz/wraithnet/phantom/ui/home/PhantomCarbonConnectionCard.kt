@@ -78,7 +78,7 @@ internal fun PhantomCarbonConnectionCard(
     val fg = if (isDark) Color(0xFFE6EDF4) else scheme.onSurface
     val muted = if (isDark) Color(0xFFA4B6C5) else scheme.onSurfaceVariant
     Column(
-        Modifier.fillMaxWidth().padding(horizontal = 36.dp, vertical = 3.dp)
+        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 3.dp)
             .clip(shape).background(fill).border(1.dp, edge, shape)
             .testTag("phantom-carbon-card")
     ) {
