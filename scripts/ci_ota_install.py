@@ -1208,7 +1208,11 @@ def run(args, receipt, ui, folder):
             if args.mode == "published":
                 ui.tap("Настройки")
                 ui.tap_node(ui.scroll_to("О приложении"))
-            network(True)
+                network(True)
+            else:
+                # The prior full test changed its default route from cellular
+                # to Wi-Fi during discovery. Restore one physical route only.
+                adb("shell", "svc", "wifi", "enable")
             wait_for_public_network(ui.evidence)
             if args.mode == "published-full":
                 # The synthetic profiles were saved offline. Start the unchanged
