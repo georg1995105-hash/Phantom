@@ -31,6 +31,77 @@ import kotlin.math.abs
 class MobileServerPingLayoutUiTest {
     @get:Rule val compose = createComposeRule()
 
+    @Test fun mixedJsonDescriptionsStayVisibleAndFollowOnlyTheirOwnActiveProfile() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        assumeTrue(context.packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN) &&
+            !context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK))
+        val id = UUID.randomUUID().toString()
+        // Neither the provider nor the profile has a special automatic-selection name.
+        val firstServer = ServerProfile("same-id", "Adaptive route", "xray", raw = """{"outbounds":[
+            {"tag":"x","protocol":"vless","streamSettings":{"network":"xhttp","security":"reality"}},
+            {"tag":"t","protocol":"vless","streamSettings":{"network":"tcp","security":"reality"}},
+            {"tag":"h","protocol":"hysteria","streamSettings":{"network":"hysteria","security":"tls"}}
+        ]}""")
+        val secondServer = ServerProfile("same-id", "Other route", "xray", raw = """{"outbounds":[
+            {"tag":"w","protocol":"vmess","streamSettings":{"network":"ws","security":"tls"}}
+        ]}""")
+        val first = Subscription("$id-a", "First provider", "https://first.invalid/sub", listOf(firstServer))
+        val second = Subscription("$id-b", "Second provider", "https://second.invalid/sub", listOf(secondServer))
+        val selected = mutableStateOf(second to secondServer)
+        val active = mutableStateOf<Pair<Subscription, ServerProfile>?>(null)
+        val transport = mutableStateOf<String?>(null)
+        compose.setContent {
+            MaterialTheme {
+                Box(Modifier.width(320.dp).fillMaxHeight()) {
+                    ServersPage(listOf(first, second), selected.value, null, emptySet(), emptyMap(),
+                        probing = emptySet(), measuring = emptyMap(), refreshing = emptySet(), failed = emptySet(),
+                        onRefresh = {}, manage = {}, onAutoProbe = {}, onManualPing = {}, favorite = {},
+                        choose = { owner, server -> selected.value = owner to server }, openUrl = {},
+                        activeSelected = active.value, activeTransport = transport.value)
+                }
+            }
+        }
+        compose.onNodeWithContentDescription("Раскрыть подписку First provider").performClick()
+        fun waitLabel(label: String) {
+            compose.waitUntil(5_000) { compose.onAllNodesWithText(label, useUnmergedTree = true)
+                .fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText(label, useUnmergedTree = true).assertIsDisplayed()
+        }
+        waitLabel("VLESS · XHTTP · REALITY · JSON")
+        waitLabel("VMESS · WS · TLS · JSON")
+        val firstRow = compose.onNodeWithContentDescription("Выбрать сервер Adaptive route")
+        val secondRow = compose.onNodeWithContentDescription("Выбрать сервер Other route")
+        firstRow.performClick()
+        compose.waitForIdle()
+        assertTrue("Selected subscription must rise above the other provider",
+            firstRow.getUnclippedBoundsInRoot().top < secondRow.getUnclippedBoundsInRoot().top)
+        val bounds = listOf(firstRow, secondRow).map { it.getUnclippedBoundsInRoot() }
+        for (label in listOf("VLESS · TCP · REALITY · JSON", "VLESS · XHTTP · REALITY · JSON",
+                "HYSTERIA · HYSTERIA · TLS · JSON")) {
+            compose.runOnIdle { active.value = first to firstServer; transport.value = label }
+            waitLabel(label)
+            waitLabel("VMESS · WS · TLS · JSON")
+            assertEquals(bounds, listOf(firstRow, secondRow).map { it.getUnclippedBoundsInRoot() })
+        }
+        compose.runOnIdle { active.value = null; transport.value = null }
+        waitLabel("VLESS · XHTTP · REALITY · JSON")
+        waitLabel("VMESS · WS · TLS · JSON")
+        assertEquals(bounds, listOf(firstRow, secondRow).map { it.getUnclippedBoundsInRoot() })
+        compose.onNodeWithText("Скрыть все").performClick()
+        firstRow.assertDoesNotExist()
+        secondRow.assertDoesNotExist()
+        compose.onNodeWithText("Развернуть все").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Раскрыть подписку Second provider").performClick()
+        compose.onNodeWithText("Скрыть все").assertIsDisplayed().performClick()
+        secondRow.assertDoesNotExist()
+        compose.onNodeWithText("Развернуть все").performClick()
+        firstRow.assertIsDisplayed()
+        secondRow.assertIsDisplayed()
+        val persisted = SubscriptionExpansionStore(context)
+        assertTrue(persisted.isExpanded(first.id, false))
+        assertTrue(persisted.isExpanded(second.id, false))
+    }
+
     @Test fun changingCountryKeepsBothVisibleSubscriptionRowsInPlace() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         assumeTrue(context.packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN) &&
@@ -38,8 +109,9 @@ class MobileServerPingLayoutUiTest {
         val id = UUID.randomUUID().toString()
         val germany = ServerProfile("de", "Германия", "vless", raw = "vless://id@germany.invalid:443")
         val sweden = ServerProfile("se", "Швеция", "vless", raw = "vless://id@sweden.invalid:443")
-        val first = Subscription("$id-de", "Первая", "https://germany.invalid/sub", listOf(germany))
-        val second = Subscription("$id-se", "Вторая", "https://sweden.invalid/sub", listOf(sweden))
+        val first = Subscription("$id-de", "Первая", "https://germany.invalid/sub", listOf(germany, sweden))
+        val other = ServerProfile("other", "Другой", "vless", raw = "vless://id@other.invalid:443")
+        val second = Subscription("$id-other", "Вторая", "https://other.invalid/sub", listOf(other))
         val selected = mutableStateOf(first to germany)
         val status = mutableStateOf("connected")
         val exit = mutableStateOf<ExitNetworkLookup.Info?>(
@@ -69,7 +141,6 @@ class MobileServerPingLayoutUiTest {
                 }
             }
         }
-        compose.onNodeWithContentDescription("Раскрыть подписку Вторая").performClick()
         val firstRow = compose.onNodeWithContentDescription("Выбрать сервер Германия")
         val secondRow = compose.onNodeWithContentDescription("Выбрать сервер Швеция")
         val before = listOf(firstRow, secondRow).map { it.assertIsDisplayed().getUnclippedBoundsInRoot() }

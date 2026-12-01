@@ -20,14 +20,30 @@ class XrayTransportCountersTest {
     }
 
     @Test fun briefTcpSamplesDoNotReplaceAnEstablishedXhttpLabel() {
-        assertEquals("XHTTP", counters.stableLabel("second,downlink,1000;first,downlink,21"))
-        assertEquals("XHTTP", counters.stableLabel("first,downlink,83"))
-        assertEquals("XHTTP", counters.stableLabel("second,uplink,18"))
-        assertEquals("XHTTP", counters.stableLabel("first,uplink,200;second,downlink,100"))
-        assertEquals("XHTTP", counters.stableLabel(""))
-        assertEquals("TCP", counters.stableLabel("first,downlink,16384;second,uplink,21"))
-        assertEquals("TCP", counters.stableLabel("second,uplink,80"))
-        assertEquals("XHTTP", counters.stableLabel("second,downlink,95"))
+        assertEquals("VLESS · XHTTP · JSON", counters.stableLabel("second,downlink,1000;first,downlink,21"))
+        assertEquals("VLESS · XHTTP · JSON", counters.stableLabel("first,downlink,83"))
+        assertEquals("VLESS · XHTTP · JSON", counters.stableLabel("second,uplink,18"))
+        assertEquals("VLESS · XHTTP · JSON", counters.stableLabel("first,uplink,200;second,downlink,100"))
+        assertEquals("VLESS · XHTTP · JSON", counters.stableLabel(""))
+        assertEquals("VLESS · TCP · JSON", counters.stableLabel("first,downlink,16384;second,uplink,21"))
+        assertEquals("VLESS · TCP · JSON", counters.stableLabel("second,uplink,80"))
+        assertEquals("VLESS · XHTTP · JSON", counters.stableLabel("second,downlink,95"))
+    }
+
+    @Test fun configuredDescriptionIsPresentBeforeTraffic() {
+        assertEquals("VLESS · TCP · JSON", counters.stableLabel(""))
+    }
+
+    @Test fun differentProtocolsAndSecurityComeFromTheActualOutbound() {
+        val sample = XrayTransportCounters.fromConfig("""{"outbounds":[
+            {"tag":"x","protocol":"vless","streamSettings":{"network":"xhttp","security":"reality"}},
+            {"tag":"h","protocol":"hysteria","streamSettings":{"network":"hysteria","security":"tls"}},
+            {"tag":"w","protocol":"vmess","streamSettings":{"network":"ws","security":"tls"}}
+        ]}""")
+        assertEquals("VLESS · XHTTP · REALITY · JSON", sample.stableLabel(""))
+        assertEquals("HYSTERIA · HYSTERIA · TLS · JSON", sample.stableLabel("h,downlink,10000"))
+        assertEquals("VMESS · WS · TLS · JSON", sample.stableLabel("w,downlink,10000"))
+        assertEquals("VMESS · WS · TLS · JSON", sample.stableLabel(""))
     }
 
     @Test fun idleAndDirectTrafficProvideNoProxyTransport() {

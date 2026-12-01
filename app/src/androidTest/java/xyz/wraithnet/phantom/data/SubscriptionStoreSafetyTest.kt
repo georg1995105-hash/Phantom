@@ -10,6 +10,36 @@ import org.junit.runner.RunWith
 /** Real SharedPreferences recovery and serializable UI/Worker mutations. */
 @RunWith(AndroidJUnit4::class)
 class SubscriptionStoreSafetyTest {
+    @Test fun unchangedSelectionKeepsTheEncryptedSnapshotAndChangedSelectionRemainsRecoverable() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val prefs = context.getSharedPreferences("phantom_data", Context.MODE_PRIVATE)
+        val original = prefs.getString("subscriptions", null)
+        val backup = prefs.getString("subscriptions_previous", null)
+        try {
+            assertTrue(prefs.edit().putString("subscriptions", "[]").remove("subscriptions_previous").commit())
+            val store = SubscriptionStore(context)
+            val first = SubscriptionParser.parse(
+                "vless://00000000-0000-0000-0000-000000000001@first.invalid:443#First")
+            val second = SubscriptionParser.parse(
+                "vless://00000000-0000-0000-0000-000000000002@second.invalid:443#Second")
+            store.write(listOf(first, second))
+            val before = prefs.getString("subscriptions", null)
+            store.update { it.map { owner -> owner.copy() } }
+            assertEquals("An unchanged list must not be re-encrypted or committed", before,
+                prefs.getString("subscriptions", null))
+            val changed = store.update { owners -> owners.map { owner ->
+                if (owner.id == first.id) owner.copy(selectedServerId = owner.servers.first().id) else owner
+            } }
+            assertEquals(changed, SubscriptionStore(context).read())
+            assertEquals(before, prefs.getString("subscriptions_previous", null))
+            assertTrue(prefs.edit().putString("subscriptions", "{broken").commit())
+            assertEquals(listOf(first, second), store.read())
+        } finally {
+            assertTrue(prefs.edit().putString("subscriptions", original)
+                .putString("subscriptions_previous", backup).commit())
+        }
+    }
+
     @Test fun legacySnapshotsMigrateToKeystoreWithoutChangingProfilesOrSettings() {
         val base = InstrumentationRegistry.getInstrumentation().targetContext
         val context = object : android.content.ContextWrapper(base) {

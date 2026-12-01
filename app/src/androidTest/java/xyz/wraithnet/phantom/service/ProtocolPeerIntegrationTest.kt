@@ -57,18 +57,27 @@ class ProtocolPeerIntegrationTest {
             core.startLoop(serialized, 0)
             for ((inputPort, transport) in listOf(port to "XHTTP", tcpPort to "TCP", port to "XHTTP")) {
                 core.queryAllOutboundTrafficStats()
-                val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", inputPort))
-                val request = URL("http://127.0.0.1:34301/ProviderRouting").openConnection(proxy)
-                    as HttpURLConnection
-                try {
-                    request.connectTimeout = 4_000
-                    request.readTimeout = 4_000
-                    assertEquals(204, request.responseCode)
-                } finally {
-                    request.disconnect()
+                var displayed: String? = null
+                // Two independent small transfers also cover the presentation
+                // hysteresis, not just the raw native counter decoder.
+                repeat(2) {
+                    val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", inputPort))
+                    val request = URL("http://127.0.0.1:34301/ProviderRouting").openConnection(proxy)
+                        as HttpURLConnection
+                    try {
+                        request.connectTimeout = 4_000
+                        request.readTimeout = 4_000
+                        assertEquals(204, request.responseCode)
+                    } finally {
+                        request.disconnect()
+                    }
+                    val report = core.queryAllOutboundTrafficStats()
+                    assertEquals("Observed transport must follow actual native traffic", transport,
+                        counters.observed(report))
+                    displayed = counters.stableLabel(report)
                 }
-                assertEquals("Observed transport must follow the actual native traffic", transport,
-                    counters.observed(core.queryAllOutboundTrafficStats()))
+                assertEquals("Full UI description must follow native XHTTP/TCP/XHTTP switches",
+                    "VLESS · $transport · JSON", displayed)
             }
         } finally {
             core.stopLoop()

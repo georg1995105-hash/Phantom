@@ -457,7 +457,6 @@ class PhantomVpnService : VpnService() {
             check(previousClosed) {
                 "Предыдущее ядро VPN не завершилось. Подключение остановлено во избежание сбоя"
             }
-            val scheme = prepared.scheme
             val dns = settings.dns
             var singBoxPort: Int? = null
             val baseConfig = if (prepared.usesSingBox) {
@@ -485,10 +484,9 @@ class PhantomVpnService : VpnService() {
             } else {
                 checkNotNull(prepared.xrayConfig)
             }
-            val config = dns.applyToXray(settings.fragmentation.apply(baseConfig))
-            val providerDns = if (scheme == "xray" && dns.mode == VpnDnsSettings.Mode.DEFAULT)
-                XrayConfigBuilder.withProviderTunDns(config) else null
-            val systemDns = if (providerDns == null) dns.addresses() else listOf(XrayConfigBuilder.TUN_RESOLVER)
+            val config = if (prepared.usesSingBox)
+                dns.applyToXray(settings.fragmentation.apply(baseConfig)) else baseConfig
+            val systemDns = prepared.systemDns
             // The VPN's own sockets must not recursively enter the VPN TUN.
             // The app is intentionally excluded; user apps still route via VPN.
             val tun = tunBuilder
@@ -509,7 +507,7 @@ class PhantomVpnService : VpnService() {
             }
             val password = UUID.randomUUID().toString()
             val runningConfig = XrayConfigBuilder.withProxyEgressCheck(
-                XrayConfigBuilder.withConnectivityCheck(providerDns ?: config, subscriptionProxyPort, password),
+                XrayConfigBuilder.withConnectivityCheck(config, subscriptionProxyPort, password),
                 egressPort, password)
             check(commandCurrent()) { "Подключение отменено" }
             startupXray = active
@@ -890,31 +888,34 @@ class PhantomVpnService : VpnService() {
             var verified = false
             var checked = 0
             val failures = linkedMapOf<String, Int>()
-            for (step in checks) {
+            // Race only the two independent initial hosts. Keep the remaining
+            // checks and observer retries in their original bounded order.
+            val batches = listOf(checks.take(2)) + checks.drop(2).map { listOf(it) }
+            for (batch in batches) {
                 if (!isActive || revokedByAndroid || epoch != commandEpoch.get()) return@launch
-                if (step.pauseBeforeMs > 0L) delay(step.pauseBeforeMs)
-                if (!isActive || revokedByAndroid || epoch != commandEpoch.get()) return@launch
-                checked++
-                val result = runCatching {
+                val outcomes = ConnectivityProbeRace.check(batch) { step ->
                     measureHttp(port, password, step.url, step.timeoutMs,
                         expectedStatus = step.expectedStatus)
                 }
-                if ((result.getOrNull() ?: -1L) > 0L) {
+                checked += outcomes.size
+                if (outcomes.any { (it.getOrNull() ?: -1L) > 0L }) {
                     verified = true
                     break
                 }
-                // No URLs, credentials, or arbitrary native exception messages.
-                val failure = when (val error = result.exceptionOrNull()) {
-                    is java.net.SocketTimeoutException,
-                    is java.io.InterruptedIOException -> "тайм-аут HTTPS"
-                    is java.net.UnknownHostException -> "ошибка DNS"
-                    is javax.net.ssl.SSLException -> "ошибка TLS"
-                    is java.net.ConnectException -> "локальный HTTP-прокси не отвечает"
-                    is java.io.IOException -> "обрыв HTTPS-соединения"
-                    null -> "неверный ответ контрольного HTTPS-адреса"
-                    else -> "ошибка проверки HTTPS"
+                for (result in outcomes) {
+                    // No URLs, credentials, or arbitrary native exception messages.
+                    val failure = when (result.exceptionOrNull()) {
+                        is java.net.SocketTimeoutException,
+                        is java.io.InterruptedIOException -> "тайм-аут HTTPS"
+                        is java.net.UnknownHostException -> "ошибка DNS"
+                        is javax.net.ssl.SSLException -> "ошибка TLS"
+                        is java.net.ConnectException -> "локальный HTTP-прокси не отвечает"
+                        is java.io.IOException -> "обрыв HTTPS-соединения"
+                        null -> "неверный ответ контрольного HTTPS-адреса"
+                        else -> "ошибка проверки HTTPS"
+                    }
+                    failures[failure] = (failures[failure] ?: 0) + 1
                 }
-                failures[failure] = (failures[failure] ?: 0) + 1
             }
             if (!isActive || revokedByAndroid || epoch != commandEpoch.get()) return@launch
             val failure = failures.entries.joinToString { (reason, count) -> "$reason × $count" }
@@ -1164,6 +1165,7 @@ class PhantomVpnService : VpnService() {
         trafficJob?.cancel()
         trafficJob = ioScope.launch {
             var lastAt = SystemClock.elapsedRealtime()
+            var lastTransport: String? = null
             while (isActive) {
                 delay(1500L)
                 val worker = mutex.withLock { if (running) controller else null } ?: continue
@@ -1172,6 +1174,7 @@ class PhantomVpnService : VpnService() {
                 mutex.withLock {
                     if (!running || controller !== worker) return@withLock
                     val now = SystemClock.elapsedRealtime()
+                    sample?.transport?.takeIf(String::isNotBlank)?.let { lastTransport = it }
                     sessionBytes = delta?.let { sessionBytes?.plus(it) }
                     val rate = delta?.rate(now - lastAt)
                     lastAt = now
@@ -1182,7 +1185,7 @@ class PhantomVpnService : VpnService() {
                             .putExtra(EXTRA_DOWNLOAD_BPS, rate?.downloadBytesPerSecond ?: -1L)
                             .putExtra(EXTRA_UPLOAD_BPS, rate?.uploadBytesPerSecond ?: -1L)
                             .putExtra(EXTRA_CONNECTED_SINCE, connectedSince)
-                            .putExtra(EXTRA_TRANSPORT, sample?.transport)
+                            .putExtra(EXTRA_TRANSPORT, lastTransport)
                     )
                 }
             }

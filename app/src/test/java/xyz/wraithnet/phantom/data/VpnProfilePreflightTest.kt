@@ -37,6 +37,26 @@ class VpnProfilePreflightTest {
         assertEquals("nl-exit", built.getJSONArray("outbounds").getJSONObject(0).getString("tag"))
     }
 
+    @Test fun preparedAdapterMatchesThePreviousRuntimePipelineExactly() {
+        val raw = """{"outbounds":[{"tag":"proxy","protocol":"vless","streamSettings":{
+            "network":"xhttp","security":"reality","realitySettings":{"serverName":"example.invalid"}}}],
+            "dns":{"servers":["1.1.1.1"]},
+            "routing":{"rules":[{"type":"field","domain":["domain:example.invalid"],"outboundTag":"proxy"}]}}
+        """.trimIndent()
+        for (dns in listOf(VpnDnsSettings(), VpnDnsSettings(VpnDnsSettings.Mode.CUSTOM, "9.9.9.9"))) {
+            val fragment = FragmentationOptions()
+            val base = XrayConfigBuilder.build(ServerProfile("fixture", "fixture", "xray", raw = raw))
+            val adapted = dns.applyToXray(fragment.apply(base))
+            val providerDns = if (dns.mode == VpnDnsSettings.Mode.DEFAULT)
+                XrayConfigBuilder.withProviderTunDns(adapted) else null
+            val prepared = check(raw, dns, fragment)
+            assertEquals("Reusing preflight must preserve every byte of the runtime adapter",
+                providerDns ?: adapted, prepared.xrayConfig)
+            assertEquals(if (providerDns == null) dns.addresses() else listOf(XrayConfigBuilder.TUN_RESOLVER),
+                prepared.systemDns)
+        }
+    }
+
     @Test fun malformedTuicCredentialsFailWithoutStartingGoWorker() {
         val wrong = "tuic://not-a-uuid:secret@127.0.0.1:443?sni=example.org"
         assertNotNull(runCatching { check(wrong) }.exceptionOrNull())
