@@ -1189,7 +1189,7 @@ def run(args, receipt, ui, folder):
         receipt["install_source"] = PACKAGE
         adb("shell", "appops", "set", PACKAGE, "REQUEST_INSTALL_PACKAGES", "deny")
         patch = None
-        patch_removed_after_success = previous["version"] in ("0.3.51", "0.3.52", "0.3.53")
+        patch_removed_after_success = previous["version"] in ("0.3.51", "0.3.52", "0.3.53", "0.3.54")
         if args.mode in ("published", "published-full"):
             release = public_release()
             full_asset = bind_release(info, release)

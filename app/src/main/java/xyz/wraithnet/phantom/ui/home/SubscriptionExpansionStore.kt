@@ -7,6 +7,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -63,11 +64,12 @@ internal fun SubscriptionExpansionToggle(
     subscriptionIds: List<String>,
     defaultExpanded: (String) -> Boolean,
 ) {
+    val tv = isTelevision()
     val anyExpanded = subscriptionIds.any { expansion.isExpanded(it, defaultExpanded(it)) }
-    Row(Modifier.fillMaxWidth().height(48.dp), horizontalArrangement = Arrangement.End) {
+    Row(Modifier.fillMaxWidth().height(if (tv) 48.dp else 40.dp), horizontalArrangement = Arrangement.End) {
         TextButton(onClick = { expansion.setAllExpanded(subscriptionIds, !anyExpanded) },
             modifier = Modifier.tvFocusRing()) {
-            Text(if (anyExpanded) "Скрыть все" else "Развернуть все")
+            Text(if (anyExpanded) "Скрыть все" else "Развернуть все", fontSize = if (tv) 14.sp else 12.sp)
         }
     }
 }
