@@ -570,7 +570,21 @@ internal fun ServersPage(
                                 Text(if (single) owner.customTitle ?: displayServerName(server) else displayServerName(server),
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Caption(rememberProtocolLabel(server))
-                                Caption(SubscriptionPingText.display(latency[id], measuring[id] == server.raw))
+                                if (tv) Caption(SubscriptionPingText.display(latency[id], measuring[id] == server.raw))
+                            }
+                            if (!tv) {
+                                // Keep latency next to the favorite action, inside the server's
+                                // existing selection target. Reserve space so short results do
+                                // not move the label when a new measurement begins.
+                                Text(
+                                    text = SubscriptionPingText.display(latency[id], measuring[id] == server.raw),
+                                    modifier = Modifier.widthIn(min = if (single) 0.dp else 48.dp),
+                                    color = c.onSurfaceVariant,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    textAlign = TextAlign.End,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
                             }
                         }
                         IconButton(onClick = { favorite(id) }, modifier = Modifier.tvFocusRing()) {
