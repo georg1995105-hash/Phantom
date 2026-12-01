@@ -930,8 +930,18 @@ fun HomeScreen(
                     showOtaSheet = false
                     snackbar.showSnackbar("Установлена актуальная версия")
                 }
-            } catch (_: Exception) {
-                snackbar.showSnackbar("Не удалось проверить обновления. Проверьте соединение.")
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                val rateLimited = PhantomUpdates.isRateLimited(failure)
+                otaChecking = false
+                val action = snackbar.showSnackbar(
+                    PhantomUpdates.checkErrorMessage(failure),
+                    actionLabel = if (rateLimited) "Скачать APK" else null,
+                )
+                if (action == SnackbarResult.ActionPerformed) {
+                    openUrl(PhantomUpdates.LATEST_APK_URL)
+                }
             } finally {
                 otaChecking = false
             }

@@ -67,6 +67,13 @@ object PhantomUpdates {
         !release.isBeta || channel == UpdateChannel.BETA
 
     private const val RELEASES_API = "https://api.github.com/repos/georg1995105-hash/Phantom/releases"
+    // Published with every stable GitHub Release. This is a tiny, public CDN
+    // asset, not the rate-limited GitHub REST API. The installer still verifies
+    // the downloaded APK against the pinned official signing certificate.
+    internal const val STABLE_METADATA_URL =
+        "https://github.com/georg1995105-hash/Phantom/releases/latest/download/phantom-ota-metadata.json"
+    internal const val LATEST_APK_URL =
+        "https://github.com/georg1995105-hash/Phantom/releases/latest/download/phantom-universal-release.apk"
     private val supportedAbis = setOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
 
     // Official production signing certificate. Android package updates are
@@ -366,10 +373,53 @@ object PhantomUpdates {
             else JSONArray(raw))
     }
 
+    /** Display a precise reason rather than falsely blaming the user's network. */
+    internal fun checkErrorMessage(error: Throwable): String {
+        val status = generateSequence(error) { it.cause }
+            .filterIsInstance<PhantomHttp.HttpStatusException>().firstOrNull()?.status
+        return when {
+            status == 403 || status == 429 ->
+                "GitHub временно ограничил проверку обновлений (HTTP $status). Повторите позже."
+            status != null && status in 500..599 ->
+                "Сервис обновлений GitHub временно недоступен (HTTP $status)."
+            status == null -> if (error is IOException) error.message
+                ?: "Не удалось получить сведения об обновлении. Проверьте сеть."
+                else "Не удалось обработать сведения об обновлении. Повторите позже."
+            else -> "Проверка обновлений: ошибка сервера HTTP $status."
+        }
+    }
+
+    internal fun isRateLimited(error: Throwable): Boolean = generateSequence(error) { it.cause }
+        .filterIsInstance<PhantomHttp.HttpStatusException>()
+        .any { it.status == 403 || it.status == 429 }
+
     suspend fun check(context: Context, channel: UpdateChannel = selectedChannel(context)):
         PhantomRelease? = withContext(Dispatchers.IO) {
         metadataMutex.lock()
         try {
+            val installed = context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0.0.0"
+            // Avoid API limits for stable users. Older releases do not contain
+            // this asset yet, so a 404 (or transport failure) falls back to
+            // the established GitHub API and verified ETag cache below.
+            if (channel == UpdateChannel.STABLE) {
+                val manifest = try {
+                    PhantomHttp.get(context, STABLE_METADATA_URL,
+                        manual = true, callTimeoutMs = 15_000L) { response ->
+                        val raw = response.body?.byteStream()?.use {
+                            PhantomHttp.readUtf8Limited(it, 2 * 1024 * 1024)
+                        } ?: error("GitHub не вернул сведения о выпуске")
+                        parseMetadata(raw, UpdateChannel.STABLE)
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    null // Fail closed on malformed metadata; do not install it.
+                }
+                if (manifest != null) {
+                    return@withContext findAvailableRelease(manifest, installed, channel,
+                        assetCandidates(Build.SUPPORTED_ABIS.toList()))
+                }
+            }
             val url = if (channel == UpdateChannel.STABLE) "$RELEASES_API/latest"
                 else "$RELEASES_API?per_page=20"
             val cache = AtomicFile(File(context.cacheDir, "ota-metadata-${channel.name.lowercase()}.json"))
@@ -383,7 +433,6 @@ object PhantomUpdates {
                 parseMetadata(stored.getString("body"), channel)
                 stored
             }.getOrNull()
-            val installed = context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0.0.0"
             PhantomHttp.get(context, url, headers = buildMap {
                 put("Accept", "application/vnd.github+json")
                 put("User-Agent", "PhantomVPN-Android")

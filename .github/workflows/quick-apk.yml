@@ -407,6 +407,52 @@ jobs:
           sha256sum release-assets/phantom-universal-release.apk
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "previous_stable=$previous" >> "$GITHUB_OUTPUT"
+      - name: Generate compact stable OTA metadata without REST API requirements
+        if: inputs.release_channel == 'stable'
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Inline trusted workflow code: do not execute candidate-source files
+          # in this write-enabled publisher. The APK has already been verified
+          # in the separate signer; the digest here is computed from its bytes.
+          python3 - <<'PYMETA'
+          import hashlib
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG"]
+          assert re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag)
+          assert re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
+          root = Path("release-assets")
+          official = root / "phantom-universal-release.apk"
+          assert official.is_file() and 0 < official.stat().st_size < 250 * 1024 * 1024
+          patches = sorted((root / "deltas").glob("*.apkdelta"))
+          releases = [official, *patches]
+          assets = []
+          for file in releases:
+              name = file.name
+              assert name == official.name or re.fullmatch(
+                  r"phantom-delta-from-v[0-9]+\.[0-9]+\.[0-9]+(?:-beta\.[0-9]+)?\.apkdelta", name)
+              with file.open("rb") as source:
+                  digest = hashlib.file_digest(source, "sha256").hexdigest()
+              assets.append({
+                  "name": name, "state": "uploaded", "size": file.stat().st_size,
+                  "digest": "sha256:" + digest,
+                  "browser_download_url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+              })
+          notes = (Path(os.environ["RUNNER_TEMP"]) / "notes.md").read_text(encoding="utf-8")
+          record = {"tag_name": tag, "draft": False, "prerelease": False,
+                    "body": notes[:1500], "assets": assets}
+          payload = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+          assert len(payload.encode("utf-8")) < 2 * 1024 * 1024
+          (root / "phantom-ota-metadata.json").write_text(payload, encoding="utf-8")
+          print(f"Stable OTA metadata prepared for {tag}: {len(assets)} verified assets")
+          PYMETA
       - name: Publish stable release on permanent download link
         shell: bash
         env:
@@ -460,6 +506,10 @@ jobs:
           flags=(--latest)
           if [[ "$CHANNEL" == beta ]]; then flags=(--prerelease --latest=false); fi
           files=(release-assets/phantom-universal-release.apk)
+          if [[ "$CHANNEL" == stable ]]; then
+            test -s release-assets/phantom-ota-metadata.json
+            files+=(release-assets/phantom-ota-metadata.json)
+          fi
           for patch in release-assets/deltas/*.apkdelta; do
             [[ -f "$patch" ]] && files+=("$patch")
           done
@@ -497,6 +547,11 @@ jobs:
           done
           if [[ "$CHANNEL" == stable ]]; then
             test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$TAG"
+            manifest_digest="sha256:$(sha256sum release-assets/phantom-ota-metadata.json | cut -d' ' -f1)"
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" |
+              jq -e --arg digest "$manifest_digest" '
+                ([.assets[] | select(.name == "phantom-ota-metadata.json" and
+                  .state == "uploaded" and .digest == $digest)] | length) == 1'
           else
             test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$PREVIOUS_STABLE"
           fi
