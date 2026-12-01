@@ -1240,12 +1240,27 @@ def run(args, receipt, ui, folder):
                 # update offer within 150 s. Verify the supported legacy
                 # user-initiated Settings action instead, without representing
                 # it as an automatic offer or weakening payload/installer gates.
-                receipt["public_full_delivery"]["automatic_cold_launch_proof"] = (
-                    "not_observed_in_run_46754677337")
-                receipt["public_full_delivery"]["update_check"] = (
-                    "explicit manual check via Settings; automatic not proven")
-                ui.tap("Настройки")
-                ui.tap_node(ui.scroll_to("Проверить обновление приложения"))
+                # The original 0.3.44 updater can show its automatic update
+                # sheet during UI traversal; do not tap Settings behind it.
+                # If it did not appear, use the existing explicit check command.
+                offer = ui.named(ui.tree(), "Обновление Phantom", {PACKAGE})
+                if offer is not None:
+                    receipt["public_full_delivery"]["update_check"] = (
+                        "automatic cold-launch offer observed")
+                else:
+                    receipt["public_full_delivery"]["update_check"] = (
+                        "manual Settings check; automatic not observed")
+                    try:
+                        ui.tap("Настройки")
+                        if ui.named(ui.tree(), "Обновление Phantom", {PACKAGE}) is None:
+                            ui.tap_node(ui.scroll_to("Проверить обновление приложения"))
+                    except AssertionError:
+                        # Guard one real UI race: the automatic sheet may have
+                        # appeared between reading Settings and tapping it.
+                        if ui.named(ui.tree(), "Обновление Phantom", {PACKAGE}) is None:
+                            raise
+                        receipt["public_full_delivery"]["update_check"] = (
+                            "automatic offer appeared during Settings navigation")
                 wait_for_update_offer(ui)
             elif ui.named(ui.tree(), "Обновление Phantom", {PACKAGE}) is None:
                 ui.tap_node(ui.scroll_to("Проверить обновление приложения"))
