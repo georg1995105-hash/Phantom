@@ -56,7 +56,7 @@ class MobileServerPingLayoutUiTest {
                                 Column {
                                     PageTitle(Destination.HOME)
                                     ConnectionPage(status.value, 37, {}, null, true, embedded = true,
-                        subscriptionLabel = "VpnKavkaz 🚀", serverLabel = "🌐 Автовыбор")
+                        subscriptionLabel = "VpnKavkaz 🚀")
                                 }
                             })
                     }
@@ -79,13 +79,16 @@ class MobileServerPingLayoutUiTest {
             MaterialTheme {
                 Box(Modifier.width(360.dp)) {
                     ConnectionPage(status.value, 37, {}, null, true, embedded = true,
-                                        subscriptionLabel = "VpnKavkaz 🚀", serverLabel = "🇳🇱 Нидерланды")
+                                        subscriptionLabel = "VpnKavkaz 🚀")
                 }
             }
         }
         compose.onNodeWithTag("phantom-carbon-card").assertExists()
         compose.onNodeWithText("VpnKavkaz 🚀").assertIsDisplayed()
-        compose.onNodeWithText("🇳🇱 Нидерланды").assertIsDisplayed()
+        compose.onNodeWithText("🇳🇱 Нидерланды").assertDoesNotExist()
+        val carbonBounds = compose.onNodeWithTag("phantom-carbon-card").getUnclippedBoundsInRoot()
+        assertEquals(320f, carbonBounds.width.value, 1f)
+        assertTrue("Carbon should be compact but readable", carbonBounds.height.value in 118f..134f)
         val control = compose.onNodeWithContentDescription("Подключить VPN")
         val circle = control.getUnclippedBoundsInRoot()
         val icon = compose.onNodeWithTag("phone-power-icon", useUnmergedTree = true)
@@ -127,6 +130,7 @@ class MobileServerPingLayoutUiTest {
         val selected = mutableStateOf(second to secondServer)
         val active = mutableStateOf<Pair<Subscription, ServerProfile>?>(null)
         val transport = mutableStateOf<String?>(null)
+        val sharedExpansion = SubscriptionExpansionStore(context)
         compose.setContent {
             MaterialTheme {
                 Box(Modifier.width(320.dp).fillMaxHeight()) {
@@ -134,7 +138,8 @@ class MobileServerPingLayoutUiTest {
                         probing = emptySet(), measuring = emptyMap(), refreshing = emptySet(), failed = emptySet(),
                         onRefresh = {}, manage = {}, onAutoProbe = {}, onManualPing = {}, favorite = {},
                         choose = { owner, server -> selected.value = owner to server }, openUrl = {},
-                        activeSelected = active.value, activeTransport = transport.value)
+                        activeSelected = active.value, activeTransport = transport.value,
+                        sharedExpansion = sharedExpansion)
                 }
             }
         }
@@ -148,11 +153,11 @@ class MobileServerPingLayoutUiTest {
         waitLabel("VMESS · WS · TLS · JSON")
         val firstRow = compose.onNodeWithContentDescription("Выбрать сервер Adaptive route")
         val secondRow = compose.onNodeWithContentDescription("Выбрать сервер Other route")
+        val bounds = listOf(firstRow, secondRow).map { it.getUnclippedBoundsInRoot() }
         firstRow.performClick()
         compose.waitForIdle()
-        assertTrue("Selected subscription must rise above the other provider",
-            firstRow.getUnclippedBoundsInRoot().top < secondRow.getUnclippedBoundsInRoot().top)
-        val bounds = listOf(firstRow, secondRow).map { it.getUnclippedBoundsInRoot() }
+        assertEquals("Changing selected server must not reorder subscriptions", bounds,
+            listOf(firstRow, secondRow).map { it.getUnclippedBoundsInRoot() })
         for (label in listOf("VLESS · TCP · REALITY · JSON", "VLESS · XHTTP · REALITY · JSON",
                 "HYSTERIA · HYSTERIA · TLS · JSON")) {
             compose.runOnIdle { active.value = first to firstServer; transport.value = label }
@@ -164,14 +169,16 @@ class MobileServerPingLayoutUiTest {
         waitLabel("VLESS · XHTTP · REALITY · JSON")
         waitLabel("VMESS · WS · TLS · JSON")
         assertEquals(bounds, listOf(firstRow, secondRow).map { it.getUnclippedBoundsInRoot() })
-        compose.onNodeWithText("Скрыть все").performClick()
+        // Global expansion has moved into the existing subscription menu;
+        // the list itself must not reserve a standalone toggle row.
+        compose.onNodeWithText("Скрыть все").assertDoesNotExist()
+        compose.runOnIdle { sharedExpansion.setAllExpanded(listOf(first.id, second.id), false) }
         firstRow.assertDoesNotExist()
         secondRow.assertDoesNotExist()
-        compose.onNodeWithText("Развернуть все").assertIsDisplayed()
-        compose.onNodeWithContentDescription("Раскрыть подписку Second provider").performClick()
-        compose.onNodeWithText("Скрыть все").assertIsDisplayed().performClick()
-        secondRow.assertDoesNotExist()
-        compose.onNodeWithText("Развернуть все").performClick()
+        compose.runOnIdle { sharedExpansion.setExpanded(second.id, true) }
+        secondRow.assertIsDisplayed()
+        firstRow.assertDoesNotExist()
+        compose.runOnIdle { sharedExpansion.setAllExpanded(listOf(first.id, second.id), true) }
         firstRow.assertIsDisplayed()
         secondRow.assertIsDisplayed()
         val persisted = SubscriptionExpansionStore(context)

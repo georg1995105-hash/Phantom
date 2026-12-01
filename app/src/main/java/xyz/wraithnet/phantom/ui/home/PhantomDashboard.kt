@@ -237,11 +237,11 @@ internal fun ConnectionPage(status: String,
     tvFocusEpoch: Int = 0, tvModalVisible: Boolean = false,
     embedded: Boolean = false, connectedSinceElapsed: Long = 0L,
     subscriptionLabel: String = "Подписка не выбрана",
-    serverLabel: String = "Сервер не выбран") {
+) {
     val tv = isTelevision()
     if (embedded && !tv) {
         PhantomCarbonConnectionCard(
-            status = status, subscriptionLabel = subscriptionLabel, serverLabel = serverLabel,
+            status = status, subscriptionLabel = subscriptionLabel,
             connectedSinceElapsed = connectedSinceElapsed, fallbackSeconds = seconds,
             toggle = toggle, error = error,
         )
@@ -472,9 +472,10 @@ internal fun ServersPage(
     listState: LazyListState? = null,
     activeSelected: Pair<Subscription, ServerProfile>? = null,
     activeTransport: String? = null,
+    sharedExpansion: SubscriptionExpansionStore? = null,
 ) {
     val uiVisible = rememberUiVisible()
-    val expansion = rememberSubscriptionExpansionStore()
+    val expansion = sharedExpansion ?: rememberSubscriptionExpansionStore()
     var details by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     var inspectedServer by remember { mutableStateOf<ServerProfile?>(null) }
     // Keep initial expansion independent from selection, while restoring the
@@ -488,9 +489,6 @@ internal fun ServersPage(
                 .thenByDescending { "${owner.id}:${it.id}" in favorites })
         }
     }
-    val expandableIds = groups.filter { (owner, servers) ->
-        owner.source.startsWith("https://", true) || owner.source.startsWith("http://", true) || servers.size != 1
-    }.map { it.first.id }
     val c = MaterialTheme.colorScheme
     val tv = isTelevision()
     val ownListState = rememberLazyListState()
@@ -503,9 +501,6 @@ internal fun ServersPage(
         if (header != null) item(key = "combined-home") { header() }
         if (groups.isEmpty() && header == null) item {
             Text("Добавьте подписку или ключ, чтобы увидеть серверы", Modifier.padding(12.dp))
-        }
-        if (expandableIds.isNotEmpty()) item(key = "subscription-expansion") {
-            SubscriptionExpansionToggle(expansion, expandableIds) { it == entryOwnerId }
         }
         groups.forEach { (owner, servers) ->
             val remote = owner.source.startsWith("https://", true) || owner.source.startsWith("http://", true)

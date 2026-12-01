@@ -93,6 +93,7 @@ internal fun WideHomeDashboard(
     exit: ExitNetworkLookup.Info? = null,
     checkingExit: Boolean = false,
     openExit: () -> Unit = {},
+    sharedExpansion: SubscriptionExpansionStore? = null,
 ) {
     val tv = isTelevision()
     val uiVisible = rememberUiVisible()
@@ -110,7 +111,7 @@ internal fun WideHomeDashboard(
     var focusedRequester by remember { mutableStateOf<FocusRequester?>(null) }
     val focusTargets = remember { mutableMapOf<String, FocusRequester>() }
     var selectedForJson by remember { mutableStateOf<ServerProfile?>(null) }
-    val expansion = rememberSubscriptionExpansionStore()
+    val expansion = sharedExpansion ?: rememberSubscriptionExpansionStore()
     var showDetails by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     val sortedGroups = remember(subscriptions, pinnedId, favorites) {
         orderedSubscriptions(subscriptions, pinnedId).map { owner ->
@@ -331,9 +332,6 @@ internal fun WideHomeDashboard(
                     modifier = Modifier.fillMaxWidth().padding(17.dp),
                     color = scheme.onSurfaceVariant)
             }
-        }
-        if (sortedGroups.isNotEmpty()) item(key = "wide-subscription-expansion") {
-            SubscriptionExpansionToggle(expansion, sortedGroups.map { it.first.id }) { true }
         }
         sortedGroups.forEach { (owner, profiles) ->
             val title = subscriptionDisplayName(owner, subscriptions)
