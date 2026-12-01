@@ -85,9 +85,14 @@ class MobileServerPingLayoutUiTest {
         val circle = control.getUnclippedBoundsInRoot()
         val icon = compose.onNodeWithTag("phone-power-icon", useUnmergedTree = true)
         fun assertIconCentered() {
-            val bounds = icon.getUnclippedBoundsInRoot()
-            assertEquals((circle.left + circle.right) / 2, (bounds.left + bounds.right) / 2)
-            assertEquals((circle.top + circle.bottom) / 2, (bounds.top + bounds.bottom) / 2)
+            // Layout uses integer pixels: opposite odd/even sizes can differ
+            // by half a pixel even with Alignment.Center. Compare in pixels.
+            val outer = compose.onNodeWithContentDescription(
+                if (status.value == "connected") "Отключить VPN" else "Подключить VPN"
+            ).fetchSemanticsNode().boundsInRoot
+            val inner = icon.fetchSemanticsNode().boundsInRoot
+            assertEquals(outer.center.x, inner.center.x, 0.5f)
+            assertEquals(outer.center.y, inner.center.y, 0.5f)
         }
         assertIconCentered()
         compose.runOnIdle { status.value = "connected" }
