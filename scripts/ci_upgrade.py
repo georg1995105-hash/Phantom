@@ -33,7 +33,7 @@ def report_crash(kind, error, traceback):
 sys.excepthook = report_crash
 
 
-def node(label, attempts=8, allow_legacy_update_prompt=False):
+def node(label, attempts=8, allow_legacy_update_prompt=False, *, forbidden=None):
     launcher_recovered = False
     legacy_prompt_dismissed = False
     root = None
@@ -47,6 +47,10 @@ def node(label, attempts=8, allow_legacy_update_prompt=False):
             time.sleep(.5)
             continue
         root = ET.fromstring(xml)
+        if forbidden is not None:
+            assert not any(forbidden in (item.get("text"), item.get("content-desc"))
+                           for item in root.iter("node") if item.get("package") == PACKAGE), (
+                f"Unexpected visible {forbidden!r} while switching the active VPN")
         for item in root.iter("node"):
             values = (item.get("text", "") + "\n" + item.get("content-desc", "")).splitlines()
             if label in values:
@@ -1007,8 +1011,9 @@ show_servers()
 screenshot("forest-servers")
 tap_in_list("Выбрать сервер Sweden-AnyTLS")
 tap("Главная")
-node("Sweden-AnyTLS")
-node("Подключено")
+node("Sweden-AnyTLS", forbidden="Причина ошибки")
+node("Подключено", forbidden="Причина ошибки")
+assert tcp_probe() and udp_dns_probe(), "Successful server switch did not restore real TUN traffic"
 assert_visible_quick_tile("🇸🇪 Швеция", "Sweden-AnyTLS", True, "tile-sweden-after-switch")
 assert_vpn_notification("Sweden-AnyTLS", "notification-sweden-after-switch")
 tap("Отключить VPN")

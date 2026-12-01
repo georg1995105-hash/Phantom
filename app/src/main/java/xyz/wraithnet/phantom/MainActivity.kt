@@ -86,22 +86,19 @@ class MainActivity : ComponentActivity() {
                 uploadBytes.longValue = intent.getLongExtra(PhantomVpnService.EXTRA_UPLOAD_BYTES, -1L)
                 return
             }
-            val generation = ++statusGeneration
-            vpnStatus.value = intent?.getStringExtra(PhantomVpnService.EXTRA_STATUS)
+            if (intent?.action != PhantomVpnService.ACTION_STATUS) return
+            statusGeneration++
+            vpnStatus.value = intent.getStringExtra(PhantomVpnService.EXTRA_STATUS)
                 ?: PhantomVpnService.STATUS_ERROR
-            vpnError.value = intent?.getStringExtra(PhantomVpnService.EXTRA_ERROR).orEmpty()
-            connectedSinceElapsed.longValue = intent?.getLongExtra(
-                PhantomVpnService.EXTRA_CONNECTED_SINCE, 0L) ?: 0L
-            if (!PhantomVpnService.isTunnelActive(vpnStatus.value)) {
+            vpnError.value = intent.getStringExtra(PhantomVpnService.EXTRA_ERROR).orEmpty()
+            connectedSinceElapsed.longValue = intent.getLongExtra(PhantomVpnService.EXTRA_CONNECTED_SINCE, 0L)
+            activeProfileDigest.value = intent.getStringExtra(PhantomVpnService.EXTRA_PROFILE_DIGEST)
+            activeServerName.value = intent.getStringExtra(PhantomVpnService.EXTRA_SERVER_NAME).orEmpty()
+            if (connectedSinceElapsed.longValue == 0L ||
+                !PhantomVpnService.isTunnelActive(vpnStatus.value)) {
                 downloadBytes.longValue = -1L
                 uploadBytes.longValue = -1L
-            }
-            lifecycleScope.launch {
-                val snapshot = withContext(Dispatchers.IO) { VpnRuntimeBridge.snapshot(applicationContext) }
-                if (snapshot.available && generation == statusGeneration) {
-                    activeProfileDigest.value = snapshot.profileDigest
-                    activeServerName.value = snapshot.serverName
-                }
+                transportSample.value = null
             }
         }
     }

@@ -30,7 +30,7 @@ internal class XrayTransportCounters(private val byTag: Map<String, String>) {
                         "ws" -> "WS"
                         "grpc" -> "gRPC"
                         "httpupgrade" -> "HTTPUpgrade"
-                        "kcp" -> "mKCP"
+                        "kcp", "mkcp" -> "mKCP"
                         else -> continue
                     }
                     put(tag, transport)
