@@ -8,6 +8,15 @@ import xyz.wraithnet.phantom.data.Subscription
 import org.junit.Test
 
 class SubscriptionPresentationTest {
+    @Test fun alternateFormatMustDescribeTheSameSubscription() {
+        val body = """[{"remarks":"Автовыбор","outbounds":[{"protocol":"vless"}]}]"""
+        val fetcher = xyz.wraithnet.phantom.data.SubscriptionFetcher
+        assertEquals(body, fetcher.matchingProviderJson(body, listOf("Автовыбор")))
+        assertNull(fetcher.matchingProviderJson(body, listOf("Другой")))
+        assertNull(fetcher.matchingProviderJson("[]", listOf("Автовыбор")))
+        assertNull(fetcher.matchingProviderJson("invalid", listOf("Автовыбор")))
+    }
+
     @Test fun mixedProviderJsonDoesNotClaimItsFirstProtocol() {
         val profile = xyz.wraithnet.phantom.data.ServerProfile("1", "Автовыбор", "xray",
             raw = """{"outbounds":[{"protocol":"shadowsocks"},{"protocol":"vless"}]}""")
