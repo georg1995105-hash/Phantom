@@ -101,6 +101,17 @@ class SubscriptionMutationsTest {
         assertEquals("DE", chosen?.second?.name)
     }
 
+    @Test fun identicalRawProfilesKeepTheSelectedOwnerAndOldTrafficIsNotAttributedToANewProfile() {
+        val a = subscription("a", "https://a.example/sub", "NL")
+        val b = a.copy(id = "b", source = "https://b.example/sub")
+        val activeDigest = ActiveVpnSubscriptionProxy.digestForProfile(a.servers.first().raw)
+        assertEquals(b, ProfileSelection.resolveActive(listOf(a, b), b to b.servers.first(), activeDigest)?.first)
+        assertEquals(a, ProfileSelection.resolveActive(listOf(a, b), a to a.servers.first(), activeDigest)?.first)
+        val changed = b.copy(servers = listOf(b.servers.first().copy(raw = "vless://new@new.invalid:443")))
+        assertEquals(a, ProfileSelection.resolveActive(listOf(a, changed), changed to changed.servers.first(), activeDigest)?.first)
+        assertNull(ProfileSelection.resolveActive(listOf(a, b), b to b.servers.first(), null))
+    }
+
     @Test fun reorderedServersKeepTheirIdsAndTheOwnersRememberedSelection() {
         val before = SubscriptionParser.parse(
             "vless://id@a.example:443#First\nvless://id@b.example:443#Second"

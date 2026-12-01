@@ -332,6 +332,9 @@ internal fun WideHomeDashboard(
                     color = scheme.onSurfaceVariant)
             }
         }
+        if (sortedGroups.isNotEmpty()) item(key = "wide-subscription-expansion") {
+            SubscriptionExpansionToggle(expansion, sortedGroups.map { it.first.id }) { true }
+        }
         sortedGroups.forEach { (owner, profiles) ->
             val title = subscriptionDisplayName(owner, subscriptions)
             val visible = expansion.isExpanded(owner.id, defaultExpanded = true)

@@ -243,15 +243,9 @@ fun HomeScreen(
     val selected = selectedMatch?.second
     // Never attribute the new session's counters to the previously matched row.
     var activeMatch by remember(activeProfileDigest) { mutableStateOf<Pair<Subscription, ServerProfile>?>(null) }
-    LaunchedEffect(subscriptions, activeProfileDigest) {
+    LaunchedEffect(subscriptions, activeProfileDigest, selectedMatch?.first?.id, selectedMatch?.second?.id) {
         activeMatch = withContext(Dispatchers.Default) {
-            activeProfileDigest?.let { digest ->
-                subscriptions.firstNotNullOfOrNull { owner ->
-                    owner.servers.firstOrNull {
-                        ActiveVpnSubscriptionProxy.digestForProfile(it.raw) == digest
-                    }?.let { owner to it }
-                }
-            }
+            ProfileSelection.resolveActive(subscriptions, selectedMatch, activeProfileDigest)
         }
     }
     var refreshing by remember { mutableStateOf(setOf<String>()) }
@@ -1817,28 +1811,17 @@ private fun funActionRow(
 internal fun protocolLabel(server: ServerProfile): String {
     val scheme = server.scheme.lowercase(Locale.ROOT)
     val json = scheme in setOf("xray", "json")
-    if (json && ProfileSelection.isProviderAutomatic(server)) return ""
     val fallback = when (scheme) {
         "hysteria", "hysteria2", "hy2" -> "Hysteria2"
         "ss" -> "Shadowsocks"
         else -> scheme.uppercase(Locale.ROOT)
     }
     if (!json && scheme !in setOf("vless", "vmess", "trojan")) return fallback
-    fun describe(proxy: JSONObject): String {
-        val stream = proxy.optJSONObject("streamSettings")
-        return listOf(proxy.optString("protocol"), stream?.optString("network"),
-            stream?.optString("security")).filterNot {
-            it.isNullOrBlank() || it.equals("none", true)
-        }.joinToString(" · ") { it!!.uppercase(Locale.ROOT) }
-    }
     return runCatching {
-        if (!json) return@runCatching describe(xyz.wraithnet.phantom.data.XrayConfigBuilder.shareOutbound(server))
-        val root = JSONObject(server.raw)
-        val outbounds = root.optJSONArray("outbounds") ?: return@runCatching "Xray JSON"
-        val variants = (0 until outbounds.length()).mapNotNull { outbounds.optJSONObject(it) }
-            .filter { it.optString("protocol") !in setOf("freedom", "blackhole", "dns", "loopback") }
-            .map(::describe).filter(String::isNotBlank).distinct()
-        variants.singleOrNull()?.let { "$it · JSON" } ?: "Xray JSON"
+        if (!json) return@runCatching xyz.wraithnet.phantom.data.XrayOutboundLabels.describe(
+            xyz.wraithnet.phantom.data.XrayConfigBuilder.shareOutbound(server)) ?: fallback
+        xyz.wraithnet.phantom.data.XrayOutboundLabels.configured(JSONObject(server.raw))
+            ?.let { "$it · JSON" } ?: fallback
     }.getOrDefault(fallback)
 }
 

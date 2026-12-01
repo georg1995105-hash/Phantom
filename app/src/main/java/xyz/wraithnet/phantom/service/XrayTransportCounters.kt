@@ -1,10 +1,14 @@
 package xyz.wraithnet.phantom.service
 
 import org.json.JSONObject
-import java.util.Locale
+import xyz.wraithnet.phantom.data.XrayOutboundLabels
 
 /** Use the dominant observed transport and keep brief background samples from changing the label. */
-internal class XrayTransportCounters(private val byTag: Map<String, String>) {
+internal class XrayTransportCounters(
+    private val byTag: Map<String, String>,
+    private val transportNames: Map<String, String> = emptyMap(),
+    private val configuredLabel: String? = null,
+) {
     private var displayed: String? = null
     private var pending: String? = null
 
@@ -19,6 +23,7 @@ internal class XrayTransportCounters(private val byTag: Map<String, String>) {
     }
 
     fun observed(report: String): String? = trafficByTransport(report).maxByOrNull { it.value }?.key
+        ?.let { transportNames[it] ?: it }
 
     fun stableLabel(report: String): String? {
         val totals = trafficByTransport(report)
@@ -34,32 +39,26 @@ internal class XrayTransportCounters(private val byTag: Map<String, String>) {
         } else {
             pending = strongest.key
         }
-        return displayed
+        return displayed ?: configuredLabel
     }
 
     companion object {
         fun fromConfig(json: String): XrayTransportCounters = runCatching {
-            val outbounds = JSONObject(json).getJSONArray("outbounds")
-            val transports = buildMap {
+            val root = JSONObject(json)
+            val outbounds = root.getJSONArray("outbounds")
+            val names = mutableMapOf<String, String>()
+            val labels = buildMap {
                 for (i in 0 until outbounds.length()) {
                     val outbound = outbounds.optJSONObject(i) ?: continue
-                    if (outbound.optString("protocol") !in setOf("vless", "vmess", "trojan", "shadowsocks")) continue
                     val tag = outbound.optString("tag")
                     if (tag.isBlank() || tag.any { it in ",;>" }) continue
-                    val stream = outbound.optJSONObject("streamSettings")
-                    val transport = when (stream?.optString("network").orEmpty().lowercase(Locale.ROOT)) {
-                        "", "raw", "tcp" -> "TCP"
-                        "xhttp", "splithttp" -> "XHTTP"
-                        "ws" -> "WS"
-                        "grpc" -> "gRPC"
-                        "httpupgrade" -> "HTTPUpgrade"
-                        "kcp", "mkcp" -> "mKCP"
-                        else -> continue
-                    }
-                    put(tag, transport)
+                    val description = XrayOutboundLabels.describe(outbound)?.let { "$it · JSON" } ?: continue
+                    put(tag, description)
+                    names[description] = XrayOutboundLabels.transport(outbound)
                 }
             }
-            XrayTransportCounters(transports)
+            XrayTransportCounters(labels, names,
+                XrayOutboundLabels.configured(root)?.let { "$it · JSON" })
         }.getOrElse { XrayTransportCounters(emptyMap()) }
     }
 }

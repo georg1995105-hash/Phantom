@@ -158,13 +158,18 @@ class SubscriptionStore(context: Context) {
     }
 
     private fun writeLocked(items: List<Subscription>, previous: List<Subscription>) {
+        // Both callers have already authenticated/read the current snapshot under
+        // this same lock. Do not decrypt and parse the whole collection again for
+        // each country tap, or serialize an unchanged selection at all.
+        if (items == previous) return
         val json = JSONArray(items.map(::toJson)).toString()
         val old = prefs.getString(CURRENT, null)
-        if (old != null && runCatching { cipher.decrypt(old) == json }.getOrDefault(false)) return
+        val oldPlain = old?.let(cipher::decrypt)
+        if (oldPlain == json) return
         CollectionBudget.requireMutation(previous, items, Utf8Size.of(json),
-            old?.let { Utf8Size.of(cipher.decrypt(it)) } ?: 0L)
+            oldPlain?.let(Utf8Size::of) ?: 0L)
         val values = mutableMapOf<String, String?>(CURRENT to cipher.encrypt(json))
-        if (old != null && runCatching { decode(old) }.isSuccess) {
+        if (old != null) {
             values[PREVIOUS] = if (SubscriptionCipher.isEncrypted(old)) old else cipher.encrypt(old)
         }
         commitValues(values, "Не удалось сохранить подписки")

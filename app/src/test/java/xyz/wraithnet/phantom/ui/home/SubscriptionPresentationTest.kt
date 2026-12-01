@@ -17,10 +17,10 @@ class SubscriptionPresentationTest {
         assertNull(fetcher.matchingProviderJson("invalid", listOf("Автовыбор")))
     }
 
-    @Test fun automaticProfileWaitsForObservedTransport() {
+    @Test fun automaticProfileHasAConfiguredDescriptionEvenWhenNotConnected() {
         val profile = xyz.wraithnet.phantom.data.ServerProfile("1", "Автовыбор", "xray",
             raw = """{"outbounds":[{"protocol":"shadowsocks"},{"protocol":"vless"}]}""")
-        assertEquals("", protocolLabel(profile))
+        assertEquals("SHADOWSOCKS · TCP · JSON", protocolLabel(profile))
     }
 
     @Test fun updateIntervalsKeepTheirPrecision() {

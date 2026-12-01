@@ -21,6 +21,21 @@ object ProtocolSupport {
 
 /** The selected profile is scoped to its parent subscription, not only the link index. */
 object ProfileSelection {
+    /** Identical profiles can belong to different providers; prefer the selected owner. */
+    internal fun resolveActive(
+        subscriptions: List<Subscription>,
+        selected: Pair<Subscription, ServerProfile>?,
+        profileDigest: String?,
+    ): Pair<Subscription, ServerProfile>? {
+        if (profileDigest == null) return null
+        fun matches(server: ServerProfile) =
+            ActiveVpnSubscriptionProxy.digestForProfile(server.raw) == profileDigest
+        selected?.takeIf { matches(it.second) }?.let { return it }
+        return subscriptions.firstNotNullOfOrNull { owner ->
+            owner.servers.firstOrNull(::matches)?.let { owner to it }
+        }
+    }
+
     fun isProviderAutomatic(server: ServerProfile): Boolean =
         server.name.contains("Автовыбор", ignoreCase = true)
 

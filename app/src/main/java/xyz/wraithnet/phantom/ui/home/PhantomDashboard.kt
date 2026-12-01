@@ -458,17 +458,20 @@ internal fun ServersPage(
     val expansion = rememberSubscriptionExpansionStore()
     var details by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     var inspectedServer by remember { mutableStateOf<ServerProfile?>(null) }
-    // Use the entry selection for order and initial expansion. A tap inside the
-    // visible list changes the selection marker without moving either group.
+    // Keep initial expansion independent from selection, while restoring the
+    // selected owner ordering. Connection-status updates never reorder groups.
     val entryOwnerId = remember(subscriptions.isEmpty()) {
         selected?.first?.id ?: pinnedId ?: subscriptions.firstOrNull()?.id
     }
-    val groups = remember(subscriptions, pinnedId, entryOwnerId, favorites) {
-        orderedSubscriptions(subscriptions, pinnedId, entryOwnerId).map { owner ->
+    val groups = remember(subscriptions, pinnedId, selected?.first?.id, favorites) {
+        orderedSubscriptions(subscriptions, pinnedId, selected?.first?.id).map { owner ->
             owner to owner.servers.sortedWith(compareByDescending<ServerProfile>(ProfileSelection::isProviderAutomatic)
                 .thenByDescending { "${owner.id}:${it.id}" in favorites })
         }
     }
+    val expandableIds = groups.filter { (owner, servers) ->
+        owner.source.startsWith("https://", true) || owner.source.startsWith("http://", true) || servers.size != 1
+    }.map { it.first.id }
     val c = MaterialTheme.colorScheme
     val tv = isTelevision()
     val ownListState = rememberLazyListState()
@@ -482,6 +485,9 @@ internal fun ServersPage(
         if (groups.isEmpty() && header == null) item {
             Text("Добавьте подписку или ключ, чтобы увидеть серверы", Modifier.padding(12.dp))
         }
+        if (expandableIds.isNotEmpty()) item(key = "subscription-expansion") {
+            SubscriptionExpansionToggle(expansion, expandableIds) { it == entryOwnerId }
+        }
         groups.forEach { (owner, servers) ->
             val remote = owner.source.startsWith("https://", true) || owner.source.startsWith("http://", true)
             val single = !remote && servers.size == 1
@@ -489,7 +495,8 @@ internal fun ServersPage(
             val show = expansion.isExpanded(owner.id, defaultExpanded)
             val name = subscriptionDisplayName(owner, subscriptions)
             if (!single) item(key = "header:${owner.id}") {
-                Column(Modifier.groupSurface(first = true, last = !show || servers.isEmpty())) {
+                Column(Modifier.animateItem(fadeInSpec = null, placementSpec = tween(220), fadeOutSpec = null)
+                    .groupSurface(first = true, last = !show || servers.isEmpty())) {
                     // Title and actions share ONLY the top row. The update
                     // timestamp gets its own full-width line instead of wrapping
                     // into the ping/refresh touch targets on narrow phones.
@@ -561,7 +568,8 @@ internal fun ServersPage(
                 val id = "${owner.id}:${server.id}"
                 val chosen = owner.id == selected?.first?.id && server.id == selected?.second?.id
                 val remembered = owner.id != selected?.first?.id && owner.selectedServerId == server.id
-                Column(Modifier.groupSurface(first = single, last = index == servers.lastIndex)) {
+                Column(Modifier.animateItem(fadeInSpec = null, placementSpec = tween(220), fadeOutSpec = null)
+                    .groupSurface(first = single, last = index == servers.lastIndex)) {
                     if (!single) HorizontalDivider(color = c.outline.copy(alpha = .22f))
                     val rowColor by animateColorAsState(when {
                         chosen -> c.primary.copy(alpha = .12f)

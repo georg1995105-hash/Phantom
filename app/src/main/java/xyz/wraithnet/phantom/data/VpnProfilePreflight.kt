@@ -9,8 +9,10 @@ internal object VpnProfilePreflight {
     data class Prepared(
         val scheme: String,
         val usesSingBox: Boolean,
-        // Already validated, immutable source for non-sing-box profiles.
+        // Reuse the fully validated adapter; do not parse/apply DNS and
+        // fragmentation a second time after the healthy tunnel is stopped.
         val xrayConfig: String?,
+        val systemDns: List<String>,
     )
 
     private const val VALIDATION_PORT = 10800
@@ -36,11 +38,13 @@ internal object VpnProfilePreflight {
             XrayConfigBuilder.build(profile)
         }
         val adapted = dns.applyToXray(fragmentation.apply(base))
-        val withDns = if (scheme == "xray" && dns.mode == VpnDnsSettings.Mode.DEFAULT)
-            XrayConfigBuilder.withProviderTunDns(adapted) ?: adapted else adapted
+        val providerDns = if (scheme == "xray" && dns.mode == VpnDnsSettings.Mode.DEFAULT)
+            XrayConfigBuilder.withProviderTunDns(adapted) else null
+        val withDns = providerDns ?: adapted
         // Catch malformed inbound/routing adapters before TUN teardown as well.
         XrayConfigBuilder.withProxyEgressCheck(
             XrayConfigBuilder.withConnectivityCheck(withDns, 18123, "preflight"), 18124, "preflight")
-        return Prepared(scheme, usesSingBox, if (usesSingBox) null else base)
+        return Prepared(scheme, usesSingBox, if (usesSingBox) null else withDns,
+            if (providerDns == null) dns.addresses() else listOf(XrayConfigBuilder.TUN_RESOLVER))
     }
 }
