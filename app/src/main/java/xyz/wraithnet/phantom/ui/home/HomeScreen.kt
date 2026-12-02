@@ -908,6 +908,15 @@ fun HomeScreen(
         }
     }
 
+    fun openUrl(url: String) {
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))
+                .addCategory(Intent.CATEGORY_BROWSABLE))
+        } catch (_: android.content.ActivityNotFoundException) {
+            scope.launch { snackbar.showSnackbar("Установите браузер для открытия ссылки") }
+        }
+    }
+
     fun checkAppUpdateNow() {
         if (otaChecking || otaDownload) return
         otaChecking = true
@@ -938,6 +947,7 @@ fun HomeScreen(
                 val action = snackbar.showSnackbar(
                     PhantomUpdates.checkErrorMessage(failure),
                     actionLabel = if (rateLimited) "Скачать APK" else null,
+                    duration = SnackbarDuration.Long,
                 )
                 if (action == SnackbarResult.ActionPerformed) {
                     openUrl(PhantomUpdates.LATEST_APK_URL)
@@ -996,15 +1006,6 @@ fun HomeScreen(
                 otaDownload = false
                 otaDownloadJob = null
             }
-        }
-    }
-
-    fun openUrl(url: String) {
-        try {
-            context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))
-                .addCategory(Intent.CATEGORY_BROWSABLE))
-        } catch (_: android.content.ActivityNotFoundException) {
-            scope.launch { snackbar.showSnackbar("Установите браузер для открытия ссылки") }
         }
     }
 
