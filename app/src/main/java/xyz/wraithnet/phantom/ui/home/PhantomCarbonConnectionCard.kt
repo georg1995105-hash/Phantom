@@ -55,7 +55,7 @@ internal fun PhantomCarbonConnectionCard(
     // enlarged accessibility font scale rather than compressing the whole card.
     val enlargedFonts = LocalDensity.current.fontScale >= 1.4f
     val timerTextSize = if (enlargedFonts) 17.sp else 20.sp
-    val statusTextSize = if (enlargedFonts) 15.sp else 18.sp
+    val statusTextSize = if (enlargedFonts) 15.sp else 16.sp
     val lightPalette = scheme.background.luminance() > .5f
     val connected = status == "connected"
     val busy = status == "starting"
@@ -148,9 +148,10 @@ internal fun PhantomCarbonConnectionCard(
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     label,
-                    modifier = Modifier.weight(1f, fill = false).testTag("phantom-carbon-status"),
+                    modifier = Modifier.weight(1f).testTag("phantom-carbon-status"),
                     color = fg,
                     fontSize = statusTextSize,
+                    lineHeight = 20.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = if (enlargedFonts) 3 else 2,
                     overflow = TextOverflow.Clip,

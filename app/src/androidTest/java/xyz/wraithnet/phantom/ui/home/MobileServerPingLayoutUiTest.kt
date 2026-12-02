@@ -194,14 +194,16 @@ class MobileServerPingLayoutUiTest {
                             it(layouts)
                         }
                     val layout = layouts.single()
-                    assertTrue("Status clipped: $state/$fontScale/$screenWidth", !layout.hasVisualOverflow)
+                    captureUiProof(compose, "carbon-status-$state-width-$screenWidth-font-$fontScale").recycle()
+                    assertTrue("Status clipped: $state/$fontScale/$screenWidth; " +
+                        "size=${layout.size}, paragraph=${layout.multiParagraph.width}x${layout.multiParagraph.height}, " +
+                        "lines=${layout.lineCount}, widthOverflow=${layout.didOverflowWidth}, " +
+                        "heightOverflow=${layout.didOverflowHeight}, " +
+                        "maxLinesExceeded=${layout.multiParagraph.didExceedMaxLines}", !layout.hasVisualOverflow)
                     assertTrue("Status font too large", layout.layoutInput.style.fontSize.value <= 18f)
                     compose.onNodeWithTag("phone-power-icon", useUnmergedTree = true).assertIsDisplayed()
                     if (state in setOf("degraded", "error")) {
                         compose.onNodeWithContentDescription("Причина ошибки").assertIsDisplayed()
-                    }
-                    if (screenWidth == 360) {
-                        captureUiProof(compose, "carbon-status-$state-font-$fontScale").recycle()
                     }
                 }
             }
