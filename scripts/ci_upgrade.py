@@ -952,9 +952,10 @@ def lan_routes(allow_lan):
 
 
 def set_lan(enabled):
-    assert node("Отключено") is not None, "Apply LAN policy on the next connection"
+    node("Подключено")
+    active_session_identity(hashlib.sha256(profiles[0].encode()).hexdigest())
+    selected_before = read_private_preferences().get("selected_server_id")
     tap("Настройки")
-    # Avoid closing an already expanded section after returning to settings.
     try:
         node("DNS", attempts=1)
     except AssertionError:
@@ -968,24 +969,12 @@ def set_lan(enabled):
         assert time.monotonic() < deadline, "LAN preference was not durably saved"
         time.sleep(.1)
     screenshot("lan-enabled" if enabled else "lan-disabled", include_ui=True)
-    show_servers()
-    # The ownership proof deliberately left an invalid provider SELECTED while
-    # Germany remained the ACTIVE tunnel. After STOP select the known-good
-    # original profile through ordinary UI, not by rewriting preferences.
-    if read_private_preferences().get("selected_server_id") != germany_selection_id:
-        visible_after_scroll("Выбрать сервер Germany-TUIC-v5", max_swipes=18)
-        tap("Выбрать сервер Germany-TUIC-v5")
-        for _ in range(20):
-            if read_private_preferences().get("selected_server_id") == germany_selection_id:
-                break
-            time.sleep(.1)
-    assert read_private_preferences().get("selected_server_id") == germany_selection_id, (
-        "LAN test did not restore the verified original selection")
     tap("Главная")
-    node("Germany-TUIC-v5")
-    tap("Подключить VPN")
-    node("Подключено")
+    node("Подключено", attempts=30)
+    # Applying LAN must reload the ACTIVE profile, even when another imported
+    # subscription is selected in the UI. No manual stop/start is permitted.
     active_session_identity(hashlib.sha256(profiles[0].encode()).hexdigest())
+    assert read_private_preferences().get("selected_server_id") == selected_before
 
 
 def local_tcp_payloads():
@@ -1009,15 +998,11 @@ node("Подключено")
 node("Germany-TUIC-v5")
 assert read_private_preferences().get("allow_lan", "false") == "false", "New LAN setting is not opt-in"
 lan_routes(False)
-tap("Отключить VPN")
-node("Отключено")
 set_lan(True)
 lan_routes(True)
 assert local_tcp_payloads() == 1, "Enabled LAN failed to deliver TCP to the physical listener"
 assert local_udp_echo(), "Enabled LAN failed to echo a real UDP datagram"
 assert tcp_probe() and udp_dns_probe(), "Enabled LAN broke independent TUN TCP or UDP DNS"
-tap("Отключить VPN")
-node("Отключено")
 set_lan(False)
 lan_routes(False)
 assert local_tcp_payloads() == 0, "Disabled LAN allowed physical TCP application data"

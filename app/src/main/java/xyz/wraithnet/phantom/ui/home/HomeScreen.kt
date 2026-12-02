@@ -1937,9 +1937,12 @@ private fun PhantomSettings(
                         DurablePreferences.write(prefs, mapOf(LanRouting.PREF_KEY to value))
                     }
                     allowLan = value
+                    val runtime = withContext(Dispatchers.IO) { VpnRuntimeBridge.snapshot(context) }
+                    if (runtime.running || runtime.status == PhantomVpnService.STATUS_STARTING) {
+                        context.startService(Intent(context, PhantomVpnService::class.java)
+                            .setAction(PhantomVpnService.ACTION_APPLY_LAN))
+                    }
                 }
-                // The switch and its description already show the saved state
-                // and the next-connection policy. Avoid a redundant Android Toast.
             } catch (cancel: CancellationException) { throw cancel }
             catch (error: Exception) {
                 // Render the failure in Compose, not a Looper-bound Toast from
@@ -2234,7 +2237,7 @@ private fun PhantomSettings(
                             Text("Разрешить LAN подключения", fontSize = 15.sp,
                                 fontWeight = FontWeight.Medium)
                             Spacer(Modifier.height(4.dp))
-                            Text("Локальная сеть вне туннеля. При системной блокировке без VPN доступ может быть ограничен. При следующем подключении.",
+                            Text("Роутеры и устройства локальной сети вне туннеля. При изменении VPN переподключится автоматически. Браузеру нужен доступ к локальной сети; системная блокировка без VPN может его ограничивать.",
                                 fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         Spacer(Modifier.width(8.dp))
