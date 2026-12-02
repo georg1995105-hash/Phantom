@@ -235,7 +235,8 @@ class ThemeScreenProofUiTest {
                     for (name in listOf("Подписка", "Настройки", "Главная")) {
                         compose.onNodeWithContentDescription("Вкладка $name").performClick().assertIsSelected()
                     }
-                    compose.onNodeWithText("Тестовая подписка").assertExists()
+                    // The wide Carbon repeats the real subscription title above its list card.
+                    compose.onAllNodesWithText("Тестовая подписка").assertCountEquals(if (isWide) 2 else 1)
                     val prefix = "${if (isWide) "wide-layout" else "phone"}-${mode.name.lowercase()}"
                     compose.onNodeWithText("Подключено", useUnmergedTree = true).assertIsDisplayed()
                     val on = captureUiProof(compose, "$prefix-on.png")

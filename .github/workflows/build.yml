@@ -312,35 +312,20 @@ jobs:
           disable-animations: true
           script: python3 scripts/ci_tablet.py
 
-      - name: Install verified Android TV x86 system image
-        id: android_tv_image
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          archive=$(mktemp "$RUNNER_TEMP/android-tv.XXXXXX.zip")
-          trap 'rm -f "$archive"' EXIT
-          curl -fsSL --max-time 120 -o "$archive" \
-            https://dl.google.com/android/repository/sys-img/android-tv/x86-30_r04.zip
-          printf '%s  %s\n' da16c0dbf88fecbc4b64912c184bc0d6c955c9483a5894cca47f55f6744c02d3 "$archive" | sha256sum -c -
-          image_root="$ANDROID_HOME/system-images/android-30/android-tv"
-          mkdir -p "$image_root"
-          unzip -oq "$archive" -d "$image_root"
-          sdkmanager --list_installed | grep -F 'system-images;android-30;android-tv;x86'
-
       - name: Test universal APK with an Android TV remote
         id: android_tv
-        if: (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))) && steps.android_tv_image.outcome == 'success'
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))
         continue-on-error: true
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
-          api-level: 30
-          target: android-tv
+          api-level: 36
+          target: google-tv
           arch: x86
           profile: tv_1080p
+          ram-size: 3072M
           avd-name: phantom-tv
-          disk-size: 3072M
-          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          disk-size: 6144M
+          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -memory 4096
           disable-animations: true
           script: python3 scripts/ci_tv.py
 
@@ -355,10 +340,11 @@ jobs:
           target: google_apis_ps16k
           arch: x86_64
           profile: pixel_6
+          ram-size: 4096M
           avd-name: phantom-16k
-          disk-size: 3072M
+          disk-size: 6144M
           # The 16 KiB Google APIs image had LMK deaths with the default guest RAM.
-          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -memory 4096
+          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -memory 4096
           disable-animations: true
           script: python3 scripts/ci_tv.py --16k
 
