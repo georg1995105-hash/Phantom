@@ -224,13 +224,32 @@ def measured_full_install(apk, *flags):
 def shade_snapshot(name):
     # A failed dump must never reuse an earlier open/closed shade observation.
     command = ["adb", "shell"]
-    subprocess.check_output(command + ["rm", "-f", "/sdcard/phantom-shade.xml"], timeout=8)
-    subprocess.check_output(command + ["uiautomator", "dump", "/sdcard/phantom-shade.xml"], timeout=35)
-    xml = subprocess.check_output(command + ["cat", "/sdcard/phantom-shade.xml"], text=True, timeout=8)
-    path = Path("upgrade-screens")
-    path.mkdir(exist_ok=True)
-    (path / (name + ".xml")).write_text(xml, encoding="utf-8")
-    return ET.fromstring(xml)
+    last_error = ""
+    for attempt in range(6):
+        subprocess.check_output(command + ["rm", "-f", "/sdcard/phantom-shade.xml"], timeout=8)
+        dump = subprocess.run(command + ["uiautomator", "dump", "/sdcard/phantom-shade.xml"],
+                              capture_output=True, text=True, timeout=35)
+        if dump.returncode == 0:
+            saved = subprocess.run(command + ["cat", "/sdcard/phantom-shade.xml"],
+                                   capture_output=True, text=True, timeout=8)
+            if saved.returncode == 0 and saved.stdout.strip():
+                try:
+                    root = ET.fromstring(saved.stdout)
+                except ET.ParseError as error:
+                    last_error = str(error)
+                else:
+                    path = Path("upgrade-screens")
+                    path.mkdir(exist_ok=True)
+                    (path / (name + ".xml")).write_text(saved.stdout, encoding="utf-8")
+                    return root
+            else:
+                last_error = saved.stderr.strip() or dump.stdout.strip()
+        else:
+            last_error = dump.stderr.strip() or dump.stdout.strip()
+        if attempt < 5:
+            time.sleep(.4)
+    screenshot(name + "-dump-failure")
+    raise AssertionError(f"SystemUI hierarchy unavailable after six fresh dumps: {last_error}")
 
 
 def scroll_home_actions_to_end(evidence_name, min_control_pixels):
