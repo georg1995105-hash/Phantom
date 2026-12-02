@@ -112,7 +112,15 @@ jobs:
             test -n "$FOCUSED_UI_CLASSES";
             adb shell settings put system font_scale "$FOCUSED_FONT_SCALE";
             test "$(adb shell settings get system font_scale | tr -d '\r')" = "$FOCUSED_FONT_SCALE";
+            if [ "${{ inputs.api_level }}" = 37.0 ]; then
+            adb install --no-incremental -r -t app/build/outputs/apk/debug/app-debug.apk;
+            adb install --no-incremental -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk;
+            timeout 900s adb shell am instrument -w -e class "$FOCUSED_UI_CLASSES" xyz.wraithnet.phantom.test/androidx.test.runner.AndroidJUnitRunner > theme-screens/instrumentation.txt 2>&1 || { cat theme-screens/instrumentation.txt; exit 1; };
+            cat theme-screens/instrumentation.txt;
+            grep -Eq '^OK \([1-9][0-9]* tests?\)' theme-screens/instrumentation.txt;
+            else
             ./gradlew --no-daemon --max-workers=1 -PnativeSmoke "-Pandroid.testInstrumentationRunnerArguments.class=$FOCUSED_UI_CLASSES" :app:connectedDebugAndroidTest;
+            fi;
             elif [ "${{ contains(github.event.pull_request.labels.*.name, 'full-device-ci') }}" = true ]; then
             ./gradlew --no-daemon --max-workers=1 -PnativeSmoke -Pandroid.testInstrumentationRunnerArguments.class=xyz.wraithnet.phantom.ui.NativeDevicesUiTest,xyz.wraithnet.phantom.ui.NativePurchaseUiTest,xyz.wraithnet.phantom.ui.SubscriptionStorefrontUiTest,xyz.wraithnet.phantom.ui.MultipleSubscriptionsUiTest,xyz.wraithnet.phantom.ui.UnifiedHomeScrollUiTest,xyz.wraithnet.phantom.ui.home.MobileServerPingLayoutUiTest,xyz.wraithnet.phantom.ui.home.TvSubscriptionTextUiTest,xyz.wraithnet.phantom.data.NativeCheckoutPersistenceTest,xyz.wraithnet.phantom.data.PurchaseVaultTest,xyz.wraithnet.phantom.data.SubscriptionStoreSafetyTest,xyz.wraithnet.phantom.data.PhantomBackupRestoreTest :app:connectedDebugAndroidTest;
             adb shell wm size 1920x1200;

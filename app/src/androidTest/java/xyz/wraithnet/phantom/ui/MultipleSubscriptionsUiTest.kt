@@ -94,12 +94,16 @@ class MultipleSubscriptionsUiTest {
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 // Phone Home now owns the complete server LazyColumn; no second scroll.
                 compose.awaitVisible(hasContentDescription("Вкладка Главная"))
-                compose.onNode(hasScrollAction()).performScrollToNode(hasText("Тестовая подписка · 1"))
                 val firstTitle = "${first.title} · 1"
                 val secondTitle = "${second.title} · 2"
-                compose.awaitVisible(hasText(firstTitle))
-                compose.onNode(hasScrollAction()).performScrollToNode(hasText(secondTitle))
-                compose.awaitVisible(hasText(secondTitle))
+                // Carbon also shows the selected owner's real title. Select
+                // each subscription header by its unique refresh action.
+                compose.onNode(hasScrollAction()).performScrollToNode(
+                    hasContentDescription("Обновить подписку $firstTitle"))
+                compose.awaitVisible(hasContentDescription("Обновить подписку $firstTitle"))
+                compose.onNode(hasScrollAction()).performScrollToNode(
+                    hasContentDescription("Обновить подписку $secondTitle"))
+                compose.awaitVisible(hasContentDescription("Обновить подписку $secondTitle"))
                 // Every owner has the SAME visible manual ping control, regardless
                 // of title, chosen provider or underlying VLESS/HY2/TUIC scheme.
                 val pingFirst = hasContentDescription("Проверить пинг $firstTitle")
