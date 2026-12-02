@@ -93,6 +93,7 @@ internal fun WideHomeDashboard(
     exit: ExitNetworkLookup.Info? = null,
     checkingExit: Boolean = false,
     openExit: () -> Unit = {},
+    sharedExpansion: SubscriptionExpansionStore? = null,
 ) {
     val tv = isTelevision()
     val uiVisible = rememberUiVisible()
@@ -110,7 +111,7 @@ internal fun WideHomeDashboard(
     var focusedRequester by remember { mutableStateOf<FocusRequester?>(null) }
     val focusTargets = remember { mutableMapOf<String, FocusRequester>() }
     var selectedForJson by remember { mutableStateOf<ServerProfile?>(null) }
-    val expansion = rememberSubscriptionExpansionStore()
+    val expansion = sharedExpansion ?: rememberSubscriptionExpansionStore()
     var showDetails by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     val sortedGroups = remember(subscriptions, pinnedId, favorites) {
         orderedSubscriptions(subscriptions, pinnedId).map { owner ->
@@ -195,11 +196,20 @@ internal fun WideHomeDashboard(
     ) {
         item(key = "wide-home-status") {
             if (!tv) {
-                Text("Phantom", fontWeight = FontWeight.SemiBold,
-                    style = MaterialTheme.typography.titleLarge,
-                    modifier = Modifier.padding(bottom = 5.dp))
+                PageTitle(Destination.HOME, exit, checkingExit, openExit)
+                val activeOwner = if (status in setOf("connected", "degraded", "starting"))
+                    activeSelected?.first ?: selected?.first else selected?.first
+                PhantomCarbonConnectionCard(
+                    status = status,
+                    subscriptionLabel = activeOwner?.let { subscriptionDisplayName(it, subscriptions) }
+                        ?: "Подписка не выбрана",
+                    connectedSinceElapsed = connectedSinceElapsed,
+                    fallbackSeconds = seconds,
+                    toggle = onToggle,
+                    error = onShowError,
+                )
             }
-            Surface(
+            if (tv) Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = scheme.surface,
                 border = BorderStroke(1.dp, scheme.outline.copy(alpha = .22f))
@@ -298,23 +308,6 @@ internal fun WideHomeDashboard(
                                 Text("Причина ошибки")
                             }
                     }
-                    if (!tv && (exit != null || checkingExit)) {
-                        Column(Modifier.widthIn(max = 180.dp)
-                            .clickable(enabled = exit != null, onClick = openExit),
-                            horizontalAlignment = Alignment.End) {
-                            if (exit != null) {
-                                Text(exit.flag() + " " + exit.countryName(),
-                                    fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    color = scheme.onSurfaceVariant)
-                                Text(exit.network.split(" trading as ", ignoreCase = true).first(),
-                                    fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    color = scheme.onSurfaceVariant)
-                                Text(listOf(exit.ip, exit.asn).filter { it.isNotBlank() }.joinToString(" · "),
-                                    fontSize = 10.sp, maxLines = 2, color = scheme.onSurfaceVariant)
-                            } else Text("Определение сети…", fontSize = 10.sp,
-                                color = scheme.onSurfaceVariant)
-                        }
-                    }
                 }
             }
         }
@@ -331,9 +324,6 @@ internal fun WideHomeDashboard(
                     modifier = Modifier.fillMaxWidth().padding(17.dp),
                     color = scheme.onSurfaceVariant)
             }
-        }
-        if (sortedGroups.isNotEmpty()) item(key = "wide-subscription-expansion") {
-            SubscriptionExpansionToggle(expansion, sortedGroups.map { it.first.id }) { true }
         }
         sortedGroups.forEach { (owner, profiles) ->
             val title = subscriptionDisplayName(owner, subscriptions)

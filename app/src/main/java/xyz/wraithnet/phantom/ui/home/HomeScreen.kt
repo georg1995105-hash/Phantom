@@ -265,6 +265,7 @@ fun HomeScreen(
     var incomingPairCode by remember { mutableStateOf<String?>(null) }
     var pairingSending by remember { mutableStateOf(false) }
     var pairingSendError by remember { mutableStateOf<String?>(null) }
+    val subscriptionExpansion = rememberSubscriptionExpansionStore()
     val serverPageState = rememberSaveableStateHolder()
     val unifiedHomeListState = rememberLazyListState()
     var qrSource by remember { mutableStateOf<String?>(null) }
@@ -907,6 +908,15 @@ fun HomeScreen(
         }
     }
 
+    fun openUrl(url: String) {
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))
+                .addCategory(Intent.CATEGORY_BROWSABLE))
+        } catch (_: android.content.ActivityNotFoundException) {
+            scope.launch { snackbar.showSnackbar("Установите браузер для открытия ссылки") }
+        }
+    }
+
     fun checkAppUpdateNow() {
         if (otaChecking || otaDownload) return
         otaChecking = true
@@ -929,8 +939,19 @@ fun HomeScreen(
                     showOtaSheet = false
                     snackbar.showSnackbar("Установлена актуальная версия")
                 }
-            } catch (_: Exception) {
-                snackbar.showSnackbar("Не удалось проверить обновления. Проверьте соединение.")
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                val rateLimited = PhantomUpdates.isRateLimited(failure)
+                otaChecking = false
+                val action = snackbar.showSnackbar(
+                    PhantomUpdates.checkErrorMessage(failure),
+                    actionLabel = if (rateLimited) "Скачать APK" else null,
+                    duration = SnackbarDuration.Long,
+                )
+                if (action == SnackbarResult.ActionPerformed) {
+                    openUrl(PhantomUpdates.LATEST_APK_URL)
+                }
             } finally {
                 otaChecking = false
             }
@@ -985,15 +1006,6 @@ fun HomeScreen(
                 otaDownload = false
                 otaDownloadJob = null
             }
-        }
-    }
-
-    fun openUrl(url: String) {
-        try {
-            context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))
-                .addCategory(Intent.CATEGORY_BROWSABLE))
-        } catch (_: android.content.ActivityNotFoundException) {
-            scope.launch { snackbar.showSnackbar("Установите браузер для открытия ссылки") }
         }
     }
 
@@ -1072,10 +1084,6 @@ fun HomeScreen(
         subscriptionDisplayName(it, subscriptions)
     } ?: if (vpnStatus == "connected" || vpnStatus == "degraded") "Подписка определяется"
         else "Подписка не выбрана"
-    val carbonServer = carbonProfile?.second?.let { profile ->
-        listOf(profile.countryFlag.trim(), displayServerName(profile))
-            .filter { it.isNotBlank() }.joinToString(" ")
-    } ?: "Сервер не выбран"
     LaunchedEffect(tv, tab) {
         if (tv && tab == Destination.SERVERS) tab = Destination.HOME
     }
@@ -1188,6 +1196,7 @@ fun HomeScreen(
                             exit = if (vpnStatus == "connected") exitNetwork else null,
                             checkingExit = vpnStatus == "connected" && exitLoading,
                             openExit = { exitDetails = true },
+                            sharedExpansion = subscriptionExpansion,
                         )
                     } else {
                         serverPageState.SaveableStateProvider("servers") {
@@ -1198,6 +1207,7 @@ fun HomeScreen(
                         onAutoProbe = { sub -> probeSubscription(sub, notify = false) },
                         onManualPing = { sub -> probeSubscription(sub, notify = true) },
                         favorite = ::toggleFavorite, choose = onServerPicked, openUrl = ::openUrl,
+                        sharedExpansion = subscriptionExpansion,
                         header = if (tv) null else ({
                             Column {
                                 PageTitle(Destination.HOME,
@@ -1220,8 +1230,8 @@ fun HomeScreen(
                                                     tvModalVisible = showTvPairing || showImportMenu ||
                                                         importMode != null || qrSource != null || activeSubMenu != null,
                                     embedded = true,
-                                    subscriptionLabel = carbonSubscription,
-                                    serverLabel = carbonServer)
+                                    subscriptionLabel = carbonSubscription)
+                                if (subscriptions.isNotEmpty()) Spacer(Modifier.height(5.dp))
                                 if (subscriptions.isEmpty()) {
                                     ConnectionImportActions(
                                         onOpenImport = { showImportMenu = true },
@@ -1634,6 +1644,20 @@ fun HomeScreen(
                         style = MaterialTheme.typography.titleMedium,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp))
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = .2f))
+                    // Global expansion belongs in the existing subscription menu,
+                    // not in a separate row between the Carbon and first owner.
+                    // Wide tablet/TV also has collapsible single-key groups.
+                    val expandableIds = subscriptions.map { it.id }
+                    if (expandableIds.isNotEmpty()) {
+                        funActionRow("Свернуть все", Icons.Default.KeyboardArrowUp) {
+                            subscriptionExpansion.setAllExpanded(expandableIds, false)
+                            activeSubMenu = null
+                        }
+                        funActionRow("Развернуть все", Icons.Default.KeyboardArrowDown) {
+                            subscriptionExpansion.setAllExpanded(expandableIds, true)
+                            activeSubMenu = null
+                        }
+                    }
                     val isRemote = isSubscriptionLink(sub.source)
                     if (isRemote) funActionRow("Обновить подписку", Icons.Default.Refresh, enabled = sub.id !in refreshing) {
                         activeSubMenu = null

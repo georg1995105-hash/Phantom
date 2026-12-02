@@ -6,6 +6,18 @@ on:
         description: 'Exact instrumentation classes or class#method selectors for an addressed UI diagnosis'
         required: true
         type: string
+      api_level:
+        description: 'Android emulator API; select 37.0 for Android 17 UI acceptance'
+        required: false
+        type: choice
+        default: '35'
+        options: ['35', '37.0']
+      font_scale:
+        description: 'System font scale for targeted modern UI accessibility testing'
+        required: false
+        type: choice
+        default: '1.0'
+        options: ['1.0', '1.6']
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, labeled]
@@ -17,7 +29,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: purchase-ui-${{ github.event.pull_request.number }}
+  group: purchase-ui-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 jobs:
   ui:
@@ -66,26 +78,65 @@ jobs:
         run: |
           set -euo pipefail
           ./gradlew --no-daemon --max-workers=1 -PnativeSmoke :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: Pin command-line tools for Android 17 AVD creation
+        if: inputs.api_level == '37.0'
+        run: |
+          set -euo pipefail
+          tool_root="$ANDROID_HOME/cmdline-tools"
+          "$tool_root/latest/bin/sdkmanager" --install 'cmdline-tools;22.0'
+          test -x "$tool_root/22.0/bin/avdmanager"
+          grep -Eq '^Pkg.Revision[[:space:]]*=[[:space:]]*22[.]0([.]0)?[[:space:]]*$' "$tool_root/22.0/source.properties"
+          if [ "$(readlink -f "$tool_root/latest")" != "$(readlink -f "$tool_root/22.0")" ]; then
+            mv "$tool_root/latest" "$RUNNER_TEMP/cmdline-tools-before-ui"
+            ln -s 22.0 "$tool_root/latest"
+          fi
+          printf '%s\n' "$tool_root/latest/bin" >> "$GITHUB_PATH"
       - name: Allow test emulator acceleration
         run: sudo chmod 666 /dev/kvm
       - name: Phone, landscape tablet and TV focused UI checks
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         env:
           FOCUSED_UI_CLASSES: ${{ inputs.test_classes }}
+          FOCUSED_FONT_SCALE: ${{ inputs.font_scale || '1.0' }}
         with:
-          api-level: 35
-          target: default
+          api-level: ${{ inputs.api_level || '35' }}
+          target: ${{ inputs.api_level == '37.0' && 'google_apis' || 'default' }}
           arch: x86_64
           profile: pixel_6
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          # API 37's larger system image exhausted default /data before APK
+          # installation (PackageInstaller: Requested internal only, but not
+          # enough space). Match the proven modern-device-proof AVD footprint.
+          disk-size: ${{ inputs.api_level == '37.0' && '6144M' || '4096M' }}
+          ram-size: ${{ inputs.api_level == '37.0' && '4096M' || '2048M' }}
+          emulator-options: ${{ inputs.api_level == '37.0' && '-no-window -gpu software -no-snapshot -noaudio -no-boot-anim -memory 4096' || '-no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim' }}
+          pre-emulator-launch-script: >-
+            test "${{ inputs.api_level || '35' }}" != '37.0' ||
+            grep -Fx 'target=android-37.0' "$HOME/.android/avd/test.ini"
           disable-animations: true
           script: >-
             set -e;
-            collect_ui() { result=$?; trap - EXIT; mkdir -p theme-screens; adb pull /sdcard/Pictures/PhantomThemeProof/. theme-screens/ || true; exit "$result"; };
+            collect_ui() { result=$?; trap - EXIT; mkdir -p theme-screens; adb pull /sdcard/Pictures/PhantomThemeProof/. theme-screens/ || true; if [ "$result" -ne 0 ]; then adb logcat -d -t 2000 > theme-screens/emulator-logcat.txt || true; fi; exit "$result"; };
             trap collect_ui EXIT;
+            if [ "${{ inputs.api_level }}" = 37.0 ]; then
+            mkdir -p theme-screens;
+            python3 scripts/ci_device_ready.py --evidence theme-screens;
+            sleep 20;
+            test "$(adb shell service check mount | tr -d '\r')" = 'Service mount: found';
+            test -n "$(adb shell pm path android | grep 'package:')";
+            fi;
             if [ "${{ github.event_name }}" = workflow_dispatch ]; then
             test -n "$FOCUSED_UI_CLASSES";
+            adb shell settings put system font_scale "$FOCUSED_FONT_SCALE";
+            test "$(adb shell settings get system font_scale | tr -d '\r')" = "$FOCUSED_FONT_SCALE";
+            if [ "${{ inputs.api_level }}" = 37.0 ]; then
+            adb install --no-incremental -r -t app/build/outputs/apk/debug/app-debug.apk;
+            adb install --no-incremental -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk;
+            timeout 900s adb shell am instrument -w -e class "$FOCUSED_UI_CLASSES" xyz.wraithnet.phantom.test/androidx.test.runner.AndroidJUnitRunner > theme-screens/instrumentation.txt 2>&1 || { cat theme-screens/instrumentation.txt; exit 1; };
+            cat theme-screens/instrumentation.txt;
+            grep -Eq '^OK \([1-9][0-9]* tests?\)' theme-screens/instrumentation.txt;
+            else
             ./gradlew --no-daemon --max-workers=1 -PnativeSmoke "-Pandroid.testInstrumentationRunnerArguments.class=$FOCUSED_UI_CLASSES" :app:connectedDebugAndroidTest;
+            fi;
             elif [ "${{ contains(github.event.pull_request.labels.*.name, 'full-device-ci') }}" = true ]; then
             ./gradlew --no-daemon --max-workers=1 -PnativeSmoke -Pandroid.testInstrumentationRunnerArguments.class=xyz.wraithnet.phantom.ui.NativeDevicesUiTest,xyz.wraithnet.phantom.ui.NativePurchaseUiTest,xyz.wraithnet.phantom.ui.SubscriptionStorefrontUiTest,xyz.wraithnet.phantom.ui.MultipleSubscriptionsUiTest,xyz.wraithnet.phantom.ui.UnifiedHomeScrollUiTest,xyz.wraithnet.phantom.ui.home.MobileServerPingLayoutUiTest,xyz.wraithnet.phantom.ui.home.TvSubscriptionTextUiTest,xyz.wraithnet.phantom.data.NativeCheckoutPersistenceTest,xyz.wraithnet.phantom.data.PurchaseVaultTest,xyz.wraithnet.phantom.data.SubscriptionStoreSafetyTest,xyz.wraithnet.phantom.data.PhantomBackupRestoreTest :app:connectedDebugAndroidTest;
             adb shell wm size 1920x1200;

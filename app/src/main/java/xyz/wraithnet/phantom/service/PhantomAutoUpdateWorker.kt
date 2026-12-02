@@ -13,6 +13,7 @@ import androidx.work.WorkerParameters
 import androidx.work.WorkManager
 import kotlinx.coroutines.CancellationException
 import xyz.wraithnet.phantom.data.PhantomUpdates
+import xyz.wraithnet.phantom.data.UpdatePromptPolicy
 import java.util.concurrent.TimeUnit
 
 /**
@@ -40,6 +41,10 @@ class PhantomAutoUpdateWorker(context: Context, params: WorkerParameters) :
         return try {
             val channel = PhantomUpdates.selectedChannel(ctx)
             val next = PhantomUpdates.check(ctx, channel) ?: return Result.success()
+            // Opening the system installer is an automatic update prompt too.
+            // Respect the same daily limit as the in-app offer.
+            if (!UpdatePromptPolicy.shouldShow(System.currentTimeMillis(),
+                    prefs.getLong(UpdatePromptPolicy.LAST_SHOWN, 0L))) return Result.success()
             if (Build.VERSION.SDK_INT < 31 ||
                 !ctx.packageManager.canRequestPackageInstalls()) return Result.success()
             val apk = PhantomUpdates.download(ctx, next, onProgress = { })
@@ -48,8 +53,10 @@ class PhantomAutoUpdateWorker(context: Context, params: WorkerParameters) :
             if (!PhantomUpdates.automaticInstallAllowed(ctx) ||
                 !prefs.getBoolean("auto_apk_updates", true) ||
                 PhantomUpdates.selectedChannel(ctx) != channel) return Result.success()
-            if (PhantomUpdates.openInstaller(ctx, apk, next, allowPermissionPrompt = false, requireIdleVpn = true))
-                Result.success() else Result.retry()
+            if (PhantomUpdates.openInstaller(ctx, apk, next, allowPermissionPrompt = false, requireIdleVpn = true)) {
+                prefs.edit().putLong(UpdatePromptPolicy.LAST_SHOWN, System.currentTimeMillis()).apply()
+                Result.success()
+            } else Result.retry()
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (error: Exception) {

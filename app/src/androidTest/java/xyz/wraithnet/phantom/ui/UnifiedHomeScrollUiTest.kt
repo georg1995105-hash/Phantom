@@ -98,8 +98,10 @@ class UnifiedHomeScrollUiTest {
                     compose.onAllNodes(hasScrollAction()).fetchSemanticsNodes().size == 1
                 }
                 val wholePage = compose.onNode(hasScrollAction())
-                wholePage.performScrollToNode(hasText("Alpha VPN"))
-                compose.awaitVisible(hasText("Alpha VPN"))
+                // The selected title also appears in Carbon; the header's
+                // refresh action identifies the owner without ambiguity.
+                wholePage.performScrollToNode(hasContentDescription("Обновить подписку Alpha VPN"))
+                compose.awaitVisible(hasContentDescription("Обновить подписку Alpha VPN"))
                 // Each owner retains its own refresh button; no duplicate
                 // global refresh lives above the country/server list.
                 wholePage.performScrollToNode(
@@ -179,8 +181,8 @@ class UnifiedHomeScrollUiTest {
                 compose.awaitVisible(hasContentDescription("Вкладка Главная"))
                     .performClick()
                 compose.onAllNodes(hasScrollAction()).assertCountEquals(1)
-                wholePage.performScrollToNode(hasText("Alpha VPN"))
-                compose.awaitVisible(hasText("Alpha VPN"))
+                wholePage.performScrollToNode(hasContentDescription("Обновить подписку Alpha VPN"))
+                compose.awaitVisible(hasContentDescription("Обновить подписку Alpha VPN"))
             }
         } finally {
             store.write(original)

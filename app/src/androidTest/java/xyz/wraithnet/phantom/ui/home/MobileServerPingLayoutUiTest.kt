@@ -9,9 +9,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.test.*
@@ -54,9 +58,12 @@ class MobileServerPingLayoutUiTest {
                             emptySet(), emptyMap(), emptySet(), emptySet(), {}, {}, {}, {}, {}, { _, _ -> }, {},
                             header = {
                                 Column {
-                                    PageTitle(Destination.HOME)
+                                    PageTitle(Destination.HOME,
+                                        exit = if (status.value == "connected")
+                                            ExitNetworkLookup.Info("203.0.113.2", "SE", "ALEXHOST S.R.L.", "AS123")
+                                        else null)
                                     ConnectionPage(status.value, 37, {}, null, true, embedded = true,
-                        subscriptionLabel = "VpnKavkaz 🚀", serverLabel = "🌐 Автовыбор")
+                        subscriptionLabel = "VpnKavkaz 🚀")
                                 }
                             })
                     }
@@ -70,22 +77,70 @@ class MobileServerPingLayoutUiTest {
         captureUiProof(compose, "compact-phone-disconnected").recycle()
         compose.runOnIdle { status.value = "connected" }
         compose.onNodeWithContentDescription("Выбрать сервер Польша (Gemini)").assertIsDisplayed()
+        // Unlike the previous stripped-down proof, the connected screenshot
+        // must include the complete header with exit country and provider.
+        compose.onNodeWithText("Сеть · ALEXHOST S.R.L.").assertIsDisplayed()
+        compose.onNodeWithText("Швеция", substring = true).assertIsDisplayed()
         captureUiProof(compose, "compact-phone-connected").recycle()
+    }
+
+    @Test fun carbonUsesCurrentThemePaletteAndKeepsExitHeader() {
+        val theme = mutableStateOf(PhantomThemeMode.FOREST)
+        val expectedSurfaceColor = mutableStateOf(0)
+        val exit = ExitNetworkLookup.Info("203.0.113.2", "SE", "ALEXHOST S.R.L.", "AS123")
+        compose.setContent {
+            PhantomTheme(theme.value) {
+                val surfaceArgb = MaterialTheme.colorScheme.surface.toArgb()
+                SideEffect { expectedSurfaceColor.value = surfaceArgb }
+                Column(Modifier.width(360.dp).background(MaterialTheme.colorScheme.background)) {
+                    PageTitle(Destination.HOME, exit = exit)
+                    Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                        ConnectionPage("connected", 37L, {}, null, true, embedded = true,
+                            subscriptionLabel = "VpnKavkaz 🚀")
+                    }
+                }
+            }
+        }
+        for (mode in listOf(PhantomThemeMode.FOREST, PhantomThemeMode.NIGHT,
+                PhantomThemeMode.GRAPHITE, PhantomThemeMode.LIGHT, PhantomThemeMode.AUTO)) {
+            compose.runOnIdle { theme.value = mode }
+            compose.waitForIdle()
+            compose.onNodeWithText("Сеть · ALEXHOST S.R.L.").assertIsDisplayed()
+            compose.onNodeWithText("Швеция", substring = true).assertIsDisplayed()
+            val card = compose.onNodeWithTag("phantom-carbon-card").captureToImage().asAndroidBitmap()
+            // Sample the free left edge of the first row: outside icon, text
+            // and border. It must match this theme's surface, not fixed navy.
+            val actual = card.getPixel(10, card.height / 3)
+            val expected = expectedSurfaceColor.value
+            fun channel(color: Int, shift: Int): Int = (color shr shift) and 255
+            for (shift in listOf(16, 8, 0)) {
+                assertTrue("Carbon ${mode.name} ignores its theme palette",
+                    kotlin.math.abs(channel(actual, shift) - channel(expected, shift)) <= 25)
+            }
+            captureUiProof(compose, "carbon-theme-${mode.name.lowercase()}").recycle()
+        }
     }
 
     @Test fun disconnectedPowerIconIsCenteredAndConnectionDoesNotMoveTheOuterControl() {
         val status = mutableStateOf("disconnected")
         compose.setContent {
             MaterialTheme {
-                Box(Modifier.width(360.dp)) {
+                // LazyColumn has 16 dp horizontal padding before Carbon's own 20 dp.
+                Box(Modifier.width(360.dp).padding(horizontal = 16.dp)) {
                     ConnectionPage(status.value, 37, {}, null, true, embedded = true,
-                                        subscriptionLabel = "VpnKavkaz 🚀", serverLabel = "🇳🇱 Нидерланды")
+                                        subscriptionLabel = "VpnKavkaz 🚀")
                 }
             }
         }
         compose.onNodeWithTag("phantom-carbon-card").assertExists()
         compose.onNodeWithText("VpnKavkaz 🚀").assertIsDisplayed()
-        compose.onNodeWithText("🇳🇱 Нидерланды").assertIsDisplayed()
+        compose.onNodeWithText("🇳🇱 Нидерланды").assertDoesNotExist()
+        val carbonBounds = compose.onNodeWithTag("phantom-carbon-card").getUnclippedBoundsInRoot()
+        // Subscription cards are inset 16 dp; Carbon adds 20 dp on both sides.
+        assertEquals(36f, carbonBounds.left.value, 1f)
+        assertEquals(288f, (carbonBounds.right - carbonBounds.left).value, 1f)
+        assertTrue("Carbon should be compact but readable",
+            (carbonBounds.bottom - carbonBounds.top).value in 118f..134f)
         val control = compose.onNodeWithContentDescription("Подключить VPN")
         val circle = control.getUnclippedBoundsInRoot()
         val icon = compose.onNodeWithTag("phone-power-icon", useUnmergedTree = true)
@@ -127,6 +182,7 @@ class MobileServerPingLayoutUiTest {
         val selected = mutableStateOf(second to secondServer)
         val active = mutableStateOf<Pair<Subscription, ServerProfile>?>(null)
         val transport = mutableStateOf<String?>(null)
+        val sharedExpansion = SubscriptionExpansionStore(context)
         compose.setContent {
             MaterialTheme {
                 Box(Modifier.width(320.dp).fillMaxHeight()) {
@@ -134,7 +190,8 @@ class MobileServerPingLayoutUiTest {
                         probing = emptySet(), measuring = emptyMap(), refreshing = emptySet(), failed = emptySet(),
                         onRefresh = {}, manage = {}, onAutoProbe = {}, onManualPing = {}, favorite = {},
                         choose = { owner, server -> selected.value = owner to server }, openUrl = {},
-                        activeSelected = active.value, activeTransport = transport.value)
+                        activeSelected = active.value, activeTransport = transport.value,
+                        sharedExpansion = sharedExpansion)
                 }
             }
         }
@@ -148,11 +205,11 @@ class MobileServerPingLayoutUiTest {
         waitLabel("VMESS · WS · TLS · JSON")
         val firstRow = compose.onNodeWithContentDescription("Выбрать сервер Adaptive route")
         val secondRow = compose.onNodeWithContentDescription("Выбрать сервер Other route")
+        val bounds = listOf(firstRow, secondRow).map { it.getUnclippedBoundsInRoot() }
         firstRow.performClick()
         compose.waitForIdle()
-        assertTrue("Selected subscription must rise above the other provider",
-            firstRow.getUnclippedBoundsInRoot().top < secondRow.getUnclippedBoundsInRoot().top)
-        val bounds = listOf(firstRow, secondRow).map { it.getUnclippedBoundsInRoot() }
+        assertEquals("Changing selected server must not reorder subscriptions", bounds,
+            listOf(firstRow, secondRow).map { it.getUnclippedBoundsInRoot() })
         for (label in listOf("VLESS · TCP · REALITY · JSON", "VLESS · XHTTP · REALITY · JSON",
                 "HYSTERIA · HYSTERIA · TLS · JSON")) {
             compose.runOnIdle { active.value = first to firstServer; transport.value = label }
@@ -164,14 +221,16 @@ class MobileServerPingLayoutUiTest {
         waitLabel("VLESS · XHTTP · REALITY · JSON")
         waitLabel("VMESS · WS · TLS · JSON")
         assertEquals(bounds, listOf(firstRow, secondRow).map { it.getUnclippedBoundsInRoot() })
-        compose.onNodeWithText("Скрыть все").performClick()
+        // Global expansion has moved into the existing subscription menu;
+        // the list itself must not reserve a standalone toggle row.
+        compose.onNodeWithText("Скрыть все").assertDoesNotExist()
+        compose.runOnIdle { sharedExpansion.setAllExpanded(listOf(first.id, second.id), false) }
         firstRow.assertDoesNotExist()
         secondRow.assertDoesNotExist()
-        compose.onNodeWithText("Развернуть все").assertIsDisplayed()
-        compose.onNodeWithContentDescription("Раскрыть подписку Second provider").performClick()
-        compose.onNodeWithText("Скрыть все").assertIsDisplayed().performClick()
-        secondRow.assertDoesNotExist()
-        compose.onNodeWithText("Развернуть все").performClick()
+        compose.runOnIdle { sharedExpansion.setExpanded(second.id, true) }
+        secondRow.assertIsDisplayed()
+        firstRow.assertDoesNotExist()
+        compose.runOnIdle { sharedExpansion.setAllExpanded(listOf(first.id, second.id), true) }
         firstRow.assertIsDisplayed()
         secondRow.assertIsDisplayed()
         val persisted = SubscriptionExpansionStore(context)

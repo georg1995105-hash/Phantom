@@ -23,8 +23,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -43,23 +45,27 @@ internal fun connectionSubscriptionMonogram(title: String): String =
 internal fun PhantomCarbonConnectionCard(
     status: String,
     subscriptionLabel: String,
-    serverLabel: String,
     connectedSinceElapsed: Long,
     fallbackSeconds: Long,
     toggle: () -> Unit,
     error: (() -> Unit)?,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val isDark = scheme.background.luminance() < 0.5f
+    // Preserve ordinary Carbon typography; keep both rows legible with Android's
+    // enlarged accessibility font scale rather than compressing the whole card.
+    val enlargedFonts = LocalDensity.current.fontScale >= 1.4f
+    val timerTextSize = if (enlargedFonts) 17.sp else 20.sp
+    val statusTextSize = if (enlargedFonts) 22.sp else 26.sp
+    val lightPalette = scheme.background.luminance() > .5f
     val connected = status == "connected"
     val busy = status == "starting"
     val degraded = status == "degraded"
     val accent by animateColorAsState(
         targetValue = when {
-            connected -> Color(0xFF63DDA0)
-            busy -> Color(0xFF8DAED0)
-            degraded -> Color(0xFFEAC077)
-            else -> Color(0xFFE67E88)
+            connected -> if (lightPalette) Color(0xFF126B48) else Color(0xFF63DDA0)
+            busy -> scheme.primary
+            degraded -> scheme.tertiary
+            else -> if (lightPalette) Color(0xFFA52D3C) else Color(0xFFE67E88)
         },
         animationSpec = tween(260),
         label = "carbon power state",
@@ -72,32 +78,36 @@ internal fun PhantomCarbonConnectionCard(
         else -> "Отключено"
     }
     val shape = RoundedCornerShape(24.dp)
-    val fill = if (isDark) Brush.horizontalGradient(
-        listOf(Color(0xFF202B36), Color(0xFF222A36), Color(0xFF202733))
-    ) else Brush.horizontalGradient(listOf(scheme.surface, scheme.surfaceVariant))
-    val edge = if (isDark) Color(0xFF465261) else scheme.outline
-    val fg = if (isDark) Color(0xFFE6EDF4) else scheme.onSurface
-    val muted = if (isDark) Color(0xFFA4B6C5) else scheme.onSurfaceVariant
+    // Carbon is a distinct card, not a second fixed blue theme. Every shade
+    // comes from the same material palette as its subscription below.
+    val fill = Brush.horizontalGradient(listOf(
+        lerp(scheme.surface, scheme.background, .14f),
+        scheme.surface,
+        lerp(scheme.surface, scheme.background, .08f),
+    ))
+    val edge = scheme.outline
+    val fg = scheme.onSurface
+    val muted = scheme.onSurfaceVariant
     Column(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp)
+        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 3.dp)
             .clip(shape).background(fill).border(1.dp, edge, shape)
             .testTag("phantom-carbon-card")
     ) {
         Row(
-            Modifier.fillMaxWidth().heightIn(min = 50.dp)
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+            Modifier.fillMaxWidth().heightIn(min = 46.dp)
+                .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             val tileShape = RoundedCornerShape(9.dp)
             Box(
                 Modifier.size(30.dp).clip(tileShape)
-                    .background(if (isDark) Color(0xFF33434F) else scheme.primaryContainer)
+                    .background(scheme.surfaceVariant)
                     .border(1.dp, edge.copy(alpha = .46f), tileShape),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     connectionSubscriptionMonogram(subscriptionLabel),
-                    color = if (isDark) Color(0xFFBDD3E2) else scheme.onPrimaryContainer,
+                    color = scheme.onSurface,
                     fontWeight = FontWeight.Bold,
                     fontSize = 17.sp,
                     maxLines = 1,
@@ -116,61 +126,50 @@ internal fun PhantomCarbonConnectionCard(
             Spacer(Modifier.width(8.dp))
             if (connected || degraded) {
                 ConnectionTimer(
-                    connectedSinceElapsed, fallbackSeconds, 20.sp, fg,
+                    connectedSinceElapsed, fallbackSeconds, timerTextSize, fg,
                     fontFamily = FontFamily.Monospace,
                 )
             } else {
                 Text(
-                    "00:00:00", color = fg, fontSize = 20.sp,
+                    "00:00:00", color = fg, fontSize = timerTextSize,
                     fontFamily = FontFamily.Monospace, maxLines = 1,
                 )
             }
         }
         Box(
             Modifier.fillMaxWidth().height(1.dp)
-                .background(edge.copy(alpha = if (isDark) .48f else .3f))
+                .background(edge.copy(alpha = .46f))
         )
         Row(
-            Modifier.fillMaxWidth().heightIn(min = 88.dp)
+            Modifier.fillMaxWidth().heightIn(min = 72.dp)
                 .padding(start = 19.dp, end = 19.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.Center) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        label,
-                        modifier = Modifier.weight(1f, fill = false).testTag("phantom-carbon-status"),
-                        color = fg,
-                        fontSize = 26.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (error != null) {
-                        IconButton(
-                            onClick = error,
-                            modifier = Modifier.size(32.dp),
-                        ) {
-                            Icon(Icons.Default.Info, "Причина ошибки",
-                                tint = muted, modifier = Modifier.size(18.dp))
-                        }
-                    }
-                }
-                Spacer(Modifier.height(6.dp))
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    serverLabel,
-                    color = muted,
-                    fontSize = 14.sp,
+                    label,
+                    modifier = Modifier.weight(1f, fill = false).testTag("phantom-carbon-status"),
+                    color = fg,
+                    fontSize = statusTextSize,
+                    fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.testTag("phantom-carbon-server"),
                 )
+                if (error != null) {
+                    IconButton(onClick = error, modifier = Modifier.size(32.dp)) {
+                        Icon(Icons.Default.Info, "Причина ошибки",
+                            tint = muted, modifier = Modifier.size(18.dp))
+                    }
+                }
             }
             Spacer(Modifier.width(12.dp))
             Box(
-                Modifier.size(72.dp).clip(CircleShape)
-                    .background(Brush.verticalGradient(listOf(Color(0xFF2C3640), Color(0xFF0D141B))))
-                    .border(1.dp, if (isDark) Color(0xFF455361) else edge, CircleShape)
+                Modifier.size(56.dp).clip(CircleShape)
+                    .background(Brush.verticalGradient(listOf(
+                        lerp(scheme.surfaceVariant, scheme.surface, .48f),
+                        lerp(scheme.surface, scheme.background, .38f),
+                    )))
+                    .border(1.dp, edge, CircleShape)
                     .clickable(role = Role.Button, onClick = toggle)
                     .semantics {
                         contentDescription = when {
@@ -182,18 +181,18 @@ internal fun PhantomCarbonConnectionCard(
                 contentAlignment = Alignment.Center,
             ) {
                 Box(
-                    Modifier.size(62.dp).border(2.dp, accent, CircleShape),
+                    Modifier.size(50.dp).border(2.dp, accent, CircleShape),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         Icons.Default.PowerSettingsNew, null,
-                        Modifier.size(36.dp).testTag("phone-power-icon"),
+                        Modifier.size(30.dp).testTag("phone-power-icon"),
                         tint = accent,
                     )
                 }
                 if (busy) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(70.dp),
+                        modifier = Modifier.size(54.dp),
                         color = accent, strokeWidth = 2.dp,
                     )
                 }
