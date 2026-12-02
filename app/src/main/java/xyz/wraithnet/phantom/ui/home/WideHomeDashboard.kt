@@ -196,11 +196,20 @@ internal fun WideHomeDashboard(
     ) {
         item(key = "wide-home-status") {
             if (!tv) {
-                Text("Phantom", fontWeight = FontWeight.SemiBold,
-                    style = MaterialTheme.typography.titleLarge,
-                    modifier = Modifier.padding(bottom = 5.dp))
+                PageTitle(Destination.HOME, exit, checkingExit, openExit)
+                val activeOwner = if (status in setOf("connected", "degraded", "starting"))
+                    activeSelected?.first ?: selected?.first else selected?.first
+                PhantomCarbonConnectionCard(
+                    status = status,
+                    subscriptionLabel = activeOwner?.let { subscriptionDisplayName(it, subscriptions) }
+                        ?: "Подписка не выбрана",
+                    connectedSinceElapsed = connectedSinceElapsed,
+                    fallbackSeconds = seconds,
+                    toggle = onToggle,
+                    error = onShowError,
+                )
             }
-            Surface(
+            if (tv) Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = scheme.surface,
                 border = BorderStroke(1.dp, scheme.outline.copy(alpha = .22f))
@@ -298,23 +307,6 @@ internal fun WideHomeDashboard(
                             TextButton(onClick = onShowError, modifier = Modifier.tvFocusRing()) {
                                 Text("Причина ошибки")
                             }
-                    }
-                    if (!tv && (exit != null || checkingExit)) {
-                        Column(Modifier.widthIn(max = 180.dp)
-                            .clickable(enabled = exit != null, onClick = openExit),
-                            horizontalAlignment = Alignment.End) {
-                            if (exit != null) {
-                                Text(exit.flag() + " " + exit.countryName(),
-                                    fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    color = scheme.onSurfaceVariant)
-                                Text(exit.network.split(" trading as ", ignoreCase = true).first(),
-                                    fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    color = scheme.onSurfaceVariant)
-                                Text(listOf(exit.ip, exit.asn).filter { it.isNotBlank() }.joinToString(" · "),
-                                    fontSize = 10.sp, maxLines = 2, color = scheme.onSurfaceVariant)
-                            } else Text("Определение сети…", fontSize = 10.sp,
-                                color = scheme.onSurfaceVariant)
-                        }
                     }
                 }
             }
