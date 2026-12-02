@@ -99,8 +99,20 @@ jobs:
           disable-animations: true
           script: >-
             set -e;
-            collect_ui() { result=$?; trap - EXIT; mkdir -p theme-screens; adb pull /sdcard/Pictures/PhantomThemeProof/. theme-screens/ || true; exit "$result"; };
+            collect_ui() { result=$?; trap - EXIT; mkdir -p theme-screens; adb pull /sdcard/Pictures/PhantomThemeProof/. theme-screens/ || true; if [ "$result" -ne 0 ]; then adb logcat -d -t 2000 > theme-screens/emulator-logcat.txt || true; fi; exit "$result"; };
             trap collect_ui EXIT;
+            if [ "${{ inputs.api_level }}" = 37.0 ]; then
+            ready=0;
+            for attempt in $(seq 1 36); do
+            if adb shell service check package | grep -q 'found' && adb shell service check mount | grep -q 'found' && adb shell cmd package list packages android | grep -q 'package:android'; then ready=1; break; fi;
+            sleep 5;
+            done;
+            test "$ready" -eq 1;
+            sleep 20;
+            adb shell service check package | grep -q 'found';
+            adb shell service check mount | grep -q 'found';
+            adb shell cmd package list packages android | grep -q 'package:android';
+            fi;
             if [ "${{ github.event_name }}" = workflow_dispatch ]; then
             test -n "$FOCUSED_UI_CLASSES";
             adb shell settings put system font_scale "$FOCUSED_FONT_SCALE";
