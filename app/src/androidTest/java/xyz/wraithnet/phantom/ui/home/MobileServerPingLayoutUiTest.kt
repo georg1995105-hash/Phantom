@@ -163,6 +163,53 @@ class MobileServerPingLayoutUiTest {
         assertIconCentered()
     }
 
+    @Test fun carbonStatusFitsAtNormalAndLargeFontsWithoutHidingControls() {
+        val status = mutableStateOf("disconnected")
+        val scale = mutableStateOf(1f)
+        val width = mutableStateOf(320)
+        compose.setContent {
+            val density = androidx.compose.ui.platform.LocalDensity.current.density
+            CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides
+                androidx.compose.ui.unit.Density(density, scale.value)) {
+                PhantomTheme(PhantomThemeMode.GRAPHITE) {
+                    Box(Modifier.width(width.value.dp).padding(horizontal = 16.dp)) {
+                        PhantomCarbonConnectionCard(status.value, "Phantom VPN", 0L, 0L, {},
+                            if (status.value in setOf("error", "degraded")) ({}) else null)
+                    }
+                }
+            }
+        }
+        for (fontScale in listOf(1f, 1.6f)) {
+            for (screenWidth in listOf(320, 360)) {
+                for (state in listOf("disconnected", "starting", "connected", "degraded", "error")) {
+                    compose.runOnIdle {
+                        scale.value = fontScale
+                        width.value = screenWidth
+                        status.value = state
+                    }
+                    val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+                    compose.onNodeWithTag("phantom-carbon-status", useUnmergedTree = true)
+                        .assertIsDisplayed()
+                        .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) {
+                            it(layouts)
+                        }
+                    val layout = layouts.single()
+                    captureUiProof(compose, "carbon-status-$state-width-$screenWidth-font-$fontScale").recycle()
+                    assertTrue("Status clipped: $state/$fontScale/$screenWidth; " +
+                        "size=${layout.size}, paragraph=${layout.multiParagraph.width}x${layout.multiParagraph.height}, " +
+                        "lines=${layout.lineCount}, widthOverflow=${layout.didOverflowWidth}, " +
+                        "heightOverflow=${layout.didOverflowHeight}, " +
+                        "maxLinesExceeded=${layout.multiParagraph.didExceedMaxLines}", !layout.hasVisualOverflow)
+                    assertTrue("Status font too large", layout.layoutInput.style.fontSize.value <= 18f)
+                    compose.onNodeWithTag("phone-power-icon", useUnmergedTree = true).assertIsDisplayed()
+                    if (state in setOf("degraded", "error")) {
+                        compose.onNodeWithContentDescription("Причина ошибки").assertIsDisplayed()
+                    }
+                }
+            }
+        }
+    }
+
     @Test fun mixedJsonDescriptionsStayVisibleAndFollowOnlyTheirOwnActiveProfile() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         assumeTrue(context.packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN) &&

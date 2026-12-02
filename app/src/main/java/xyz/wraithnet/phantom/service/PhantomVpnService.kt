@@ -287,13 +287,19 @@ class PhantomVpnService : VpnService() {
                     trafficJob = null
                 }
             }
-            ACTION_RELOAD -> {
+            ACTION_RELOAD, ACTION_APPLY_LAN -> {
+                // A delayed settings tap must never reconnect after an explicit STOP.
+                if (intent.action == ACTION_APPLY_LAN && !requested) {
+                    if (!running && blockingInterface == null) stopSelfResult(startId)
+                    return START_NOT_STICKY
+                }
                 val epoch = commandEpoch.incrementAndGet()
                 startupBridge?.cancelStartup()
                 startupXray?.cancelStartup()
                 endpointFallbackJob?.cancel()
                 ioScope.launch { settingsReady.await(); mutex.withLock {
-                    if (epoch == commandEpoch.get()) {
+                    if (epoch == commandEpoch.get() &&
+                        (intent.action != ACTION_APPLY_LAN || requested)) {
                         reconcileAttempts = 0
                         xrayCrashAttempts = 0
                         startLocked(pendingRaw.ifBlank { lastProfile }, epoch)
@@ -1352,6 +1358,7 @@ class PhantomVpnService : VpnService() {
         const val ACTION_QUERY = "xyz.wraithnet.phantom.QUERY_VPN"
         const val ACTION_KEEP_ALIVE = "xyz.wraithnet.phantom.KEEP_ALIVE"
         const val ACTION_RELOAD = "xyz.wraithnet.phantom.RELOAD_VPN"
+        const val ACTION_APPLY_LAN = "xyz.wraithnet.phantom.APPLY_LAN"
         const val ACTION_STATUS = "xyz.wraithnet.phantom.VPN_STATUS"
         const val ACTION_TRAFFIC = "xyz.wraithnet.phantom.VPN_TRAFFIC"
         const val ACTION_TRAFFIC_ON = "xyz.wraithnet.phantom.TRAFFIC_ON"
