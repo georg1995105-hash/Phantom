@@ -444,7 +444,7 @@ jobs:
           # Android 17's larger system-data footprint exhausted the default
           # partition before PackageInstaller could stage even the old APK.
           disk-size: 6144M
-          emulator-options: ${{ matrix.device != 'tablet-api37' && '-dns-server 127.0.0.1' || '' }} -no-window -gpu ${{ contains(matrix.device, 'api37') && 'lavapipe' || 'swiftshader' }} -no-snapshot -noaudio -no-boot-anim -memory 4096 -camera-back imagefile:${{ runner.temp }}/phantom-subscription.png
+          emulator-options: ${{ matrix.device != 'tablet-api37' && '-dns-server 127.0.0.1' || '' }} -no-window -gpu ${{ contains(matrix.device, 'api37') && 'software' || 'swiftshader' }} -no-snapshot -noaudio -no-boot-anim -memory 4096 -camera-back imagefile:${{ runner.temp }}/phantom-subscription.png
           pre-emulator-launch-script: bash scripts/ci_avd_preflight.sh
           disable-animations: true
           script: bash "$RUNNER_TEMP/modern-device-check.sh" "${{ matrix.device }}"

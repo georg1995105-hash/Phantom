@@ -78,6 +78,19 @@ jobs:
         run: |
           set -euo pipefail
           ./gradlew --no-daemon --max-workers=1 -PnativeSmoke :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: Pin command-line tools for Android 17 AVD creation
+        if: inputs.api_level == '37.0'
+        run: |
+          set -euo pipefail
+          tool_root="$ANDROID_HOME/cmdline-tools"
+          "$tool_root/latest/bin/sdkmanager" --install 'cmdline-tools;22.0'
+          test -x "$tool_root/22.0/bin/avdmanager"
+          grep -Eq '^Pkg.Revision[[:space:]]*=[[:space:]]*22[.]0([.]0)?[[:space:]]*$' "$tool_root/22.0/source.properties"
+          if [ "$(readlink -f "$tool_root/latest")" != "$(readlink -f "$tool_root/22.0")" ]; then
+            mv "$tool_root/latest" "$RUNNER_TEMP/cmdline-tools-before-ui"
+            ln -s 22.0 "$tool_root/latest"
+          fi
+          printf '%s\n' "$tool_root/latest/bin" >> "$GITHUB_PATH"
       - name: Allow test emulator acceleration
         run: sudo chmod 666 /dev/kvm
       - name: Phone, landscape tablet and TV focused UI checks
@@ -95,7 +108,10 @@ jobs:
           # enough space). Match the proven modern-device-proof AVD footprint.
           disk-size: ${{ inputs.api_level == '37.0' && '6144M' || '4096M' }}
           ram-size: ${{ inputs.api_level == '37.0' && '4096M' || '2048M' }}
-          emulator-options: ${{ inputs.api_level == '37.0' && '-no-window -gpu lavapipe -no-snapshot -noaudio -no-boot-anim -memory 4096' || '-no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim' }}
+          emulator-options: ${{ inputs.api_level == '37.0' && '-no-window -gpu software -no-snapshot -noaudio -no-boot-anim -memory 4096' || '-no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim' }}
+          pre-emulator-launch-script: >-
+            test "${{ inputs.api_level || '35' }}" != '37.0' ||
+            grep -Fx 'target=android-37.0' "$HOME/.android/avd/test.ini"
           disable-animations: true
           script: >-
             set -e;
