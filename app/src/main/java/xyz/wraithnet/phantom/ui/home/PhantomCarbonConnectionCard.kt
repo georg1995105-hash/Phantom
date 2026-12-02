@@ -153,7 +153,8 @@ internal fun PhantomCarbonConnectionCard(
                     fontSize = statusTextSize,
                     lineHeight = 20.sp,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = if (enlargedFonts) 3 else 2,
+                    // These are short, fixed status labels. Let narrow screens
+                    // and accessibility fonts wrap the complete message.
                     overflow = TextOverflow.Clip,
                 )
                 if (error != null) {
