@@ -1322,6 +1322,7 @@ fun HomeScreen(
                     openBackupRequest = openBackupFromOta,
                     onBackupRequestHandled = { openBackupFromOta = false },
                     onCheckAppUpdate = ::checkAppUpdateNow,
+                    onOpenWebsite = { openUrl("https://phantom.veor.pro/") },
                     onUpdateChannelChanged = {
                         otaDownloadJob?.cancel()
                         availableUpdate = null
@@ -1889,6 +1890,7 @@ internal fun dateLabel(seconds: Long): String =
 private fun PhantomSettings(
     onThemeChange: (PhantomThemeMode) -> Unit,
     onCheckAppUpdate: () -> Unit,
+    onOpenWebsite: () -> Unit,
     onUpdateChannelChanged: () -> Unit,
     onBackupRestored: () -> Unit,
     openBackupRequest: Boolean = false,
@@ -2060,6 +2062,7 @@ private fun PhantomSettings(
                 PhantomAutoUpdateWorker.schedule(context.applicationContext)
             },
             onCheckUpdate = onCheckAppUpdate,
+            onOpenWebsite = onOpenWebsite,
             onComponents = { showComponents = true },
             onLog = { showLog = true },
             focusOnReturn = restoreAboutFocus,
@@ -2491,6 +2494,7 @@ private fun AboutSettings(
     onToggleBeta: (Boolean) -> Unit,
     onToggleAuto: (Boolean) -> Unit,
     onCheckUpdate: () -> Unit,
+    onOpenWebsite: () -> Unit,
     onComponents: () -> Unit,
     onLog: () -> Unit,
     focusOnReturn: String,
@@ -2543,6 +2547,7 @@ private fun AboutSettings(
                 Text("Версия ${version}",
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+            funActionRow("Сайт Phantom", Icons.Default.Language, onClick = onOpenWebsite)
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = .22f))
             Row(
                 Modifier.fillMaxWidth().tvFocusRing().toggleable(
