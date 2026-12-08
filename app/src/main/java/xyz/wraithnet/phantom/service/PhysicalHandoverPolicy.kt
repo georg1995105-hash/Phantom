@@ -7,11 +7,15 @@ package xyz.wraithnet.phantom.service
  * their physical sockets on the new default network without destroying that TUN.
  * Initial boot or recovery from a stopped engine still needs a fresh start.
  *
- * This policy deliberately does not use a third-party HTTPS endpoint as a
- * restart oracle: blocked services must not kill an otherwise useful VPN.
+ * A failed verification can authorize one protected reload only after an
+ * observed physical change. Ordinary same-network failures remain probe-only.
  */
 internal object PhysicalHandoverPolicy {
     enum class Decision { IGNORE, BOOTSTRAP, PRESERVE_TUN, NETWORK_LOST }
+
+    fun shouldRetry(requested: Boolean, currentRoute: String?, pendingRoute: String?,
+        epochMatches: Boolean): Boolean = requested && epochMatches &&
+        currentRoute != null && currentRoute == pendingRoute
 
     fun decide(
         requested: Boolean,
