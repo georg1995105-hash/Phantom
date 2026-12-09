@@ -61,6 +61,8 @@ class PhantomVpnService : VpnService() {
     @Volatile private var destroyed = false
     // Intent commands may launch on different IO threads; the latest tap wins.
     private val commandEpoch = AtomicLong(0)
+    private val commandIntentLock = Any()
+    @Volatile private var pendingExplicitStartEpoch = 0L
     // Only the default UI process owns and writes phantom_preferences.
     @Volatile private var requested = false
     @Volatile private var lastProfile = ""
@@ -146,7 +148,7 @@ class PhantomVpnService : VpnService() {
         ioScope.launch {
             try {
                 runCatching { VpnSettingsBridge.persisted(this@PhantomVpnService) }.onSuccess {
-                    if (commandEpoch.get() == 0L) requested = it.requested
+                    synchronized(commandIntentLock) { if (commandEpoch.get() == 0L) requested = it.requested }
                     if (lastProfile.isBlank()) lastProfile = it.lastProfile
                 }.onFailure {
                     VpnEventLog.record(this@PhantomVpnService, "storage", "Не удалось прочитать состояние VPN")
@@ -194,7 +196,8 @@ class PhantomVpnService : VpnService() {
                 // Consume notifications already represented by the route snapshot.
                 networkChecks.tryReceive()
                 mutex.withLock {
-                    if (revokedByAndroid || destroyed) return@withLock
+                    if (revokedByAndroid || destroyed ||
+                        (pendingExplicitStartEpoch != 0L && pendingExplicitStartEpoch == commandEpoch.get())) return@withLock
                     val route = runCatching { physicalRoute() }.getOrNull()
                     when (PhysicalHandoverPolicy.decide(
                         requested = requested,
@@ -275,10 +278,18 @@ class PhantomVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        val action = if (intent?.action == ACTION_TILE_TOGGLE) {
+            if (QuickTileCommandPolicy.shouldStop(requested, commandEpoch.get() != 0L,
+                    running || blockingInterface != null || isTunnelActive(state), state == STATUS_STARTING))
+                ACTION_STOP else ACTION_START_FROM_TILE
+        } else intent?.action
+        when (action) {
             ACTION_STOP -> {
-                val epoch = commandEpoch.incrementAndGet()
-                requested = false
+                val epoch = synchronized(commandIntentLock) {
+                    requested = false
+                    pendingExplicitStartEpoch = 0L
+                    commandEpoch.incrementAndGet()
+                }
                 startupBridge?.cancelStartup()
                 startupXray?.cancelStartup()
                 endpointFallbackJob?.cancel()
@@ -307,7 +318,7 @@ class PhantomVpnService : VpnService() {
             }
             ACTION_RELOAD, ACTION_APPLY_LAN -> {
                 // A delayed settings tap must never reconnect after an explicit STOP.
-                if (intent.action == ACTION_APPLY_LAN && !requested) {
+                if (action == ACTION_APPLY_LAN && !requested) {
                     if (!running && blockingInterface == null) stopSelfResult(startId)
                     return START_NOT_STICKY
                 }
@@ -317,7 +328,7 @@ class PhantomVpnService : VpnService() {
                 endpointFallbackJob?.cancel()
                 ioScope.launch { settingsReady.await(); mutex.withLock {
                     if (epoch == commandEpoch.get() &&
-                        (intent.action != ACTION_APPLY_LAN || requested)) {
+                        (action != ACTION_APPLY_LAN || requested)) {
                         reconcileAttempts = 0
                         xrayCrashAttempts = 0
                         startLocked(pendingRaw.ifBlank { lastProfile }, epoch)
@@ -327,24 +338,41 @@ class PhantomVpnService : VpnService() {
             ACTION_KEEP_ALIVE -> ioScope.launch {
                 mutex.withLock { configureWakeLock() }
             }
-            ACTION_START -> {
-                val reference = intent.getStringExtra(EXTRA_PROFILE_REF)
+            ACTION_START, ACTION_START_FROM_TILE -> {
+                val fromTile = action == ACTION_START_FROM_TILE
+                val reference = intent?.getStringExtra(EXTRA_PROFILE_REF)
                 // Legacy small commands are accepted for existing internal callers/tests.
-                val legacy = intent.getStringExtra(EXTRA_PROFILE).orEmpty()
-                val testDelayMs = if (BuildConfig.DEBUG) intent.getLongExtra(EXTRA_TEST_XRAY_START_DELAY_MS, 0L)
+                val legacy = intent?.getStringExtra(EXTRA_PROFILE).orEmpty()
+                val testDelayMs = if (BuildConfig.DEBUG) (intent?.getLongExtra(EXTRA_TEST_XRAY_START_DELAY_MS, 0L) ?: 0L)
                     .coerceIn(0L, 60_000L) else 0L
-                val epoch = commandEpoch.incrementAndGet()
+                val epoch = synchronized(commandIntentLock) {
+                    requested = true
+                    commandEpoch.incrementAndGet().also { pendingExplicitStartEpoch = it }
+                }
                 startupBridge?.cancelStartup()
                 startupXray?.cancelStartup()
                 endpointFallbackJob?.cancel()
-                requested = true
                 ioScope.launch {
                     settingsReady.await()
                     val profile = runCatching {
-                        if (reference != null) VpnProfileSnapshotStore.read(this@PhantomVpnService, reference) else legacy
+                        if (fromTile) {
+                            check(VpnService.prepare(this@PhantomVpnService) == null) { "Разрешите VPN в Phantom" }
+                            VpnSettingsBridge.selectedTileProfile(this@PhantomVpnService)
+                        } else if (reference != null) VpnProfileSnapshotStore.read(this@PhantomVpnService, reference) else legacy
                     }
                     mutex.withLock {
                         if (epoch != commandEpoch.get() || destroyed) return@withLock
+                        pendingExplicitStartEpoch = 0L
+                        if (fromTile && profile.getOrNull().isNullOrBlank()) {
+                            if (running) rejectLiveReplacement("Профиль быстрого доступа недоступен")
+                            else {
+                                requested = false
+                                persist(requested = false)
+                                setState(STATUS_ERROR, "Откройте Phantom и выберите профиль VPN")
+                                stopSelfResult(startId)
+                            }
+                            return@withLock
+                        }
                         if (profile.isFailure) {
                             if (running) rejectLiveReplacement("Сохранённый профиль VPN недоступен")
                             else setState(STATUS_ERROR, "Не удалось прочитать сохранённый профиль VPN")
@@ -353,7 +381,7 @@ class PhantomVpnService : VpnService() {
                         persist(requested = true)
                         reconcileAttempts = 0
                         xrayCrashAttempts = 0
-                        startLocked(profile.getOrThrow(), epoch, testDelayMs)
+                        startLocked(profile.getOrThrow().orEmpty(), epoch, testDelayMs)
                     }
                 }
             }
@@ -391,7 +419,7 @@ class PhantomVpnService : VpnService() {
                 }
             }
         }
-        return if (intent?.action == ACTION_STOP) START_NOT_STICKY else START_STICKY
+        return if (action == ACTION_STOP) START_NOT_STICKY else START_STICKY
     }
 
     private fun startLocked(raw: String, command: Long? = null, testDelayMs: Long = 0L) {
@@ -1355,6 +1383,13 @@ class PhantomVpnService : VpnService() {
         super.onRevoke()
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        // Closing the UI is not a VPN stop. If a requested tunnel is waiting
+        // for a network, let the existing bounded recovery path reconcile it.
+        if (requested && !running && !destroyed && !revokedByAndroid) scheduleNetworkCheck()
+    }
+
     override fun onDestroy() {
         // Never invoke StopLoop/close or wait for the lifecycle owner on Android Main.
         // A late native return cannot commit state after this epoch is invalidated.
@@ -1395,6 +1430,8 @@ class PhantomVpnService : VpnService() {
     companion object {
         @Volatile private var liveService: PhantomVpnService? = null
         const val ACTION_START = "xyz.wraithnet.phantom.START_VPN"
+        const val ACTION_TILE_TOGGLE = "xyz.wraithnet.phantom.TILE_TOGGLE"
+        private const val ACTION_START_FROM_TILE = "xyz.wraithnet.phantom.START_FROM_TILE"
         const val ACTION_BOOT_START = "xyz.wraithnet.phantom.BOOT_START_VPN"
         const val ACTION_STOP = "xyz.wraithnet.phantom.STOP_VPN"
         const val ACTION_QUERY = "xyz.wraithnet.phantom.QUERY_VPN"

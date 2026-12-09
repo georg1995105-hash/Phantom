@@ -36,7 +36,6 @@ class PhantomQuickTileService : TileService() {
     private var listening = false
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var renderJob: Job? = null
-    private var clickGeneration = 0L
     private val phantomIcon by lazy { Icon.createWithResource(this, R.drawable.ic_stat_phantom) }
     private var cachedCountryIcon: Pair<String, Icon>? = null
     private val statusReceiver = object : BroadcastReceiver() {
@@ -62,6 +61,7 @@ class PhantomQuickTileService : TileService() {
     }
 
     override fun onStopListening() {
+        renderJob?.cancel()
         if (listening) {
             runCatching { unregisterReceiver(statusReceiver) }
             listening = false
@@ -71,68 +71,38 @@ class PhantomQuickTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        renderState()
         if (isLocked) unlockAndRun { toggleVpn() }
         else toggleVpn()
     }
 
     private fun toggleVpn() {
-        val generation = ++clickGeneration
-        uiScope.launch {
-        val runtime = withContext(Dispatchers.IO) { VpnRuntimeBridge.snapshot(this@PhantomQuickTileService) }
-        if (generation != clickGeneration) return@launch
-        if (!runtime.available) {
-            launchApplication(connect = false)
-            return@launch
-        }
-        if (runtime.running || runtime.blocking || runtime.status == PhantomVpnService.STATUS_STARTING) {
-            runCatching {
-                startService(Intent(this@PhantomQuickTileService, PhantomVpnService::class.java)
-                    .setAction(PhantomVpnService.ACTION_STOP))
-            }.onFailure { launchApplication(connect = false) }
-            return@launch
-        }
-        val profile = withContext(Dispatchers.IO) { runCatching { selectedProfile(this@PhantomQuickTileService) }.getOrNull() }
-        if (generation != clickGeneration) return@launch
-        if (profile.isNullOrBlank()) {
-            launchApplication(connect = false)
-            return@launch
-        }
-        val prepared = try {
-            VpnService.prepare(this@PhantomQuickTileService)
-        } catch (_: Exception) {
-            launchApplication(connect = true)
-            return@launch
-        }
-        // A null result normally means permission is granted; if the platform
-        // denies starting an FGS from this service, ask the Activity to do it.
-        if (prepared != null) {
-            launchApplication(connect = true)
-            return@launch
+        // Dispatch while SystemUI's user-initiated click is still valid. The VPN
+        // process resolves the direction and profile; shade dismissal cannot cancel it.
+        val prepared = runCatching { VpnService.prepare(this) }
+        if (prepared.isFailure || prepared.getOrNull() != null) {
+            launchApplication(ACTION_CONNECT_FROM_TILE)
+            return
         }
         runCatching {
-            val command = withContext(Dispatchers.IO) {
-                VpnProfileSnapshotStore.startIntent(this@PhantomQuickTileService, profile)
-            }
-            if (generation == clickGeneration)
-                ContextCompat.startForegroundService(this@PhantomQuickTileService, command)
-        }.onFailure { launchApplication(connect = true) }
-        }
+            ContextCompat.startForegroundService(this,
+                Intent(this, PhantomVpnService::class.java).setAction(PhantomVpnService.ACTION_TILE_TOGGLE))
+        }.onFailure { launchApplication(ACTION_TOGGLE_FROM_TILE) }
     }
 
-    private fun launchApplication(connect: Boolean) {
-        val intent = Intent(this, MainActivity::class.java)
+    private fun launchApplication(action: String) {
+        val target = if (action == ACTION_CONNECT_FROM_TILE) MainActivity::class.java else PhantomTileActionActivity::class.java
+        val intent = Intent(this, target)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        if (connect) intent.action = ACTION_CONNECT_FROM_TILE
+            .setAction(action)
         if (Build.VERSION.SDK_INT >= 34) {
             val pending = PendingIntent.getActivity(
-                this, if (connect) 502 else 501, intent,
+                this, if (action == ACTION_CONNECT_FROM_TILE) 502 else 503, intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            startActivityAndCollapse(pending)
+            runCatching { startActivityAndCollapse(pending) }
         } else {
-            startLegacyActivity(intent)
+            runCatching { startLegacyActivity(intent) }
         }
     }
 
@@ -155,7 +125,7 @@ class PhantomQuickTileService : TileService() {
         val state = snapshot.status
         val running = snapshot.running
         tile.label = when {
-            !snapshot.available -> "Phantom · недоступно"
+            !snapshot.available -> "Phantom"
             state == PhantomVpnService.STATUS_STARTING -> "Подключение…"
             state == PhantomVpnService.STATUS_DEGRADED ->
                 snapshot.shortServerName.ifBlank { "Phantom" } + " · проверка"
@@ -171,21 +141,18 @@ class PhantomQuickTileService : TileService() {
         val country = if (snapshot.available && running && state == PhantomVpnService.STATUS_CONNECTED)
             VpnServerLabel.iconCountryCode(snapshot.shortServerName) else null
         tile.icon = country?.let(::countryIcon) ?: phantomIcon
-        tile.state = when {
-            !snapshot.available -> Tile.STATE_UNAVAILABLE
-            running -> Tile.STATE_ACTIVE
-            else -> Tile.STATE_INACTIVE
-        }
+        tile.state = if (QuickTileCommandPolicy.displayedActive(snapshot.available, running,
+            snapshot.blocking, state == PhantomVpnService.STATUS_STARTING)) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         if (Build.VERSION.SDK_INT >= 29) {
             tile.subtitle = when {
-                !snapshot.available -> "Состояние VPN недоступно"
+                !snapshot.available -> "Нажмите для переключения"
                 state == PhantomVpnService.STATUS_DEGRADED -> "Связь не подтверждена"
                 running -> "Подключено"
                 state == PhantomVpnService.STATUS_STARTING -> "Подключение…"
                 else -> "Отключено"
             }
         }
-        tile.updateTile()
+        runCatching { tile.updateTile() }
         }
     }
 
@@ -209,13 +176,13 @@ class PhantomQuickTileService : TileService() {
     }
 
     override fun onDestroy() {
-        clickGeneration++
         uiScope.cancel()
         super.onDestroy()
     }
 
     companion object {
         const val ACTION_CONNECT_FROM_TILE = "xyz.wraithnet.phantom.CONNECT_FROM_TILE"
+        private const val ACTION_TOGGLE_FROM_TILE = "xyz.wraithnet.phantom.TOGGLE_FROM_TILE"
 
         fun selectedProfile(context: Context): String? {
             val preferences = context.getSharedPreferences(

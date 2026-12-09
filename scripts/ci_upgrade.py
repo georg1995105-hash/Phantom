@@ -1136,10 +1136,13 @@ node("Туннелирование")
 tap("Главная")
 component = TILE_COMPONENT
 adb("shell", "cmd", "statusbar", "add-tile", component)
+# The reported Huawei regression happens while the app is in the background.
+adb("shell", "input", "keyevent", "3")
 adb("shell", "cmd", "statusbar", "expand-settings")
 time.sleep(1)
 adb("shell", "cmd", "statusbar", "click-tile", component)
 adb("shell", "cmd", "statusbar", "collapse")
+adb("shell", "am", "start", "-W", "-n", ACTIVITY)
 node("Подключено", attempts=20)
 assert_visible_quick_tile("Автовыбор", "Автовыбор", True, "tile-started-from-shade")
 def app_uid(package):
@@ -1159,10 +1162,12 @@ excluded = int(app_uid(PACKAGE))
 if not any(low <= allowed <= high for low, high in vpn_ranges) or any(
         low <= excluded <= high for low, high in vpn_ranges):
     raise AssertionError(f"Unexpected per-app routes for {allowed}/{excluded}: {rules}")
+adb("shell", "input", "keyevent", "3")
 adb("shell", "cmd", "statusbar", "expand-settings")
 time.sleep(1)
 adb("shell", "cmd", "statusbar", "click-tile", component)
 adb("shell", "cmd", "statusbar", "collapse")
+adb("shell", "am", "start", "-W", "-n", ACTIVITY)
 node("Отключено")
 assert_visible_quick_tile("Phantom", "", False, "tile-stopped-from-shade")
 

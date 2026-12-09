@@ -1,6 +1,11 @@
 package xyz.wraithnet.phantom.service
 
 import android.content.Context
+import android.content.ComponentName
+import android.content.pm.ServiceInfo
+import xyz.wraithnet.phantom.data.SubscriptionStore
+import xyz.wraithnet.phantom.data.Subscription
+import xyz.wraithnet.phantom.data.ServerProfile
 import android.content.pm.PackageManager
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -31,6 +36,41 @@ class VpnProcessBridgeAndroidTest {
         assertEquals("${context.packageName}:xray", xray.processName)
         assertEquals("Worker must share the application UID excluded from its TUN",
             context.applicationInfo.uid, xray.applicationInfo.uid)
+    }
+
+    @Test fun tileFallbackIsPrivateAndTaskRemovalDoesNotStopVpn() {
+        val pm = context.packageManager
+        val fallback = pm.getActivityInfo(ComponentName(context, PhantomTileActionActivity::class.java), 0)
+        assertFalse(fallback.exported)
+        val vpn = pm.getServiceInfo(ComponentName(context, PhantomVpnService::class.java), 0)
+        assertEquals(0, vpn.flags and ServiceInfo.FLAG_STOP_WITH_TASK)
+        val tile = pm.getServiceInfo(ComponentName(context, PhantomQuickTileService::class.java), PackageManager.GET_META_DATA)
+        assertFalse(tile.metaData.getBoolean("android.service.quicksettings.ACTIVE_TILE", false))
+        assertTrue(tile.metaData.getBoolean("android.service.quicksettings.TOGGLEABLE_TILE", false))
+    }
+
+    @Test fun tileProfileUsesCurrentSelectionAndEncryptedReference() {
+        val store = SubscriptionStore(context)
+        val original = store.read()
+        val prefs = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
+        val keys = listOf("selected_subscription_id", "selected_server_id", "pinned_sub_id")
+        val previous = keys.associateWith { prefs.getString(it, null) }
+        val one = ServerProfile(id = "tile-a", name = "A", scheme = "vless", raw = "vless://fixture-a@invalid.test:443")
+        val two = one.copy(id = "tile-b", name = "B", raw = "vless://fixture-b@invalid.test:443")
+        try {
+            store.write(listOf(Subscription(id = "tile-sub", title = "Tile test", source = "fixture", servers = listOf(one, two))))
+            assertTrue(prefs.edit().putString("selected_subscription_id", "tile-sub").putString("selected_server_id", "tile-b").remove("pinned_sub_id").commit())
+            assertEquals(two.raw, VpnSettingsBridge.selectedTileProfile(context))
+            assertTrue(prefs.edit().putString("selected_server_id", "tile-a").commit())
+            assertEquals(one.raw, VpnSettingsBridge.selectedTileProfile(context))
+            store.write(emptyList())
+            assertNull(VpnSettingsBridge.selectedTileProfile(context))
+        } finally {
+            store.write(original)
+            val edit = prefs.edit()
+            previous.forEach { (key, value) -> if (value == null) edit.remove(key) else edit.putString(key, value) }
+            assertTrue(edit.commit())
+        }
     }
 
     @Test fun preferenceSnapshotReflectsCurrentMainProcessSettings() {

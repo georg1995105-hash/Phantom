@@ -35,6 +35,14 @@ internal object VpnSettingsBridge {
     data class Persisted(val requested: Boolean, val lastProfile: String)
 
     /** The default app process owns all durable preferences; :vpn never writes them. */
+    fun selectedTileProfile(context: Context): String? {
+        val data = requireNotNull(context.contentResolver.call(uri(context), "tileProfile", null, null)) {
+            "Профиль быстрого доступа недоступен"
+        }
+        val reference = data.getString("profileRef") ?: return null
+        return VpnProfileSnapshotStore.read(context, reference)
+    }
+
     fun persisted(context: Context): Persisted {
         val result = requireNotNull(
             context.contentResolver.call(uri(context), "persisted", null, null)
@@ -89,6 +97,13 @@ class VpnSettingsProvider : ContentProvider() {
     @Synchronized
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         val context = requireNotNull(context)
+        if (method == "tileProfile") {
+            // The default process alone selects subscriptions and owns their preferences.
+            val raw = PhantomQuickTileService.selectedProfile(context)
+            return Bundle().apply {
+                if (!raw.isNullOrBlank()) putString("profileRef", VpnProfileSnapshotStore.save(context, raw))
+            }
+        }
         if (method == "persisted") {
             val prefs = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
             var reference = prefs.getString("vpn_last_profile_ref", null)
