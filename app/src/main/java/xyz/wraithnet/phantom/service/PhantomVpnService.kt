@@ -29,6 +29,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
@@ -124,6 +125,9 @@ class PhantomVpnService : VpnService() {
     )
     private var verificationTarget: VerificationTarget? = null
     private var handoverJob: Job? = null
+    private val networkChecks = Channel<Unit>(Channel.CONFLATED)
+    // One protected retry per observed physical handover, never per failed URL.
+    private var handoverRetryRoute: String? = null
     private var reconcileJob: Job? = null
     private var reconcileAttempts = 0
     private var pendingRaw = ""
@@ -178,60 +182,73 @@ class PhantomVpnService : VpnService() {
     }
 
     private fun scheduleNetworkCheck() {
-        handoverJob?.cancel()
+        networkChecks.trySend(Unit)
+    }
+
+    /** Conflate bursts without cancelling a check waiting for the lifecycle mutex. */
+    private fun processNetworkChecks() {
         handoverJob = ioScope.launch {
             settingsReady.await()
-            delay(1600L)
-            mutex.withLock {
-                if (revokedByAndroid || destroyed) return@withLock
-                val route = runCatching { physicalRoute() }.getOrNull()
-                when (PhysicalHandoverPolicy.decide(
-                    requested = requested,
-                    running = running,
-                    currentRoute = route,
-                    previousRoute = lastPhysicalRoute,
-                )) {
-                    PhysicalHandoverPolicy.Decision.IGNORE -> {
-                        if (requested && state == STATUS_DEGRADED && route != null)
-                            scheduleReconciliation()
-                    }
-                    PhysicalHandoverPolicy.Decision.NETWORK_LOST -> {
-                        // Fail closed: retain TUN while the physical route is unavailable.
-                        interruptHealthyPeriod(SystemClock.elapsedRealtime())
-                        lastPhysicalRoute = null
-                        endpointFallbackJob?.cancel()
-                        verificationSession = null
-                        verificationJob?.cancel()
-                        setState(STATUS_DEGRADED, "Нет физического подключения к сети")
-                        updateNotification("VPN · ожидание сети")
-                    }
-                    PhysicalHandoverPolicy.Decision.PRESERVE_TUN -> {
-                        interruptHealthyPeriod(SystemClock.elapsedRealtime())
-                        lastPhysicalRoute = route
-                        endpointFallbackJob?.cancel()
-                        endpointFallbackJob = null
-                        endpointAttempts.clear()
-                        endpointQuietLast = null
-                        endpointHealthySince = 0L
-                        reconcileAttempts = 0
-                        reconcileJob?.cancel()
-                        reconcileJob = null
-                        // The old HTTPS result cannot prove the new network's egress.
-                        setState(STATUS_DEGRADED)
-                        updateNotification("VPN · проверка после смены сети")
-                        if (singBoxPinnedPort != null && singBoxSession == null) {
-                            scheduleSingBoxRecovery()
-                        } else {
-                            verifyCurrentTunnel()
-                            if (singBoxResolvedServerIp != null) scheduleEndpointFallback(refresh = true)
+            for (ignored in networkChecks) {
+                delay(1600L)
+                // Consume notifications already represented by the route snapshot.
+                networkChecks.tryReceive()
+                mutex.withLock {
+                    if (revokedByAndroid || destroyed) return@withLock
+                    val route = runCatching { physicalRoute() }.getOrNull()
+                    when (PhysicalHandoverPolicy.decide(
+                        requested = requested,
+                        running = running,
+                        currentRoute = route,
+                        previousRoute = lastPhysicalRoute,
+                    )) {
+                        PhysicalHandoverPolicy.Decision.IGNORE -> {
+                            if (requested && state == STATUS_DEGRADED && route != null &&
+                                verificationJob?.isActive != true)
+                                scheduleReconciliation()
                         }
-                    }
-                    PhysicalHandoverPolicy.Decision.BOOTSTRAP -> {
-                        if (route == lastPhysicalRoute) scheduleReconciliation()
-                        else {
+                        PhysicalHandoverPolicy.Decision.NETWORK_LOST -> {
+                            // Fail closed: retain TUN while the physical route is unavailable.
+                            interruptHealthyPeriod(SystemClock.elapsedRealtime())
+                            lastPhysicalRoute = null
+                            handoverRetryRoute = null
+                            reconcileJob?.cancel()
+                            reconcileJob = null
+                            endpointFallbackJob?.cancel()
+                            verificationSession = null
+                            verificationJob?.cancel()
+                            setState(STATUS_DEGRADED, "Нет физического подключения к сети")
+                            updateNotification("VPN · ожидание сети")
+                        }
+                        PhysicalHandoverPolicy.Decision.PRESERVE_TUN -> {
+                            interruptHealthyPeriod(SystemClock.elapsedRealtime())
+                            lastPhysicalRoute = route
+                            handoverRetryRoute = route
+                            endpointFallbackJob?.cancel()
+                            endpointFallbackJob = null
+                            endpointAttempts.clear()
+                            endpointQuietLast = null
+                            endpointHealthySince = 0L
                             reconcileAttempts = 0
-                            val profile = pendingRaw.ifBlank { lastProfile }
-                            if (profile.isNotBlank()) startLocked(profile, commandEpoch.get())
+                            reconcileJob?.cancel()
+                            reconcileJob = null
+                            // The old HTTPS result cannot prove the new network's egress.
+                            setState(STATUS_DEGRADED)
+                            updateNotification("VPN · проверка после смены сети")
+                            if (singBoxPinnedPort != null && singBoxSession == null) {
+                                scheduleSingBoxRecovery()
+                            } else {
+                                verifyCurrentTunnel()
+                                if (singBoxResolvedServerIp != null) scheduleEndpointFallback(refresh = true)
+                            }
+                        }
+                        PhysicalHandoverPolicy.Decision.BOOTSTRAP -> {
+                            if (route == lastPhysicalRoute) scheduleReconciliation()
+                            else {
+                                reconcileAttempts = 0
+                                val profile = pendingRaw.ifBlank { lastProfile }
+                                if (profile.isNotBlank()) startLocked(profile, commandEpoch.get())
+                            }
                         }
                     }
                 }
@@ -240,6 +257,7 @@ class PhantomVpnService : VpnService() {
     }
 
     private fun observePhysicalNetworks() {
+        processNetworkChecks()
         val cm = getSystemService(ConnectivityManager::class.java)
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) = scheduleNetworkCheck()
@@ -264,7 +282,7 @@ class PhantomVpnService : VpnService() {
                 startupBridge?.cancelStartup()
                 startupXray?.cancelStartup()
                 endpointFallbackJob?.cancel()
-                handoverJob?.cancel()
+                // The network observer stays alive for future explicit STARTs.
                 ioScope.launch {
                     settingsReady.await()
                     mutex.withLock {
@@ -450,6 +468,7 @@ class PhantomVpnService : VpnService() {
                 "Переключение VPN: трафик заблокирован", blocking = true)
         }
         pendingRaw = raw
+        handoverRetryRoute = null
         lastPhysicalRoute = runCatching { physicalRoute() }.getOrNull()
         val previousClosed = stopLocked(false, preserveBlocking = true)
         sessionServerName = VpnServerLabel.fromRaw(raw)
@@ -539,7 +558,9 @@ class PhantomVpnService : VpnService() {
             connectedSince = SystemClock.elapsedRealtime()
             persist(lastProfile = raw, running = true, since = connectedSince)
             configureWakeLock(settings.keepActive)
-            lastPhysicalRoute = runCatching { physicalRoute() }.getOrNull()
+            // Keep the snapshot taken before startup: a network change during
+            // native startup must still be observed after the mutex is released.
+            scheduleNetworkCheck()
             setState(STATUS_DEGRADED)
             updateNotification("VPN · проверка соединения")
             if (settings.uiVisible) startTrafficReports()
@@ -887,6 +908,7 @@ class PhantomVpnService : VpnService() {
         quietEndpointCheck: Boolean,
     ) {
         verificationJob?.cancel()
+        val verificationRoute = runCatching { physicalRoute() }.getOrNull()
         verificationJob = ioScope.launch {
             val verificationBeganAt = SystemClock.elapsedRealtime()
             val checks = runCatching { ConnectivityProbePlan.forConfig(config) }
@@ -943,11 +965,17 @@ class PhantomVpnService : VpnService() {
                     epochMatches = epoch == commandEpoch.get(),
                     jobActive = isActive,
                 )) return@withLock
+                val currentRoute = runCatching { physicalRoute() }.getOrNull()
+                if (verificationRoute != currentRoute) {
+                    scheduleNetworkCheck()
+                    return@withLock
+                }
                 if (quietEndpointCheck) android.util.Log.i("PhantomTransport",
                     if (verified) "egress_verified" else "egress_unconfirmed")
                 if (!verified) interruptHealthyPeriod(verificationBeganAt)
                 setState(VpnTunnelHealth.afterHttpsProbes(verified), diagnosis)
                 if (verified) {
+                    handoverRetryRoute = null
                     if (workerHealthySince == 0L) workerHealthySince = SystemClock.elapsedRealtime()
                     if (xrayHealthySince == 0L) xrayHealthySince = SystemClock.elapsedRealtime()
                     if (endpointHealthySince == 0L) endpointHealthySince = SystemClock.elapsedRealtime()
@@ -957,6 +985,18 @@ class PhantomVpnService : VpnService() {
                 }
                 updateNotification(if (verified) "VPN подключён" else "VPN · связь не подтверждена")
                 if (!verified) {
+                    val retry = PhysicalHandoverPolicy.shouldRetry(
+                        requested, currentRoute, handoverRetryRoute, epoch == commandEpoch.get())
+                    if (retry) {
+                        handoverRetryRoute = null
+                        val raw = lastProfile
+                        if (raw.isNotBlank()) {
+                            // Reuse the existing protected manual-reload path.
+                            // The lifecycle mutex prevents overlapping starts.
+                            startLocked(raw, epoch)
+                            return@withLock
+                        }
+                    }
                     scheduleEndpointFallback(quiet = quietEndpointCheck)
                     scheduleReconciliation()
                 }
@@ -1059,6 +1099,7 @@ class PhantomVpnService : VpnService() {
 
     /** Called under mutex after actual HTTPS proof through the current strict egress inbound. */
     private fun confirmCurrentTunnel() {
+        handoverRetryRoute = null
         if (workerHealthySince == 0L) workerHealthySince = SystemClock.elapsedRealtime()
         if (xrayHealthySince == 0L) xrayHealthySince = SystemClock.elapsedRealtime()
         if (endpointHealthySince == 0L) endpointHealthySince = SystemClock.elapsedRealtime()
@@ -1116,6 +1157,7 @@ class PhantomVpnService : VpnService() {
      * The next profile must not begin until the former Go worker has exited.
      */
     private fun stopLocked(report: Boolean = true, preserveBlocking: Boolean = false): Boolean {
+        handoverRetryRoute = null
         reconcileJob?.cancel()
         reconcileJob = null
         singBoxRecoveryJob?.cancel()

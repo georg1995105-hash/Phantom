@@ -1,9 +1,20 @@
 package xyz.wraithnet.phantom.service
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class PhysicalHandoverPolicyTest {
+    @Test fun oneRetryOnlyForTheObservedCurrentRouteAndCommand() {
+        assertTrue(PhysicalHandoverPolicy.shouldRetry(true, "mobile", "mobile", true))
+        assertFalse(PhysicalHandoverPolicy.shouldRetry(true, "mobile", null, true))
+        assertFalse(PhysicalHandoverPolicy.shouldRetry(true, "wifi", "mobile", true))
+        assertFalse(PhysicalHandoverPolicy.shouldRetry(true, null, null, true))
+        assertFalse(PhysicalHandoverPolicy.shouldRetry(false, "mobile", "mobile", true))
+        assertFalse(PhysicalHandoverPolicy.shouldRetry(true, "mobile", "mobile", false))
+    }
+
     @Test fun wifiToLteDoesNotStopRunningTun() {
         assertEquals(PhysicalHandoverPolicy.Decision.PRESERVE_TUN, PhysicalHandoverPolicy.decide(true, true, "mobile", "wifi"))
     }
