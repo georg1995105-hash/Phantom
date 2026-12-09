@@ -2,6 +2,7 @@
 from pathlib import Path
 import hashlib
 import ipaddress
+import os
 import re
 import json
 import secrets
@@ -18,6 +19,8 @@ from ci_upgrade_support import fresh_ui_xml, wait_for_verified_main_exit
 PACKAGE = "xyz.wraithnet.phantom"
 ACTIVITY = PACKAGE + "/.MainActivity"
 TILE_COMPONENT = PACKAGE + "/.service.PhantomQuickTileService"
+BASELINE_CODE = int(os.environ.get("PHANTOM_UPGRADE_BASELINE_CODE", "55"))
+BASELINE_NAME = os.environ.get("PHANTOM_UPGRADE_BASELINE_NAME", "0.3.28")
 
 
 def adb(*args):
@@ -63,8 +66,8 @@ def node(label, attempts=8, allow_legacy_update_prompt=False, *, forbidden=None)
             versions = [match for text in texts if
                         (match := re.fullmatch(r"Версия (\d{1,3})\.(\d{1,3})\.(\d{1,3})", text))]
             if (required <= texts and len(versions) == 1 and
-                    tuple(map(int, versions[0].groups())) >= (0, 3, 29)):
-                assert installed_version() == (55, "0.3.28"), "Historical OTA prompt is only expected on the baseline"
+                    tuple(map(int, versions[0].groups())) > tuple(map(int, BASELINE_NAME.split(".")))):
+                assert installed_version() == (BASELINE_CODE, BASELINE_NAME), "Historical OTA prompt is only expected on the baseline"
                 path = Path("upgrade-screens")
                 path.mkdir(exist_ok=True)
                 (path / "baseline-public-update-prompt.xml").write_text(ET.tostring(root, encoding="unicode"))
@@ -75,7 +78,7 @@ def node(label, attempts=8, allow_legacy_update_prompt=False, *, forbidden=None)
                 adb("shell", "input", "tap", str((left + right) // 2), str((top + bottom) // 2))
                 legacy_prompt_dismissed = True
                 print("Dismissed the observed public " + ".".join(versions[0].groups()) +
-                      " update offer on historical 0.3.28 via Later", flush=True)
+                      f" update offer on baseline {BASELINE_NAME} via Later", flush=True)
                 continue
         known_launcher = ("Pixel Launcher isn't responding" in visible_text or
                           "Quickstep isn't responding" in visible_text)
@@ -735,8 +738,8 @@ if PACKAGE in adb("shell", "pm", "list", "packages", PACKAGE):
     adb("uninstall", PACKAGE)
 measured_full_install(old, "-g")
 previous_code, previous_name = installed_version()
-assert previous_code == 55 and previous_name == "0.3.28", (
-    f"Legacy in-place upgrade must start at 0.3.28 (55), got {previous_code}/{previous_name}"
+assert (previous_code, previous_name) == (BASELINE_CODE, BASELINE_NAME), (
+    f"In-place upgrade must start at {BASELINE_NAME} ({BASELINE_CODE}), got {previous_code}/{previous_name}"
 )
 adb("shell", "svc", "wifi", "disable")
 adb("shell", "svc", "data", "disable")
