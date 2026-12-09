@@ -1095,12 +1095,15 @@ def await_access_route(wifi):
     deadline = time.monotonic() + 35
     while time.monotonic() < deadline:
         physical = adb("shell", "ip", "-4", "route", "show", "table", "all")
-        has_wifi = bool(re.search(r"^default .*dev wlan\\w*", physical, re.M))
-        has_other = bool(re.search(r"^default .*dev (?:eth|rmnet|radio)\\w*", physical, re.M))
+        has_wifi = bool(re.search(r"^default .*dev wlan\w*", physical, re.M))
+        has_other = bool(re.search(r"^default .*dev (?:eth|rmnet|radio)\w*", physical, re.M))
         if (wifi and has_wifi) or (not wifi and not has_wifi and has_other):
             print("Observed emulated access route:", "Wi-Fi" if wifi else "non-Wi-Fi", flush=True)
             return
         time.sleep(.5)
+    print("Access-route diagnostic:", physical, flush=True)
+    print(adb("shell", "cmd", "wifi", "status"), flush=True)
+    print(adb("shell", "dumpsys", "connectivity")[:16000], flush=True)
     raise AssertionError("Required access route did not appear; cannot claim handover proof")
 
 
