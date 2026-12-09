@@ -2,6 +2,7 @@
 from pathlib import Path
 import hashlib
 import ipaddress
+import os
 import re
 import json
 import secrets
@@ -18,6 +19,8 @@ from ci_upgrade_support import fresh_ui_xml, wait_for_verified_main_exit
 PACKAGE = "xyz.wraithnet.phantom"
 ACTIVITY = PACKAGE + "/.MainActivity"
 TILE_COMPONENT = PACKAGE + "/.service.PhantomQuickTileService"
+BASELINE = (int(os.environ.get("PHANTOM_UPGRADE_BASELINE_CODE", "55")),
+            os.environ.get("PHANTOM_UPGRADE_BASELINE_NAME", "0.3.28"))
 
 
 def adb(*args):
@@ -64,7 +67,7 @@ def node(label, attempts=8, allow_legacy_update_prompt=False, *, forbidden=None)
                         (match := re.fullmatch(r"Версия (\d{1,3})\.(\d{1,3})\.(\d{1,3})", text))]
             if (required <= texts and len(versions) == 1 and
                     tuple(map(int, versions[0].groups())) >= (0, 3, 29)):
-                assert installed_version() == (55, "0.3.28"), "Historical OTA prompt is only expected on the baseline"
+                assert installed_version() == BASELINE, "Historical OTA prompt is only expected on the baseline"
                 path = Path("upgrade-screens")
                 path.mkdir(exist_ok=True)
                 (path / "baseline-public-update-prompt.xml").write_text(ET.tostring(root, encoding="unicode"))
@@ -75,7 +78,7 @@ def node(label, attempts=8, allow_legacy_update_prompt=False, *, forbidden=None)
                 adb("shell", "input", "tap", str((left + right) // 2), str((top + bottom) // 2))
                 legacy_prompt_dismissed = True
                 print("Dismissed the observed public " + ".".join(versions[0].groups()) +
-                      " update offer on historical 0.3.28 via Later", flush=True)
+                      " update offer on authenticated baseline via Later", flush=True)
                 continue
         known_launcher = ("Pixel Launcher isn't responding" in visible_text or
                           "Quickstep isn't responding" in visible_text)
@@ -735,8 +738,8 @@ if PACKAGE in adb("shell", "pm", "list", "packages", PACKAGE):
     adb("uninstall", PACKAGE)
 measured_full_install(old, "-g")
 previous_code, previous_name = installed_version()
-assert previous_code == 55 and previous_name == "0.3.28", (
-    f"Legacy in-place upgrade must start at 0.3.28 (55), got {previous_code}/{previous_name}"
+assert (previous_code, previous_name) == BASELINE, (
+    f"In-place upgrade must start at {BASELINE}, got {previous_code}/{previous_name}"
 )
 adb("shell", "svc", "wifi", "disable")
 adb("shell", "svc", "data", "disable")
@@ -749,7 +752,7 @@ tap("Светлая")
 adb("shell", "input", "keyevent", "4")
 node("Светлая")
 tap("Главная")
-# The historical 0.3.28 already uses the unified Home server list.
+# The authenticated baseline uses the unified Home server list.
 # Assert that its persisted favorite survives this in-place upgrade.
 visible_after_scroll("В избранное", max_swipes=10)
 tap("В избранное")
@@ -1085,6 +1088,48 @@ print("Android system DNS resolved the provider-only name and transferred data t
 visible_after_scroll("Выбрать сервер Автовыбор")
 node("VLESS · XHTTP · JSON", attempts=10)
 show_servers()
+
+# Exercise the two emulated access networks separately, not just a server change.
+# Require observed physical route changes and actual traffic before each success.
+def await_access_route(wifi):
+    deadline = time.monotonic() + 35
+    while time.monotonic() < deadline:
+        physical = adb("shell", "ip", "-4", "route", "show", "table", "all")
+        has_wifi = bool(re.search(r"^default .*dev wlan\\w*", physical, re.M))
+        has_other = bool(re.search(r"^default .*dev (?:eth|rmnet|radio)\\w*", physical, re.M))
+        if (wifi and has_wifi) or (not wifi and not has_wifi and has_other):
+            print("Observed emulated access route:", "Wi-Fi" if wifi else "non-Wi-Fi", flush=True)
+            return
+        time.sleep(.5)
+    raise AssertionError("Required access route did not appear; cannot claim handover proof")
+
+
+def await_handover_traffic():
+    deadline = time.monotonic() + 50
+    while True:
+        try:
+            verify_tun_transfer("through-tun.phantom.test")
+            break
+        except (AssertionError, subprocess.TimeoutExpired):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(1)
+    node("Подключено", attempts=20)
+
+
+adb("shell", "svc", "data", "enable")
+adb("shell", "svc", "wifi", "enable")
+await_access_route(True)
+try:
+    adb("shell", "svc", "wifi", "disable")
+    await_access_route(False)
+    await_handover_traffic()
+    print("Signed APK traffic restored on emulated non-Wi-Fi access", flush=True)
+finally:
+    adb("shell", "svc", "wifi", "enable")
+await_access_route(True)
+await_handover_traffic()
+print("Signed APK traffic restored on emulated Wi-Fi access", flush=True)
 
 # Lose the physical network, regain it, then prove the requested VPN still transports bytes.
 adb("shell", "svc", "data", "disable")

@@ -147,6 +147,8 @@ jobs:
     timeout-minutes: 55
     env:
       APK_DIGEST: ${{ needs.resolve.outputs.digest }}
+      PHANTOM_UPGRADE_BASELINE_CODE: '85'
+      PHANTOM_UPGRADE_BASELINE_NAME: '0.3.58'
       PROOF_AVD_NAME: phantom-${{ matrix.device }}
       PROOF_API_LEVEL: ${{ matrix.api }}
       PROOF_EVIDENCE_DIR: modern-device-diagnostics
@@ -277,8 +279,8 @@ jobs:
         if: matrix.device == 'phone-api37' || matrix.device == 'phone-api37-ui' || matrix.device == 'phone-api35-ui'
         run: |
           set -euo pipefail
-          curl --retry 3 -fsSL -o previous.apk https://github.com/georg1995105-hash/Phantom/releases/download/v0.3.28/phantom-universal-release.apk
-          echo '4ccf65036df8e91a6b9a377be98bed87ab2454342fa416b982d0af68752652c1  previous.apk' | sha256sum -c -
+          curl --retry 3 -fsSL -o previous.apk https://github.com/georg1995105-hash/Phantom/releases/download/v0.3.58/phantom-universal-release.apk
+          echo '6ff42c0622059a0633a09035bd64883c6bcf3cdb23588870a955f537afd7523f  previous.apk' | sha256sum -c -
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs previous.apk | grep -Fx 'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
 
       - name: Require hardware acceleration
