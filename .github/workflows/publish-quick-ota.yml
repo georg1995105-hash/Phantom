@@ -48,6 +48,11 @@ jobs:
             .conclusion == "success" and
             .head_branch == "main"
           ' >/dev/null
+          # A successful signer alone is not proof of tests on the original binary.
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QUICK_RUN_ID/jobs?per_page=100" | jq -e '
+            any(.jobs[]; .name == "Build unsigned universal APK" and .conclusion == "success" and
+              any(.steps[]; .name == "Verify release notes and OTA metadata" and .conclusion == "success") and
+              any(.steps[]; .name == "Build and test single universal APK" and .conclusion == "success"))' >/dev/null
           if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" >/dev/null 2>&1; then
             echo "::error::Release already exists for $RELEASE_TAG"
             exit 1
@@ -69,14 +74,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Source manifests are mandatory in new quick builds. Allow an
-          # earlier signed run without one only after matching its signed APK
-          # versionCode/versionName against the requested Git source below.
-          if [[ -f release-assets/source-commit.txt ]]; then
-            test "$(cat release-assets/source-commit.txt)" = "$SOURCE_SHA"
-          else
-            echo "::warning::Older signed artifact: checking source Gradle version instead"
-          fi
+          # A version string alone cannot bind a signed artifact to the exact source.
+          test "$(cat release-assets/source-commit.txt)" = "$SOURCE_SHA"
           apk=release-assets/Phantom.apk
           test -s "$apk"
           target=release-assets/phantom-universal-release.apk

@@ -19,7 +19,7 @@ on:
         default: ''
         type: string
       publish_release:
-        description: 'Publish a stable universal APK and OTA immediately after signing'
+        description: 'Publish an official universal APK and OTA only after baseline checks and signing'
         required: true
         default: true
         type: boolean
@@ -80,13 +80,46 @@ jobs:
           curl --retry 3 -fSL -o app/src/main/assets/geosite.dat https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/202611152204/geosite.dat
           echo '304ac8a1cbcc8166e4f5a4f32955e4d0fb77a1bd713583e371b30ee27f3659d8  app/src/main/assets/geoip.dat' | sha256sum -c -
           echo '269f7740e328b592376ea99f2adb12f83d5bc17b024e584c8a7b3706ba5c789d  app/src/main/assets/geosite.dat' | sha256sum -c -
-      - name: Compile APK (no emulator tests)
+      - name: Restore verified native build cache
+        id: libbox-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            app/libs/libbox-minimal.aar
+            app/build/generated/nativeAssets/native-provenance.json
+          key: libbox-minimal-linux-v1-${{ hashFiles('scripts/build_libbox_minimal.sh', 'scripts/isolate_libbox_aar.py', 'scripts/patch_sing_android_386.py') }}
+
+      - name: Build pinned minimal libbox and verify provenance
+        run: bash scripts/build_libbox_minimal.sh
+
+      - name: Save completed native build
+        if: steps.libbox-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            app/libs/libbox-minimal.aar
+            app/build/generated/nativeAssets/native-provenance.json
+          key: libbox-minimal-linux-v1-${{ hashFiles('scripts/build_libbox_minimal.sh', 'scripts/isolate_libbox_aar.py', 'scripts/patch_sing_android_386.py') }}
+
+      - name: Verify release notes and OTA metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(awk -F '"' '/versionName =/ { print $2; exit }' app/build.gradle.kts)
+          test -n "$VERSION"
+          grep -Fxq "# PHANTOM VPN $VERSION" RELEASE_NOTES.md
+          python3 -m unittest discover -s scripts -p 'test_apk_delta.py' -v
+          python3 -m unittest discover -s scripts -p 'test_ci_prepare_ota_proof.py' -v
+          python3 -m unittest discover -s scripts -p 'test_release_ota_metadata.py' -v
+      - name: Build and test single universal APK
         shell: bash
         run: |
           set -euo pipefail
           chmod +x gradlew
-          ./gradlew --no-daemon --max-workers=1 :app:assembleRelease
+          ./gradlew --no-daemon --max-workers=1 --stacktrace \
+            :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin :app:lintRelease :app:assembleRelease
           test -s app/build/outputs/apk/release/app-release-unsigned.apk
+          python3 scripts/audit_universal_apk.py app/build/outputs/apk/release/app-release-unsigned.apk
       - name: Upload unsigned APK to isolated signing job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -181,6 +214,11 @@ jobs:
             .path == ".github/workflows/quick-apk.yml" and
             .event == "workflow_dispatch" and .head_branch == "main" and
             .status == "completed" and .conclusion == "success"' >/dev/null
+          # A successful signer alone is not proof of tests on the original binary.
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE_RUN/jobs?per_page=100" | jq -e '
+            any(.jobs[]; .name == "Build unsigned universal APK" and .conclusion == "success" and
+              any(.steps[]; .name == "Verify release notes and OTA metadata" and .conclusion == "success") and
+              any(.steps[]; .name == "Build and test single universal APK" and .conclusion == "success"))' >/dev/null
       - name: Fetch candidate without executing its source
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
