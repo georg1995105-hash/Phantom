@@ -31,6 +31,24 @@ on:
         options:
           - stable
           - beta
+  # The reserve entry point delegates to this exact publication pipeline.
+  workflow_call:
+    inputs:
+      source_sha:
+        type: string
+        required: true
+      candidate_run_id:
+        type: string
+        required: true
+      candidate_apk_sha256:
+        type: string
+        required: true
+      publish_release:
+        type: boolean
+        required: true
+      release_channel:
+        type: string
+        required: true
 
 # The source build never gets production signing secrets or write permissions.
 permissions:
@@ -108,9 +126,16 @@ jobs:
           VERSION=$(awk -F '"' '/versionName =/ { print $2; exit }' app/build.gradle.kts)
           test -n "$VERSION"
           grep -Fxq "# PHANTOM VPN $VERSION" RELEASE_NOTES.md
-          python3 -m unittest discover -s scripts -p 'test_apk_delta.py' -v
-          python3 -m unittest discover -s scripts -p 'test_ci_prepare_ota_proof.py' -v
-          python3 -m unittest discover -s scripts -p 'test_release_ota_metadata.py' -v
+          python3 - <<'PYTEST'
+          import unittest
+
+          for pattern in ('test_apk_delta.py', 'test_ci_prepare_ota_proof.py', 'test_release_ota_metadata.py'):
+              suite = unittest.defaultTestLoader.discover('scripts', pattern=pattern)
+              if not suite.countTestCases():
+                  raise SystemExit(f'No required tests discovered: {pattern}')
+              if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
+                  raise SystemExit(f'Required tests failed: {pattern}')
+          PYTEST
       - name: Build and test single universal APK
         shell: bash
         run: |
@@ -119,6 +144,15 @@ jobs:
           ./gradlew --no-daemon --max-workers=1 --stacktrace \
             :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin :app:lintRelease :app:assembleRelease
           test -s app/build/outputs/apk/release/app-release-unsigned.apk
+          python3 - <<'PYTEST'
+          from pathlib import Path
+          from xml.etree import ElementTree
+          reports = Path('app/build/test-results/testDebugUnitTest').glob('TEST-*.xml')
+          count = sum(int(ElementTree.parse(report).getroot().get('tests', '0')) for report in reports)
+          if count <= 0:
+              raise SystemExit('JVM unit test reports contain no tests')
+          print(f'JVM unit tests: {count}')
+          PYTEST
           python3 scripts/audit_universal_apk.py app/build/outputs/apk/release/app-release-unsigned.apk
       - name: Upload unsigned APK to isolated signing job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
