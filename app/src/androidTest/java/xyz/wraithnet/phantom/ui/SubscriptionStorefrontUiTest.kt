@@ -61,9 +61,9 @@ class SubscriptionStorefrontUiTest {
         compose.onNodeWithContentDescription("Назад").performClick()
         compose.onNodeWithText("Продлить подписку").performScrollTo().performClick()
         compose.onNodeWithText("В магазине нет тарифа для продления этой подписки.").assertExists()
-        compose.onNodeWithText("Продлить подписку").assertDoesNotExist()
+        compose.onNodeWithText("Продлить подписку").performScrollTo().performClick()
         compose.onNodeWithContentDescription("Управление подключёнными устройствами").assertExists()
-        compose.runOnIdle { assertEquals(listOf("devices", "renew"), actions) }
+        compose.runOnIdle { assertEquals(listOf("devices", "renew", "renew"), actions) }
     }
 
     @Test fun otherProvidersShowMetadataWithoutPhantomAccountActions() {

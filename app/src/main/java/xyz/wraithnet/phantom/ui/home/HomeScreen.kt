@@ -317,6 +317,7 @@ fun HomeScreen(
     }
     fun openPurchase(subscriptionId: String? = null, restore: Boolean = false) {
         managingDevicesFor = null
+        subscriptions.firstOrNull { it.id == subscriptionId }?.let { renewalRestrictions.remove(it.source) }
         renewPurchaseId = subscriptionId
         restorePurchase = restore
         showPurchase = true
@@ -1676,7 +1677,7 @@ fun HomeScreen(
                             else -> "Конфигурация скопирована"
                         })
                     }
-                    if (SubscriptionDevicesApi.supports(sub.source) && sub.source !in renewalRestrictions) {
+                    if (SubscriptionDevicesApi.supports(sub.source)) {
                         funActionRow("Продлить подписку", Icons.Default.ShoppingCart) {
                             activeSubMenu = null
                             openPurchase(sub.id)
