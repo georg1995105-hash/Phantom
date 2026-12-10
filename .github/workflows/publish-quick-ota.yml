@@ -1,10 +1,10 @@
-name: Publish quick signed APK OTA
+name: Publish quick signed APK OTA (reserve entry point)
 
 on:
   workflow_dispatch:
     inputs:
       quick_run_id:
-        description: 'Successful Quick signed APK workflow run ID'
+        description: 'Original successful Quick signing run with baseline tests'
         required: true
         type: string
       source_sha:
@@ -12,7 +12,11 @@ on:
         required: true
         type: string
       release_tag:
-        description: 'Stable release tag, e.g. v0.3.17'
+        description: 'Stable release tag, e.g. v0.3.61'
+        required: true
+        type: string
+      candidate_apk_sha256:
+        description: 'Exact SHA-256 of the signed APK recorded by acceptance'
         required: true
         type: string
 
@@ -20,134 +24,40 @@ permissions:
   contents: write
   actions: read
 
-concurrency:
-  group: quick-ota-${{ inputs.release_tag }}
-  cancel-in-progress: false
-
 jobs:
-  publish:
+  validate:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
-      - name: Confirm release and source are intentional
+      - name: Confirm main and requested source version
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           QUICK_RUN_ID: ${{ inputs.quick_run_id }}
           SOURCE_SHA: ${{ inputs.source_sha }}
           RELEASE_TAG: ${{ inputs.release_tag }}
+          EXPECTED_APK_SHA256: ${{ inputs.candidate_apk_sha256 }}
         run: |
           set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
           [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
           [[ "$QUICK_RUN_ID" =~ ^[0-9]+$ ]]
+          [[ "$EXPECTED_APK_SHA256" =~ ^[a-f0-9]{64}$ ]]
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          upstream=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QUICK_RUN_ID")
-          printf '%s' "$upstream" | jq -e '
-            (.name == "Quick signed universal APK" or .name == "Quick signed APK") and
-            .event == "workflow_dispatch" and
-            .status == "completed" and
-            .conclusion == "success" and
-            .head_branch == "main"
-          ' >/dev/null
-          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "::error::Release already exists for $RELEASE_TAG"
-            exit 1
-          fi
-          echo "Upstream signed artifact and destination tag verified."
-      - name: Download signed installer from successful fast build
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          run-id: ${{ inputs.quick_run_id }}
-          github-token: ${{ github.token }}
-          repository: ${{ github.repository }}
-          name: phantom-quick-official-signed
-          path: release-assets
-      - name: Verify official Android APK signature, package and version
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          # Source manifests are mandatory in new quick builds. Allow an
-          # earlier signed run without one only after matching its signed APK
-          # versionCode/versionName against the requested Git source below.
-          if [[ -f release-assets/source-commit.txt ]]; then
-            test "$(cat release-assets/source-commit.txt)" = "$SOURCE_SHA"
-          else
-            echo "::warning::Older signed artifact: checking source Gradle version instead"
-          fi
-          apk=release-assets/Phantom.apk
-          test -s "$apk"
-          target=release-assets/phantom-universal-release.apk
-          mv "$apk" "$target"
-          version="${RELEASE_TAG#v}"
-          sdkmanager=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)
-          test -n "$sdkmanager"
-          "$sdkmanager" --install "build-tools;35.0.0"
-          tools="$ANDROID_HOME/build-tools/35.0.0"
-          "$tools/apksigner" verify --print-certs "$target" | grep -Fx \
-            'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
-          "$tools/zipalign" -c -P 16 4 "$target"
-          "$tools/aapt" dump badging "$target" | grep -F "package: name='xyz.wraithnet.phantom'"
-          "$tools/aapt" dump badging "$target" | grep -F "versionName='$version'"
-          # A signed APK with an unchanged or lower versionCode cannot install
-          # over the existing official Phantom, even with the same key.
-          current_code=$("$tools/aapt" dump badging "$target" |
-            sed -n "s/.*versionCode='\\([0-9]*\\)'.*/\\1/p" | head -1)
-          [[ "$current_code" =~ ^[0-9]+$ ]]
           gh api "repos/$GITHUB_REPOSITORY/contents/app/build.gradle.kts?ref=$SOURCE_SHA" \
             --jq .content | base64 -d > "$RUNNER_TEMP/source-gradle.kts"
-          source_code=$(awk '/^[[:space:]]*versionCode =/ { print $3; exit }' "$RUNNER_TEMP/source-gradle.kts")
-          source_version=$(awk -F '"' '/^[[:space:]]*versionName =/ { print $2; exit }' "$RUNNER_TEMP/source-gradle.kts")
-          test "$current_code" = "$source_code"
-          test "$version" = "$source_version"
-          previous_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
-          if [[ -n "$previous_tag" && "$previous_tag" != "$RELEASE_TAG" ]]; then
-            gh api "repos/$GITHUB_REPOSITORY/contents/app/build.gradle.kts?ref=$previous_tag" \
-              --jq .content | base64 -d > "$RUNNER_TEMP/previous-gradle.kts"
-            previous_code=$(awk '/^[[:space:]]*versionCode =/ { print $3; exit }' "$RUNNER_TEMP/previous-gradle.kts")
-            [[ "$previous_code" =~ ^[0-9]+$ ]]
-            if (( current_code <= previous_code )); then
-              echo "::error::OTA versionCode $current_code must exceed previous $previous_code"
-              exit 1
-            fi
-          fi
-          test "$(stat -c '%s' "$target")" -lt 262144000
-          sha256sum "$target"
-      - name: Publish official stable OTA release from verified signed APK
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          set -euo pipefail
-          # Release notes come from the exact source commit that was signed,
-          # not from a hardcoded previous version or from the default branch.
-          gh api "repos/$GITHUB_REPOSITORY/contents/RELEASE_NOTES.md?ref=$SOURCE_SHA" \
-            --jq .content | base64 -d > "$RUNNER_TEMP/notes.md"
-          grep -Fxq "# PHANTOM VPN ${RELEASE_TAG#v}" "$RUNNER_TEMP/notes.md"
-          printf '\\nБыстрая официальная сборка для проверки владельцем. Полные Android/TV-тесты проверяются отдельно.\\n' >> "$RUNNER_TEMP/notes.md"
-          gh release create "$RELEASE_TAG" \
-            "release-assets/phantom-universal-release.apk" \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$SOURCE_SHA" \
-            --title "PHANTOM VPN $RELEASE_TAG" \
-            --notes-file "$RUNNER_TEMP/notes.md" \
-            --latest
-      - name: Verify API metadata used by Phantom OTA
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" | jq -e '
-            .draft == false and .prerelease == false and
-            ([.assets[] | select(.name == "phantom-universal-release.apk"
-             and .state == "uploaded"
-             and (.size > 1025)
-             and (.size < 262144000)
-             and (.digest | startswith("sha256:")))] | length) == 1
-          '
+          version=$(awk -F '"' '/^[[:space:]]*versionName =/ {print $2; exit}' "$RUNNER_TEMP/source-gradle.kts")
+          test "$RELEASE_TAG" = "v$version"
+  publish:
+    needs: validate
+    # Preserve the reserve UI without a second publisher or signing key access.
+    # The canonical pipeline rechecks the original run, source, signature,
+    # accepted digest, ABI, channel version ceiling, tag and published assets.
+    uses: ./.github/workflows/quick-apk.yml
+    with:
+      source_sha: ${{ inputs.source_sha }}
+      candidate_run_id: ${{ inputs.quick_run_id }}
+      candidate_apk_sha256: ${{ inputs.candidate_apk_sha256 }}
+      publish_release: true
+      release_channel: stable

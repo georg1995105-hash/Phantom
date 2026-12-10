@@ -1,16 +1,6 @@
 name: Graphify local code graph
 on:
-  pull_request:
-    paths:
-      - 'app/**'
-      - 'scripts/**'
-      - '.github/workflows/graphify-code.yml'
-  push:
-    branches: [main]
-    paths:
-      - 'app/**'
-      - 'scripts/**'
-      - '.github/workflows/graphify-code.yml'
+  # Optional index: generate only when code navigation needs it, not for every PR/push.
   workflow_dispatch:
 
 permissions:
