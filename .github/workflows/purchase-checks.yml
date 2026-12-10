@@ -147,7 +147,7 @@ jobs:
             purchase=xyz.wraithnet.phantom.ui.NativePurchaseUiTest#purchaseEntryOpensBothCardsWithTheirTermsAlreadyVisible;
             sberpay=xyz.wraithnet.phantom.ui.NativePurchaseUiTest#sberPayRedirectRoutesOnlyTheBankDeepLink;
             bank_browser=xyz.wraithnet.phantom.ui.NativePurchaseUiTest#bankBrowserUsesSameSavedInvoiceAndRechecksWhenClosed;
-            renewal=xyz.wraithnet.phantom.ui.NativePurchaseUiTest#importedSubscriptionRenewsItsOriginalOwner;
+            renewal=xyz.wraithnet.phantom.ui.NativePurchaseUiTest#importedSubscriptionRenewsItsOriginalOwner,xyz.wraithnet.phantom.ui.NativePurchaseUiTest#manuallyIssuedSubscriptionUsesOnlyEligiblePlansAndKeepsItsAccess,xyz.wraithnet.phantom.ui.NativePurchaseUiTest#recoveredShopCardRenewsWithItsCanonicalAccess,xyz.wraithnet.phantom.data.NativeCheckoutPersistenceTest#renewalNegotiatesLegacyAndBindsConfirmedPlanToOriginalAccess;
             dismiss=xyz.wraithnet.phantom.ui.NativePurchaseUiTest#dismissingAnUnpaidInvoiceRequiresConfirmation;
             addressed_ui="";
             if [ "${{ contains(github.event.pull_request.labels.*.name, 'native-focus-ci') }}" = true ]; then

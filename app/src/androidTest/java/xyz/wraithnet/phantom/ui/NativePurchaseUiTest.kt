@@ -25,6 +25,7 @@ import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -43,10 +44,13 @@ class NativePurchaseUiTest {
         var dismissals = 0
         var grantedSource: String? = null
         var recovered = false
+        var expectedAccess = "owned"
         var expectRenewal = false
+        var expectedPlanChange: Boolean? = null
         var expectedPlan = 27
         var expectedAmount = "349.00"
         var renewalError: String? = null
+        val renewalResult = JSONObject().put("access_id", "owned").put("plan_id", 27)
         var draft: JSONObject? = null
         var checkoutUrl: String? = null
         var syncs = 0
@@ -59,17 +63,19 @@ class NativePurchaseUiTest {
         override suspend fun renewal(source: String): JSONObject {
             grantedSource = source
             renewalError?.let { throw RenewalUnavailable(it) }
-            return JSONObject().put("access_id", "owned").put("plan_id", 27)
+            return renewalResult
         }
         override suspend fun recover(code: String): JSONObject {
             assertEquals("a".repeat(64),code); recovered = true
             return JSONObject().put("access_id","recovered")
         }
-        override suspend fun checkout(plan: JSONObject,duration: JSONObject,aid: String?,renew: Boolean): JSONObject {
+        override suspend fun checkout(plan: JSONObject, duration: JSONObject, aid: String?, renew: Boolean,
+            confirmPlanChange: Boolean?): JSONObject {
+            assertEquals(expectedPlanChange, confirmPlanChange)
             assertEquals(expectedPlan, plan.getInt("id"))
             assertEquals(expectedAmount, duration.getString("amount"))
             assertEquals(expectRenewal,renew)
-            if (expectRenewal) assertEquals("owned",aid) else assertNull(aid)
+            if (expectRenewal) assertEquals(expectedAccess,aid) else assertNull(aid)
             purchases++
             draft = JSONObject().put("mode", if (renew) "renew" else "new")
                 .put("days", duration.getInt("days")).put("amount", duration.getString("amount"))
@@ -249,6 +255,59 @@ class NativePurchaseUiTest {
         compose.onNode(isToggleable()).performScrollTo().performClick()
         compose.onNodeWithText("Оплатить · 349 ₽").performScrollTo().assertIsEnabled().performClick()
         compose.waitUntil(5000) { eligible.purchases == 1 }
+    }
+
+    @Test fun manuallyIssuedSubscriptionUsesOnlyEligiblePlansAndKeepsItsAccess() {
+        val store = Store().apply {
+            expectRenewal = true
+            expectedPlan = 16
+            expectedAmount = "650.00"
+            catalog.getJSONArray("plans").put(JSONObject(
+                """{"id":16,"name":"Семейный","devices":6,"traffic_gb":1500,"durations":[{"days":30,"amount":"250.00"},{"days":90,"amount":"650.00"}]}"""
+            ))
+            expectedPlanChange = true
+            renewalResult.put("eligible_plan_ids", JSONArray()).put("requires_plan_confirmation", true)
+        }
+        val source = "https://sub2.wraithnet.xyz/abcdefgh12345678"
+        compose.setContent { MaterialTheme { NativePurchaseScreen({}, store, renewSource = source) } }
+        compose.awaitVisible(hasText("Сейчас для этой подписки нет доступных тарифов продления."))
+        compose.onNodeWithText("Проверочный тариф").assertDoesNotExist()
+        compose.onNodeWithText("Купить новую").assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(0, store.purchases)
+            store.renewalResult.put("eligible_plan_ids", JSONArray().put(16))
+        }
+        compose.awaitVisible(hasText("Повторить") and isEnabled()).performScrollTo().performClick()
+        compose.awaitVisible(hasText("30 дней · 250 ₽") and isEnabled()).assertExists()
+        compose.onNodeWithText("Проверочный тариф").assertDoesNotExist()
+        compose.onNodeWithText("90 дней · 650 ₽").performScrollTo().performClick()
+        compose.onNodeWithText("После оплаты начнут действовать условия выбранного тарифа. Ссылка и оставшиеся дни сохранятся.").assertExists()
+        compose.onNodeWithText("Оплатить · 650 ₽").assertIsNotEnabled()
+        compose.onNode(isToggleable()).performScrollTo().performClick()
+        compose.onNodeWithText("Оплатить · 650 ₽").performScrollTo().performClick()
+        compose.waitUntil(5000) { store.purchases == 1 }
+        compose.runOnIdle {
+            assertEquals(source, store.grantedSource)
+            assertEquals(90, store.draft?.getInt("days"))
+        }
+    }
+
+    @Test fun recoveredShopCardRenewsWithItsCanonicalAccess() {
+        val store = Store().apply {
+            expectRenewal = true
+            expectedAccess = "canonical-shop-access"
+            renewalResult.put("access_id", "different-native-alias")
+            catalog.getJSONArray("cards").put(JSONObject().put("access_id", expectedAccess)
+                .put("subscription", JSONObject().put("plan_id", 27).put("expire_at", "2030-01-01")
+                    .put("url", "https://sub2.wraithnet.xyz/abcdefgh12345678")))
+        }
+        compose.setContent { MaterialTheme { NativePurchaseScreen({}, store, startRecovery = true) } }
+        compose.awaitVisible(hasText("Продлить · до 2030-01-01") and isEnabled()).performScrollTo().performClick()
+        compose.awaitVisible(hasText("45 дней · 349 ₽") and isEnabled()).performScrollTo().performClick()
+        compose.onNode(isToggleable()).performScrollTo().performClick()
+        compose.onNodeWithText("Оплатить · 349 ₽").performScrollTo().performClick()
+        compose.waitUntil(5000) { store.purchases == 1 }
+        compose.runOnIdle { assertNull(store.grantedSource) }
     }
 
     @Test fun guestRecoveryIsAnIndependentAction() {

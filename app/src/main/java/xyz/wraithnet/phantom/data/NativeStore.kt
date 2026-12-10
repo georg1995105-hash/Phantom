@@ -24,7 +24,8 @@ internal interface PurchaseClient {
     suspend fun sync(): JSONObject
     suspend fun renewal(source: String): JSONObject
     suspend fun recover(code: String): JSONObject
-    suspend fun checkout(plan: JSONObject, duration: JSONObject, aid: String?, renew: Boolean): JSONObject
+    suspend fun checkout(plan: JSONObject, duration: JSONObject, aid: String?, renew: Boolean,
+        confirmPlanChange: Boolean? = null): JSONObject
     suspend fun resumeCheckout(): JSONObject?
     suspend fun dismissCheckout(requestId: String)
     fun pending(): JSONObject?
@@ -33,6 +34,7 @@ internal interface PurchaseClient {
 
 internal class PurchaseOfferChanged(message: String) : IOException(message)
 internal class RenewalUnavailable(message: String) : IOException(message)
+private class UnsupportedRenewalVersion : IOException()
 
 internal class NativeStore(context: Context,
     configureHttp: OkHttpClient.Builder.() -> Unit = {},
@@ -42,6 +44,7 @@ internal class NativeStore(context: Context,
     private var csrf = ""
     private var lastRecoverySession = ""
     companion object {
+        private const val RENEWAL_VERSION = 2
         private const val BASE = "https://go.veor.pro/guest/api"
         private val operation = Mutex()
         private val syncing = Mutex()
@@ -85,6 +88,8 @@ internal class NativeStore(context: Context,
                 // Only this explicit server verdict is guaranteed to precede invoice dispatch.
                 if (result?.optString("reason") == "QUOTE_CHANGED")
                     throw PurchaseOfferChanged("Тариф изменился. Выберите актуальные условия и повторите оплату.")
+                if (path == "/native/renewal" && response.code == 422 && body?.has("renewal_version") == true)
+                    throw UnsupportedRenewalVersion()
                 val detail = result?.optString("detail")?.takeIf { it.isNotBlank() }?.take(240)
                 if (path == "/native/renewal" && response.code == 409) {
                     when (detail) {
@@ -149,7 +154,14 @@ internal class NativeStore(context: Context,
                     codes.put(fingerprint,value); root.put("renewal_codes",codes)
                 }
             } }
-        val result = request("/native/renewal", JSONObject().put("recovery_code",code), bearer)
+        val payload = JSONObject().put("recovery_code", code).put("renewal_version", RENEWAL_VERSION)
+        val result = try {
+            request("/native/renewal", payload, bearer)
+        } catch (_: UnsupportedRenewalVersion) {
+            // Older shops reject extra fields before processing the request.
+            payload.remove("renewal_version")
+            request("/native/renewal", payload, bearer)
+        }
         if (result.optBoolean("recovery_code_accepted")) saveRecovery(result.getString("access_id"),code)
         result
     } }
@@ -163,7 +175,7 @@ internal class NativeStore(context: Context,
     } }
     /** Persist the immutable UUID/body before the first request, including uncertain outcomes. */
     override suspend fun checkout(
-        plan: JSONObject, duration: JSONObject, aid: String?, renew: Boolean,
+        plan: JSONObject, duration: JSONObject, aid: String?, renew: Boolean, confirmPlanChange: Boolean?,
     ): JSONObject = withContext(Dispatchers.IO) { operation.withLock {
         if (pending() != null) throw IOException("Сначала завершите сохранённый счёт.")
         require(!renew || aid != null) { "Не удалось определить подписку для продления." }
@@ -185,6 +197,10 @@ internal class NativeStore(context: Context,
             .put("recovery_code", if (aid == null) PurchaseVault.newCode() else "")
             .put("accepted_terms", true).put("native_app", true)
         if (aid != null) draft.put("access_id", aid)
+        if (renew && confirmPlanChange != null) {
+            draft.put("renewal_version", RENEWAL_VERSION)
+            if (confirmPlanChange) draft.put("confirmed_plan_change", true)
+        }
         updateVault { it.put("draft", draft) }
         submitCheckout(draft)
     } }
@@ -241,6 +257,9 @@ internal class NativeStore(context: Context,
         try {
             val prepared = request("/prepare", draft)
             val access = prepared.getString("access_id")
+            check(draft.optString("mode") != "renew" || access == draft.getString("access_id")) {
+                "Сервер вернул другую подписку. Оплата остановлена."
+            }
             draft.optString("recovery_code").takeIf { it.isNotBlank() }?.let { saveRecovery(access, it) }
             val iid = prepared.getString("intent_id")
             updateVault { it.put("pending_intent", iid) }

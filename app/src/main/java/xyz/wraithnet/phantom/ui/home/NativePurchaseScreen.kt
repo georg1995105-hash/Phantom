@@ -60,6 +60,9 @@ internal fun SubscriptionOverview(
     }
 }
 
+// A null confirmation flag denotes the legacy single-plan response.
+private data class RenewalOffer(val planIds: Set<Int>, val requiresPlanConfirmation: Boolean?)
+
 @Composable
 internal fun NativePurchaseScreen(
     back: () -> Unit,
@@ -87,7 +90,9 @@ internal fun NativePurchaseScreen(
     var selectedPlan by rememberSaveable { mutableIntStateOf(0) }
     var selectedDays by rememberSaveable { mutableIntStateOf(0) }
     var access by rememberSaveable { mutableStateOf<String?>(null) }
-    var renewalPlan by remember(renewSource) { mutableStateOf<Int?>(null) }
+    val cards = catalog?.optJSONArray("cards")?.objects().orEmpty()
+    val chosenCard = cards.firstOrNull { it.optString("access_id") == access }
+    var renewalOffer by remember(renewSource) { mutableStateOf<RenewalOffer?>(null) }
     var pending by remember { mutableStateOf<JSONObject?>(null) }
     val recoveryCodes = remember(client) { mutableStateMapOf<String, String>() }
     var polling by remember { mutableStateOf(false) }
@@ -150,13 +155,21 @@ internal fun NativePurchaseScreen(
     suspend fun loadOffers() {
         if (readPending() != null) {
             refresh()
-            if (pending != null || renewSource == null || renewalPlan != null) return
+            if (pending != null || renewSource == null || renewalOffer != null) return
         }
-        if (renewSource != null && renewalPlan == null) {
+        if (renewSource != null && renewalOffer == null) {
             val result = client.renewal(renewSource)
-            access = result.getString("access_id")
-            renewalPlan = result.getInt("plan_id")
-            selectedPlan = result.getInt("plan_id")
+            val id = result.getString("access_id")
+            check(!result.isNull("access_id") && id.isNotBlank() && (access == null || access == id)) {
+                "Не удалось подтвердить выбранную подписку для продления."
+            }
+            val offer = if (result.has("eligible_plan_ids")) {
+                val list = result.getJSONArray("eligible_plan_ids")
+                RenewalOffer((0 until list.length()).map { list.getInt(it) }.toSet(),
+                    result.getBoolean("requires_plan_confirmation"))
+            } else RenewalOffer(setOf(result.getInt("plan_id")), null)
+            access = id
+            renewalOffer = offer
         }
         refresh()
     }
@@ -168,18 +181,19 @@ internal fun NativePurchaseScreen(
             catch (cancel: CancellationException) { throw cancel }
             catch (e: Exception) {
                 failure = e.message ?: "Не удалось выполнить действие. Повторите проверку."
-                if (e is RenewalUnavailable && onRenewalUnavailable != null) {
+                if (e is RenewalUnavailable && renewSource != null && onRenewalUnavailable != null) {
                     onRenewalUnavailable(e.message.orEmpty())
                 } else if (e is PurchaseOfferChanged) {
                     payment = null; paymentUrl = null
-                    if (renewSource != null) {
-                        renewalPlan = null
-                        access = null
-                    }
+                    renewalOffer = null
+                    selectedDays = 0
                     accepted = false
                     try { loadOffers() }
                     catch (cancel: CancellationException) { throw cancel }
-                    catch (unavailable: RenewalUnavailable) { onRenewalUnavailable?.invoke(unavailable.message.orEmpty()) }
+                    catch (unavailable: RenewalUnavailable) {
+                        failure = unavailable.message
+                        if (renewSource != null) onRenewalUnavailable?.invoke(unavailable.message.orEmpty())
+                    }
                     catch (_: Exception) { /* Keep the quote error and retry with the next refresh. */ }
                 }
             }
@@ -213,7 +227,7 @@ internal fun NativePurchaseScreen(
         refresh()
         if (tv && paymentUrl == null && pending != null) paymentUrl = url
     }
-    LaunchedEffect(refreshVersion, checking, uiVisible) {
+    LaunchedEffect(renewSource, refreshVersion, checking, uiVisible) {
         if (!uiVisible) return@LaunchedEffect
         snapshotFlow { busy }.first { !it }
         action { loadOffers() }
@@ -230,7 +244,7 @@ internal fun NativePurchaseScreen(
             scope.launch {
                 try {
                     refresh()
-                    if (pending == null && renewSource != null && renewalPlan == null) action { loadOffers() }
+                    if (pending == null && renewSource != null && renewalOffer == null) action { loadOffers() }
                 } catch (cancel: CancellationException) { throw cancel }
                 catch (e: Exception) { failure = e.message ?: "Подтверждение задерживается. Повторите проверку." }
                 finally { polling = false }
@@ -259,12 +273,16 @@ internal fun NativePurchaseScreen(
         }
     }
     BackHandler(onBack = leave)
-    val cards = catalog?.optJSONArray("cards")?.objects().orEmpty()
-    val chosenCard = cards.firstOrNull { it.optString("access_id") == access }
     val renewing = renewSource != null || access != null
     val plans = catalog?.optJSONArray("plans")?.objects().orEmpty().filter {
-        !renewing || it.getInt("id") == (renewalPlan ?: chosenCard?.optJSONObject("subscription")?.optInt("plan_id"))
+        val id = it.getInt("id")
+        when {
+            renewSource != null -> id in renewalOffer?.planIds.orEmpty()
+            renewing -> id == chosenCard?.optJSONObject("subscription")?.optInt("plan_id")
+            else -> true
+        }
     }
+    val noRenewalOffers = renewSource != null && renewalOffer != null && catalog != null && plans.isEmpty()
     val plan = plans.firstOrNull { it.getInt("id") == selectedPlan }
     val duration = plan?.getJSONArray("durations")?.objects()?.firstOrNull { it.getInt("days") == selectedDays }
     val scroll = rememberScrollState()
@@ -371,6 +389,7 @@ internal fun NativePurchaseScreen(
                         TextButton(onClick = { displayedCode = recoveryCodes[access].orEmpty() },
                             modifier = Modifier.tvFocusRing()) { Text("Код восстановления") }
                     }
+                    if (noRenewalOffers) Text("Сейчас для этой подписки нет доступных тарифов продления.")
                     if (duration == null && plans.isNotEmpty()) {
                         val canPurchase = !busy && catalog?.optBoolean("sales_enabled") == true &&
                             catalog?.optBoolean("payment_available") == true
@@ -400,6 +419,9 @@ internal fun NativePurchaseScreen(
                         Text(plan.getString("name"), style = MaterialTheme.typography.titleLarge)
                         Text("${dayLabel(duration.getInt("days"))} · ${priceLabel(duration.getString("amount"))}",
                             style = MaterialTheme.typography.titleMedium)
+                        if (renewalOffer?.requiresPlanConfirmation == true) {
+                            Text("После оплаты начнут действовать условия выбранного тарифа. Ссылка и оставшиеся дни сохранятся.")
+                        }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(accepted, { accepted = it }, modifier = Modifier.tvFocusRing())
                             Text("Принимаю условия оферты и обработки персональных данных", style = MaterialTheme.typography.bodySmall)
@@ -411,7 +433,10 @@ internal fun NativePurchaseScreen(
                         Button(enabled = !busy && accepted && (!renewing || access != null) &&
                             catalog?.optBoolean("sales_enabled") == true && catalog?.optBoolean("payment_available") == true,
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).tvFocusRing(), onClick = {
-                                action { showPayment(client.checkout(plan, duration, if (renewing) access else null, renewing)) }
+                                action {
+                                    showPayment(client.checkout(plan, duration, access, renewing,
+                                        confirmPlanChange = renewalOffer?.requiresPlanConfirmation))
+                                }
                             }) { Text("Оплатить · ${priceLabel(duration.getString("amount"))}") }
                     }
                 }
@@ -431,8 +456,11 @@ internal fun NativePurchaseScreen(
                     !it.optBoolean("sales_enabled") || !it.optBoolean("payment_available")
                 } == true
                 if (salesUnavailable && pending == null) Text("Новые счета временно недоступны.")
-                if (failure != null || pending != null || importPending || salesUnavailable) {
-                    TextButton(enabled = !busy, onClick = { action { loadOffers() } }, modifier = Modifier.tvFocusRing()) {
+                if (failure != null || pending != null || importPending || salesUnavailable || noRenewalOffers) {
+                    TextButton(enabled = !busy, onClick = { action {
+                        if (noRenewalOffers) renewalOffer = null
+                        loadOffers()
+                    } }, modifier = Modifier.tvFocusRing()) {
                         Text(if (pending != null) "Проверить оплату" else "Повторить")
                     }
                 }

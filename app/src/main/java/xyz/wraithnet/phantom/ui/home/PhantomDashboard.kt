@@ -1273,7 +1273,8 @@ internal fun SubscriptionAccessCard(
                     openDevices?.let { DeviceManagementEntry(onClick = it) }
                     if (renewalUnavailable != null) {
                         Caption(renewalUnavailable)
-                    } else openRenewal?.let {
+                    }
+                    openRenewal?.let {
                         OutlinedButton(
                             onClick = it,
                             modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp).tvFocusRing(),
