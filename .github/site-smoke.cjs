@@ -6,7 +6,8 @@ const {chromium} = require('playwright');
 
 const root = path.resolve(__dirname, '../direct-site');
 const apk = 'https://phantom.veor.pro/download/phantom-universal-release.apk';
-const fixture = {tag_name:'v9.8.7',version:'9.8.7',size:123456789,sha256:'a'.repeat(64),channel:'stable'};
+const catalog = {"schema":1,"features":[{"id":"subscriptions","title":"Подписки и ключи","description":"Добавляйте несколько подписок, импортируйте ссылки и ключи из буфера или по QR-коду. Обновляйте список серверов."},{"id":"servers","title":"Выбор сервера","description":"Проверяйте задержку, сохраняйте серверы в избранном и закрепляйте нужные подписки."},{"id":"traffic","title":"Управление трафиком","description":"Выбирайте приложения для туннелирования, настройте DNS и доступ к локальной сети."},{"id":"interface","title":"Удобный интерфейс","description":"Android 8.0+, телефоны, планшеты и TV. Темы, управление пультом и плитка быстрого доступа Android."},{"id":"backup","title":"Резервные копии","description":"Сохраняйте и восстанавливайте подписки и настройки приложения."},{"id":"ota","title":"Обновления OTA","description":"Обновление из приложения с проверкой целостности и подписи. Дельта-патчи при наличии, иначе полный APK."}],"protocol_groups":[{"core":"Xray-core","protocols":[{"name":"VLESS","detail":"REALITY · XTLS Vision · XHTTP"},{"name":"VMess"},{"name":"Trojan"},{"name":"Shadowsocks"},{"name":"Hysteria2"}],"note":""},{"core":"sing-box","protocols":[{"name":"TUIC"},{"name":"AnyTLS"}],"note":"Для этих протоколов используется отдельное ядро sing-box."}],"devices":["Телефон","Планшет","Android TV"],"install_summary":"Одна универсальная сборка для Android 8.0 и новее: телефон, планшет и Android TV. Выбирать архитектуру процессора не нужно.","faq":[{"question":"Это приложение или VPN-подписка?","answer":"Phantom — приложение для управления подключениями. Вы можете добавить совместимую подписку своего провайдера или отдельный ключ. Доступ приобретается или предоставляется отдельно."},{"question":"Откуда загружается APK?","answer":"Кнопки на этой странице ведут на постоянную ссылку последней стабильной версии. Прямой APK автоматически синхронизируется с официальным GitHub Releases проекта Phantom."},{"question":"Нужно ли удалять прежнюю версию?","answer":"Официальные версии с той же подписью устанавливаются поверх существующей с сохранением данных. Встроенное OTA проверяет целостность APK, версию, имя пакета и подпись; при необходимости загружает полный APK."},{"question":"Есть ли версия для планшета и телевизора?","answer":"Один APK предназначен для телефона, планшета и Android TV. На телевизоре загрузите файл удобным вам способом и откройте его для установки."},{"question":"Можно продлить подписку Phantom в приложении?","answer":"Да, собственные подписки Phantom, в том числе добавленные вручную, можно продлевать в приложении.","store_link":true}]};
+const fixture = {tag_name:'v9.8.7',version:'9.8.7',size:123456789,sha256:'a'.repeat(64),channel:'stable',site_sha256:'b'.repeat(64),site:{schema:1,tag_name:'v9.8.7',source_sha:'c'.repeat(40),apk_sha256:'a'.repeat(64),catalog,notes:['Тестовое изменение текущего релиза']} };
 const protocols = ['VLESS','VMess','Trojan','Shadowsocks','Hysteria2','TUIC','AnyTLS'];
 const mime = {'.html':'text/html; charset=utf-8','.css':'text/css','.js':'text/javascript','.webp':'image/webp','.svg':'image/svg+xml'};
 
@@ -44,6 +45,7 @@ async function main() {
       assert.deepEqual(await page.locator('.protocol-list strong').allTextContents(),protocols);
       assert.equal(await page.locator('.feature-card').count(),6);
       assert.equal(await page.locator('.protocol-core').count(),2);
+      assert.equal(await page.locator('#release-notes li').innerText(),'Тестовое изменение текущего релиза');
       assert.equal(await page.locator('a[href="'+apk+'"]').count(),3);
       const layout=await page.evaluate(()=>({w:innerWidth,scroll:document.documentElement.scrollWidth,body:document.body.scrollWidth,anchors:[...document.querySelectorAll('a[href^="#"]')].every(a=>document.getElementById(a.hash.slice(1))),within:[...document.querySelectorAll('.feature-card,.protocol-core,.protocol-list li')].every(e=>e.scrollWidth<=e.clientWidth+1)}));
       assert.ok(layout.scroll<=width&&layout.body<=width&&layout.anchors&&layout.within,JSON.stringify(layout));
@@ -74,11 +76,55 @@ async function main() {
       console.log(width+'px: layout, protocol names, dynamic version/size, links, images, FAQ PASS');
       await page.close();
     }
+    // Different stable release content must replace the previous catalog, not accumulate it.
+    {
+      const page=await browser.newPage({viewport:{width:393,height:850}});
+      const next=structuredClone(fixture);
+      next.tag_name=next.site.tag_name='v9.8.8'; next.version='9.8.8';
+      next.site.catalog.features=[{id:'new-feature',title:'Новая функция <img src=x>',description:'Проверка текста'}];
+      next.site.catalog.protocol_groups=[{core:'Новое ядро',protocols:[{name:'NewProtocol'}],note:''}];
+      next.site.catalog.devices=['Тестовое устройство'];
+      next.site.catalog.install_summary='Новая совместимость';
+      next.site.catalog.faq=[{question:'Новый вопрос?',answer:'Новый ответ'}];
+      next.site.notes=['Новые изменения'];
+      await page.route('**/download/phantom-version.json',r=>r.fulfill({json:next}));
+      await page.goto(base+'/',{waitUntil:'networkidle'});
+      await page.waitForFunction(()=>document.querySelector('.protocol-list strong')?.textContent==='NewProtocol');
+      assert.deepEqual(await page.locator('.protocol-list strong').allTextContents(),['NewProtocol']);
+      assert.equal(await page.locator('.feature-card h3').innerText(),'Новая функция <img src=x>');
+      assert.equal(await page.locator('.feature-card img').count(),0);
+      assert.equal(await page.locator('#release-notes li').innerText(),'Новые изменения');
+      assert.equal(await page.locator('#release-devices').innerText(),'Тестовое устройство');
+      assert.equal(await page.locator('#release-install-summary').innerText(),'Новая совместимость');
+      assert.equal(await page.locator('.faq-list summary').innerText(),'Новый вопрос?');
+      assert.equal(await page.locator('a[href="'+apk+'"]').count(),3);
+      console.log('Different stable catalog: changed features/protocols/devices/FAQ/notes, safe literal text PASS');
+      await page.close();
+    }
+    for(const mode of ['legacy','wrong-tag','wrong-apk','invalid-catalog']){
+      const page=await browser.newPage({viewport:{width:393,height:850}});
+      const bad=structuredClone(fixture);
+      if(mode==='legacy')delete bad.site;
+      if(mode==='wrong-tag')bad.site.tag_name='v9.8.6';
+      if(mode==='wrong-apk')bad.site.apk_sha256='f'.repeat(64);
+      if(mode==='invalid-catalog')bad.site.catalog.protocol_groups=[];
+      await page.route('**/download/phantom-version.json',r=>r.fulfill({json:bad}));
+      await page.goto(base+'/',{waitUntil:'networkidle'});
+      await page.waitForFunction(()=>document.querySelector('[data-release]').textContent.includes('9.8.7'));
+      assert.equal(await page.locator('.protocol-list strong').count(),0);
+      assert.equal(await page.locator('.feature-card').count(),0);
+      assert.equal(await page.locator('#release-changes').isVisible(),false);
+      assert.equal(await page.locator('a[href="'+apk+'"]').count(),3);
+      console.log(mode+': valid APK identity, no stale claims PASS');
+      await page.close();
+    }
     for(const mode of ['503','bad-json','invalid-metadata']){
       const page=await browser.newPage({viewport:{width:393,height:850}});
       await page.route('**/download/phantom-version.json',r=>mode==='503'?r.fulfill({status:503,body:'not ready'}):mode==='bad-json'?r.fulfill({status:200,body:'broken'}):r.fulfill({json:{...fixture,channel:'beta'}}));
       await page.goto(base+'/',{waitUntil:'networkidle'});
       assert.deepEqual(await page.locator('[data-release]').allTextContents(),['Последняя стабильная версия','Официальная универсальная сборка']);
+      assert.equal(await page.locator('.feature-card').count(),0);
+      assert.equal(await page.locator('.protocol-list strong').count(),0);
       assert.equal(await page.locator('a[href="'+apk+'"]').count(),3);
       console.log('metadata '+mode+': neutral labels, stable APK URL PASS');
       await page.close();

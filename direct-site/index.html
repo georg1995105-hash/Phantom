@@ -5,15 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#0b111a">
-  <meta name="description" content="Phantom — VPN-клиент для Android, планшетов и Android TV. Xray-core и sing-box, семь протоколов, подписки, ключи и официальный APK.">
+  <meta name="description" content="Phantom — VPN-клиент для Android, планшетов и Android TV. Подписки, ключи, актуальные сетевые протоколы и официальный APK.">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Phantom — ваши подключения под контролем">
-  <meta property="og:description" content="Два сетевых ядра, подписки и ключи, выбор серверов и настройки подключения. Android, планшеты и Android TV.">
+  <meta property="og:description" content="Подписки и ключи, выбор серверов и настройки подключения. Актуальная информация из стабильного релиза.">
   <meta property="og:url" content="https://phantom.veor.pro/">
   <link rel="canonical" href="https://phantom.veor.pro/">
   <link rel="icon" type="image/svg+xml" href="./favicon.svg">
-  <link rel="stylesheet" href="./styles.css?v=20261211.3">
-  <title>Phantom — VPN-клиент для Android и Android TV</title>
+  <link rel="stylesheet" href="./styles.css?v=20261211.4">
+  <title>Phantom — VPN-клиент для Android</title>
 </head>
 <body>
   <a class="skip-link" href="#main">Перейти к содержимому</a>
@@ -57,7 +57,7 @@
           <div class="hero-links"><a class="button-link" href="#interface">Посмотреть интерфейс <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a><a class="button-link mobile-protocol-link" href="#protocols">Протоколы <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a></div>
         </div>
         <div class="release-note"><span data-release>Последняя стабильная версия</span><span class="note-separator" aria-hidden="true">·</span><span>Универсальный APK</span></div>
-        <div class="device-list" aria-label="Поддерживаемые устройства"><span>Телефон</span><span>Планшет</span><span>Android TV</span></div>
+        <div class="device-list" id="release-devices" data-catalog hidden aria-label="Поддерживаемые устройства"></div>
       </div>
       <div class="hero-visual">
         <div class="hero-halo" aria-hidden="true"></div>
@@ -66,47 +66,18 @@
       </div>
     </section>
 
-    <section class="principles container" aria-label="Основные возможности">
-      <div><svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg><span>Подписки и ключи</span></div>
-      <div><svg class="icon" aria-hidden="true"><use href="#i-signal"/></svg><span>Задержка серверов</span></div>
-      <div><svg class="icon" aria-hidden="true"><use href="#i-route"/></svg><span>Выбор приложений</span></div>
-      <div><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg><span>Настройки под вас</span></div>
-    </section>
+    <section class="principles container" id="release-highlights" data-catalog hidden aria-label="Основные возможности"></section>
 
     <section class="section container" id="features" aria-labelledby="features-title">
       <div class="section-heading"><div><span class="eyebrow">Возможности</span><h2 id="features-title">Всё важное.<br><span>Ничего лишнего.</span></h2></div><p>Понятное управление на каждый день — и отдельные настройки, когда нужно больше контроля.</p></div>
-      <div class="feature-grid">
-        <article class="feature-card"><div class="feature-icon"><svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg></div><span class="feature-number" aria-hidden="true">01</span><h3>Подписки и ключи</h3><p>Добавляйте несколько подписок, импортируйте ссылки и ключи из буфера или по QR-коду. Обновляйте список серверов.</p></article>
-        <article class="feature-card"><div class="feature-icon"><svg class="icon" aria-hidden="true"><use href="#i-signal"/></svg></div><span class="feature-number" aria-hidden="true">02</span><h3>Выбор сервера</h3><p>Проверяйте задержку, сохраняйте серверы в избранном и закрепляйте нужные подписки.</p></article>
-        <article class="feature-card"><div class="feature-icon"><svg class="icon" aria-hidden="true"><use href="#i-route"/></svg></div><span class="feature-number" aria-hidden="true">03</span><h3>Управление трафиком</h3><p>Выбирайте приложения для туннелирования, настройте DNS и доступ к локальной сети.</p></article>
-        <article class="feature-card"><div class="feature-icon"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg></div><span class="feature-number" aria-hidden="true">04</span><h3>Удобный интерфейс</h3><p>Android 8.0+, телефоны, планшеты и TV. Темы, управление пультом и плитка быстрого доступа Android.</p></article>
-        <article class="feature-card"><div class="feature-icon"><svg class="icon" aria-hidden="true"><use href="#i-backup"/></svg></div><span class="feature-number" aria-hidden="true">05</span><h3>Резервные копии</h3><p>Сохраняйте и восстанавливайте подписки и настройки приложения.</p></article>
-        <article class="feature-card"><div class="feature-icon"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></div><span class="feature-number" aria-hidden="true">06</span><h3>Обновления OTA</h3><p>Обновление из приложения с проверкой целостности и подписи. Дельта-патчи при наличии, иначе полный APK.</p></article>
-      </div>
+      <p class="site-content-status" data-catalog-fallback>Актуальное описание возможностей загружается из стабильного релиза.</p>
+      <div class="feature-grid" id="release-features" data-catalog hidden></div>
     </section>
 
     <section class="section container protocol-section" id="protocols" aria-labelledby="protocols-title">
-      <div class="section-heading"><div><span class="eyebrow">Совместимость</span><h2 id="protocols-title">7 протоколов.<br><span>Два сетевых ядра.</span></h2></div><p>Поддержка современных профилей через Xray-core и sing-box — в одном приложении.</p></div>
-      <div class="protocol-cores">
-        <article class="protocol-core protocol-xray" aria-labelledby="xray-title">
-          <div class="protocol-core-header"><h3 id="xray-title">Xray-core</h3><span class="core-count">5 протоколов</span></div>
-          <ul class="protocol-list">
-            <li class="protocol-vless"><strong>VLESS</strong><span>REALITY · XTLS Vision · XHTTP</span></li>
-            <li><strong>VMess</strong></li>
-            <li><strong>Trojan</strong></li>
-            <li><strong>Shadowsocks</strong></li>
-            <li><strong>Hysteria2</strong></li>
-          </ul>
-        </article>
-        <article class="protocol-core" aria-labelledby="singbox-title">
-          <div class="protocol-core-header"><h3 id="singbox-title">sing-box</h3><span class="core-count">2 протокола</span></div>
-          <ul class="protocol-list">
-            <li><strong>TUIC</strong></li>
-            <li><strong>AnyTLS</strong></li>
-          </ul>
-          <p class="core-note">Для этих протоколов используется отдельное ядро sing-box.</p>
-        </article>
-      </div>
+      <div class="section-heading"><div><span class="eyebrow">Совместимость</span><h2 id="protocols-title">Протоколы.<br><span>Сетевые ядра.</span></h2></div><p id="release-protocol-intro">Поддерживаемые протоколы актуализируются вместе со стабильным релизом.</p></div>
+      <p class="site-content-status" data-catalog-fallback>Список протоколов временно недоступен. Ссылка на APK работает независимо.</p>
+      <div class="protocol-cores" id="release-protocols" data-catalog hidden></div>
       <p class="protocol-note">Доступность конкретных протоколов и транспортов зависит от конфигурации сервера и сети.</p>
     </section>
 
@@ -123,20 +94,26 @@
     </section>
 
     <section class="section container install-section" id="install" aria-labelledby="install-title">
-      <div class="section-heading"><div><span class="eyebrow">Начало работы</span><h2 id="install-title">От загрузки<br><span>до подключения.</span></h2></div><p>Одна универсальная сборка для Android 8.0 и новее: телефон, планшет и Android TV. Выбирать архитектуру процессора не нужно.</p></div>
+      <div class="section-heading"><div><span class="eyebrow">Начало работы</span><h2 id="install-title">От загрузки<br><span>до подключения.</span></h2></div><p id="release-install-summary">Официальный универсальный APK. Точная совместимость отображается по сведениям стабильного релиза.</p></div>
       <ol class="steps"><li><span class="step-number" aria-hidden="true">1</span><h3>Скачайте Phantom</h3><p>Нажмите кнопку загрузки и получите последний официальный APK.</p></li><li><span class="step-number" aria-hidden="true">2</span><h3>Установите приложение</h3><p>Откройте скачанный файл. Android может попросить разрешить установку из браузера.</p></li><li><span class="step-number" aria-hidden="true">3</span><h3>Добавьте свой доступ</h3><p>Импортируйте совместимую подписку или ключ, выберите сервер и подключитесь.</p></li></ol>
       <div class="client-note"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><p><strong>Phantom — это приложение-клиент.</strong> Для подключения нужна совместимая подписка или отдельный ключ. Установка приложения сама по себе не предоставляет VPN-доступ.</p></div>
     </section>
 
+    <section class="section container release-changes" id="release-changes" data-catalog hidden aria-labelledby="release-changes-title">
+      <div class="section-heading"><div><span class="eyebrow">Обновления</span><h2 id="release-changes-title">Что нового.<br><span id="release-changes-version"></span></h2></div><p>Изменения текущего стабильного релиза Phantom.</p></div>
+      <div class="release-changes-card"><ul id="release-notes"></ul><a class="button-link" href="https://github.com/georg1995105-hash/Phantom/releases/latest">Все изменения <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a></div>
+    </section>
+
     <section class="section container faq-section" aria-labelledby="faq-title">
       <div><span class="eyebrow">Коротко о главном</span><h2 id="faq-title">Есть вопросы?</h2></div>
-      <div class="faq-list"><details><summary>Это приложение или VPN-подписка?</summary><p>Phantom — приложение для управления подключениями. Вы можете добавить совместимую подписку своего провайдера или отдельный ключ. Доступ приобретается или предоставляется отдельно.</p></details><details><summary>Откуда загружается APK?</summary><p>Кнопки на этой странице ведут на постоянную ссылку последней стабильной версии. Прямой APK автоматически синхронизируется с официальным GitHub Releases проекта Phantom.</p></details><details><summary>Нужно ли удалять прежнюю версию?</summary><p>Официальные версии с той же подписью устанавливаются поверх существующей с сохранением данных. Встроенное OTA проверяет целостность APK, версию, имя пакета и подпись; при необходимости загружает полный APK.</p></details><details><summary>Есть ли версия для планшета и телевизора?</summary><p>Один APK предназначен для телефона, планшета и Android TV. На телевизоре загрузите файл удобным вам способом и откройте его для установки.</p></details><details><summary>Можно продлить подписку Phantom в приложении?</summary><p>Да, собственные подписки Phantom, в том числе добавленные вручную, можно продлевать в приложении. Для покупки нового доступа есть <a href="https://go.veor.pro/">официальный магазин</a>.</p></details></div>
+      <p class="site-content-status" data-catalog-fallback>Ответы об актуальной версии временно недоступны. <a href="https://github.com/georg1995105-hash/Phantom/releases/latest">Официальные релизы</a>.</p>
+      <div class="faq-list" id="release-faq" data-catalog hidden></div>
     </section>
 
     <section class="download-section container" aria-labelledby="download-title"><div class="download-card"><div><span class="eyebrow">Phantom для Android</span><h2 id="download-title">Пора подключаться.</h2><p>Ваши подписки. Ваши настройки. Ваш Phantom.</p></div><div class="download-actions"><a class="button button-primary" href="https://phantom.veor.pro/download/phantom-universal-release.apk"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Скачать Phantom</a><span data-release>Официальная универсальная сборка</span></div></div></section>
   </main>
 
   <footer class="footer container"><a class="brand footer-brand" href="./"><svg class="brand-mark" viewBox="0 0 44 52" fill="none" aria-hidden="true"><path d="m22 3 17 7v17c0 10-7 17-17 22C12 44 5 37 5 27V10l17-7Z"/><path d="M17 35V16h8c10 0 10 12 0 12h-8"/></svg><span>Phantom</span></a><span class="copyright">© 2026 Phantom</span><nav aria-label="Ссылки проекта"><a href="https://github.com/georg1995105-hash/Phantom/releases/latest">Официальные релизы</a><a href="https://github.com/georg1995105-hash/Phantom">Исходный код</a><a href="https://go.veor.pro/">Магазин подписок</a></nav></footer>
-  <script src="./app.js?v=20261211.3" defer></script>
+  <script src="./app.js?v=20261211.4" defer></script>
 </body>
 </html>

@@ -40,3 +40,13 @@
 .hero-links{display:flex;align-items:center;gap:18px}
 .mobile-protocol-link{display:none}
 @media(max-width:760px){.hero-links{justify-content:center;flex-wrap:wrap;gap:12px 18px}.mobile-protocol-link{display:inline-flex}}
+/* Release-bound catalog: never show an older feature or protocol as current. */
+[data-catalog][hidden],[data-catalog-fallback][hidden]{display:none!important}
+.site-content-status{font-size:14px;line-height:1.7;color:var(--muted);margin:0;padding:21px 24px;border:1px solid var(--line);border-radius:15px;background:#111a27}
+.site-content-status a{color:var(--accent);text-decoration:underline}
+.release-changes-card{border:1px solid #263549;border-radius:20px;background:linear-gradient(140deg,#142030,#111a27);padding:25px 30px}
+.release-changes-card ul{padding-left:20px;margin:0 0 19px;color:var(--muted);font-size:14px;line-height:1.85}
+.release-changes-card li+li{margin-top:9px}
+.release-changes-card .button-link{color:var(--accent)}
+.device-list{flex-wrap:wrap}
+@media(max-width:760px){.site-content-status{font-size:12px;padding:18px}.release-changes-card{padding:20px; border-radius:17px}.release-changes-card ul{font-size:12px}.release-changes-card .button-link{font-size:12px}}
