@@ -1,0 +1,31 @@
+name: Website responsive smoke
+on:
+  push:
+    branches: [gh-pages]
+    paths:
+      - 'direct-site/**'
+      - '.github/site-smoke.cjs'
+      - '.github/workflows/website-smoke.yml'
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install browser test dependency
+        run: |
+          npm install --no-save --package-lock=false playwright@1.62.1
+          google-chrome --version
+      - name: Validate static site
+        run: |
+          node --check direct-site/app.js
+          node .github/site-smoke.cjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: site-smoke-screens
+          path: site-smoke-screens/
+          if-no-files-found: ignore
+          retention-days: 3
