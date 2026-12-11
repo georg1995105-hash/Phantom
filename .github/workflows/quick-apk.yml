@@ -525,6 +525,96 @@ jobs:
           (root / "phantom-ota-metadata.json").write_text(payload, encoding="utf-8")
           print(f"Stable OTA metadata prepared for {tag}: {len(assets)} verified assets")
           PYMETA
+      - name: Generate stable website information from signed source
+        if: inputs.release_channel == 'stable'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/contents/docs/site-content.json?ref=$SOURCE_SHA" \
+            --jq .content | base64 -d > "$RUNNER_TEMP/site-content.json"
+          # Trusted inline validation; candidate JSON is data, never executable code.
+          python3 - <<'PYSITE'
+          import hashlib
+          import json
+          import os
+          import re
+          from pathlib import Path
+          
+          def validate_catalog(data):
+              def txt(value, limit):
+                  return isinstance(value, str) and bool(value.strip()) and len(value) <= limit
+              def ensure(ok, msg):
+                  if not ok:
+                      raise ValueError(msg)
+              ensure(isinstance(data, dict) and type(data.get("schema")) is int and data["schema"] == 1, "unsupported website schema")
+              ensure(set(data) == {"schema", "features", "protocol_groups", "devices", "install_summary", "faq"}, "unexpected website fields")
+              features = data["features"]
+              ensure(isinstance(features, list) and 1 <= len(features) <= 12, "invalid feature count")
+              ids = set()
+              for item in features:
+                  ensure(isinstance(item, dict) and set(item) == {"id", "title", "description"}, "invalid feature")
+                  ensure(isinstance(item["id"], str) and re.fullmatch(r"[a-z][a-z0-9-]{0,39}", item["id"]) and item["id"] not in ids, "invalid/duplicate feature id")
+                  ensure(txt(item["title"], 80) and txt(item["description"], 400), "invalid feature text")
+                  ids.add(item["id"])
+              groups = data["protocol_groups"]
+              ensure(isinstance(groups, list) and 1 <= len(groups) <= 4, "invalid core count")
+              cores, names = set(), set()
+              for group in groups:
+                  ensure(isinstance(group, dict) and set(group) == {"core", "protocols", "note"}, "invalid core")
+                  ensure(txt(group["core"], 60) and group["core"] not in cores, "invalid/duplicate core")
+                  ensure(isinstance(group["note"], str) and len(group["note"]) <= 300, "invalid core note")
+                  cores.add(group["core"])
+                  ensure(isinstance(group["protocols"], list) and 1 <= len(group["protocols"]) <= 20, "invalid protocol count")
+                  for protocol in group["protocols"]:
+                      ensure(isinstance(protocol, dict) and set(protocol) <= {"name", "detail"} and "name" in protocol, "invalid protocol")
+                      ensure(txt(protocol["name"], 60) and protocol["name"] not in names, "invalid/duplicate protocol name")
+                      ensure("detail" not in protocol or txt(protocol["detail"], 200), "invalid protocol detail")
+                      names.add(protocol["name"])
+              ensure(len(names) <= 40, "too many protocols")
+              ensure(isinstance(data["devices"], list) and 1 <= len(data["devices"]) <= 8 and all(txt(x, 60) for x in data["devices"]), "invalid devices")
+              ensure(txt(data["install_summary"], 500), "invalid compatibility summary")
+              ensure(isinstance(data["faq"], list) and 1 <= len(data["faq"]) <= 12, "invalid FAQ count")
+              for item in data["faq"]:
+                  ensure(isinstance(item, dict) and {"question", "answer"} <= set(item) <= {"question", "answer", "store_link"}, "invalid FAQ")
+                  ensure(txt(item["question"], 160) and txt(item["answer"], 600), "invalid FAQ text")
+                  ensure("store_link" not in item or type(item["store_link"]) is bool, "invalid store link flag")
+              return data
+          
+          tag, source = os.environ["TAG"], os.environ["SOURCE_SHA"]
+          assert re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag)
+          assert re.fullmatch(r"[a-f0-9]{40}", source)
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          raw = (tmp / "site-content.json").read_bytes()
+          assert len(raw) <= 65536
+          catalog = validate_catalog(json.loads(raw))
+          notes_text = (tmp / "notes.md").read_text(encoding="utf-8")
+          heading = "# PHANTOM VPN " + tag[1:]
+          lines = notes_text.splitlines()
+          assert sum(line.strip() == heading for line in lines) == 1, "exact release notes section missing"
+          start = next(i for i,line in enumerate(lines) if line.strip() == heading) + 1
+          section = []
+          for line in lines[start:]:
+              if re.match(r"^# PHANTOM VPN\s+", line.strip()):
+                  break
+              if line.strip():
+                  section.append(re.sub(r"^[-*]\s+", "", line.strip()).replace("`", ""))
+          assert section, "empty current release notes"
+          notes = [line if len(line) <= 500 else line[:497] + "…" for line in section[:8]]
+          apk = Path("release-assets/phantom-universal-release.apk")
+          with apk.open("rb") as f:
+              apk_sha = hashlib.file_digest(f, "sha256").hexdigest()
+          record = {"schema": 1, "tag_name": tag, "source_sha": source, "apk_sha256": apk_sha,
+                    "catalog": catalog, "notes": notes}
+          payload = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+          assert len(payload) <= 65536
+          Path("release-assets/phantom-site-info.json").write_bytes(payload)
+          print("Website data prepared for", tag, source)
+          PYSITE
       - name: Publish stable release on permanent download link
         shell: bash
         env:
@@ -580,7 +670,8 @@ jobs:
           files=(release-assets/phantom-universal-release.apk)
           if [[ "$CHANNEL" == stable ]]; then
             test -s release-assets/phantom-ota-metadata.json
-            files+=(release-assets/phantom-ota-metadata.json)
+            test -s release-assets/phantom-site-info.json
+            files+=(release-assets/phantom-ota-metadata.json release-assets/phantom-site-info.json)
           fi
           for patch in release-assets/deltas/*.apkdelta; do
             [[ -f "$patch" ]] && files+=("$patch")
@@ -619,11 +710,13 @@ jobs:
           done
           if [[ "$CHANNEL" == stable ]]; then
             test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$TAG"
-            manifest_digest="sha256:$(sha256sum release-assets/phantom-ota-metadata.json | cut -d' ' -f1)"
-            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" |
-              jq -e --arg digest "$manifest_digest" '
-                ([.assets[] | select(.name == "phantom-ota-metadata.json" and
-                  .state == "uploaded" and .digest == $digest)] | length) == 1'
+            for filename in phantom-ota-metadata.json phantom-site-info.json; do
+              manifest_digest="sha256:$(sha256sum "release-assets/$filename" | cut -d' ' -f1)"
+              gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" |
+                jq -e --arg digest "$manifest_digest" --arg filename "$filename" '
+                  ([.assets[] | select(.name == $filename and
+                    .state == "uploaded" and .digest == $digest)] | length) == 1'
+            done
           else
             test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$PREVIOUS_STABLE"
           fi
@@ -638,13 +731,14 @@ jobs:
           apk=release-assets/phantom-universal-release.apk
           sha="$(sha256sum "$apk" | cut -d' ' -f1)"
           size="$(stat -c %s "$apk")"
+          site_sha="$(sha256sum release-assets/phantom-site-info.json | cut -d' ' -f1)"
           base=https://phantom.veor.pro/download
           ready=false
           for attempt in {1..22}; do
             if curl --fail --silent --show-error --connect-timeout 5 --max-time 8 \
                 "$base/phantom-version.json" |
-                jq -e --arg tag "$TAG" --arg sha "$sha" --argjson size "$size" \
-                  '.channel == "stable" and .tag_name == $tag and .sha256 == $sha and .size == $size' >/dev/null; then
+                jq -e --arg tag "$TAG" --arg sha "$sha" --argjson size "$size" --arg site_sha "$site_sha" \
+                  '.channel == "stable" and .tag_name == $tag and .sha256 == $sha and .size == $size and .site_sha256 == $site_sha and .site.tag_name == $tag and .site.apk_sha256 == $sha' >/dev/null; then
               ready=true
               break
             fi
