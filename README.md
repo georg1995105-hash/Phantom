@@ -4,15 +4,15 @@
 
 ### Скачать
 
-**[⬇ Скачать Phantom VPN — последняя стабильная версия (универсальный APK)](https://github.com/georg1995105-hash/Phantom/releases/latest/download/phantom-universal-release.apk)**
+**[⬇ Скачать Phantom VPN — последняя стабильная версия (универсальный APK)](https://phantom.veor.pro/download/phantom-universal-release.apk)**
 
-[Страница загрузки](https://app.veor.pro/) · [История версий](https://github.com/georg1995105-hash/Phantom/releases/latest) · [Все релизы](https://github.com/georg1995105-hash/Phantom/releases)
+[Официальный сайт](https://phantom.veor.pro/) · [История версий](https://github.com/georg1995105-hash/Phantom/releases/latest) · [Все релизы](https://github.com/georg1995105-hash/Phantom/releases)
 
-> Ссылка «Скачать» всегда ведёт на **один универсальный APK** из последнего официального релиза. Телефон, планшет и Android TV используют один пакет и один канал обновлений.
+> Ссылка «Скачать» ведёт на **один универсальный APK** из последнего официального стабильного релиза. Номер версии в ссылке не меняется: зеркало автоматически синхронизируется с GitHub Releases. Телефон, планшет и Android TV используют один пакет и один канал обновлений.
 
 | Устройство | APK |
 | --- | --- |
-| **Телефон / планшет / Android TV** | [Универсальный — все поддерживаемые архитектуры](https://github.com/georg1995105-hash/Phantom/releases/latest/download/phantom-universal-release.apk) |
+| **Телефон / планшет / Android TV** | [Универсальный — все поддерживаемые архитектуры](https://phantom.veor.pro/download/phantom-universal-release.apk) |
 | **ARM64 / ARM32 / x86 / x86_64** | Один универсальный APK для телефона, планшета и Android TV |
 
 ### Установка

@@ -13,16 +13,16 @@
 1. Сверить фактические `main`, последний GitHub Release, существующие ветки/PR и изменения в нужных файлах. Делать только адресные тесты по зоне риска. **Не запускать полный длительный CI без прямой просьбы владельца.**
 2. Внести исправление, увеличить `versionCode`, поставить новую `versionName` и заголовок `# PHANTOM VPN X.Y.Z` в `RELEASE_NOTES.md`. Сохранить `applicationId=xyz.wraithnet.phantom` и неизменный сертификат подписи.
 3. Внести проверенный SHA в `main`. Одним `workflow_dispatch` запустить `.github/workflows/quick-apk.yml` (`Quick signed universal APK`) на ветке `main`. Поле `source_sha` пустое — workflow берёт зафиксированный SHA при запуске. `publish_release=true` — сборка, обязательные JVM-тесты, lint, проверка OTA и нативных ABI, изолированная production-подпись и публикация одним процессом.
-4. Убедиться, что workflow `success`, новый Release `draft=false`, `prerelease=false`, стоит последним, релизный `target_commitish` соответствует исходному SHA, у него один `phantom-universal-release.apk` и SHA-256 совпадает с загруженным подписанным артефактом. Не считать только запуск Actions успешным релизом.
+4. Убедиться, что workflow `success`, новый Release `draft=false`, `prerelease=false`, стоит последним, релизный `target_commitish` соответствует исходному SHA, у него один `phantom-universal-release.apk` и SHA-256 совпадает с загруженным подписанным артефактом. Для stable финальная проверка автоматически получает APK с публичного зеркала и сверяет размер и SHA-256; ошибка зеркала не отменяет уже опубликованный GitHub Release, но должна быть устранена, прежде чем считать весь выпуск успешным. Не считать только запуск Actions успешным релизом.
 5. Дать пользователю **одну постоянную ссылку**, версию и кратко сообщить, что проверено, а что нет. Не рекомендовать удаление приложения для обновления.
 
-**Постоянная ссылка (домен GitHub):**
+**Единственная постоянная публичная ссылка:**
 
 ```text
-https://github.com/georg1995105-hash/Phantom/releases/latest/download/phantom-universal-release.apk
+https://phantom.veor.pro/download/phantom-universal-release.apk
 ```
 
-Ссылка остаётся прежней при смене версий. На сайте [app.veor.pro](https://app.veor.pro/) она используется в главной и нижней кнопке. Исходник сайта — ветка `gh-pages`, `index.html` и `CNAME`. Отдельные ARM64/ARM32/x86 сборки не публикуются, поэтому на сайте их предлагать нельзя. Надпись текущей версии на сайте запрашивается по GitHub API; при недоступности API ссылка на APK всё равно работает.
+Ссылка остаётся прежней при смене версий. Её используют [phantom.veor.pro](https://phantom.veor.pro/), [app.veor.pro](https://app.veor.pro/), каталог, бот и TV. Исходники сайтов — ветка `gh-pages`, `direct-site/` и `index.html`. Источник истины для stable и OTA: `https://github.com/georg1995105-hash/Phantom/releases/latest/download/phantom-universal-release.apk`. SHOP проверяет новый stable раз в минуту и атомарно переключает APK после проверки точного официального размера и SHA-256. Во время подтверждённой смены релиза публичный URL переадресует на GitHub latest; при недоступности проверки сохраняется последний проверенный APK. Надпись версии на обоих сайтах берётся из `/download/phantom-version.json`; при недоступности метаданных остаётся нейтральная надпись. Отдельные ABI-сборки не публикуются.
 
 **Официальный сертификат подписи (публичный отпечаток, не секрет):** SHA-256 `86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca`. Ключ и пароли хранятся только в GitHub Actions secrets. Релиз обязательно включает `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`. Не менять ключ и не публиковать PR/CI-ключ вместо него.
 

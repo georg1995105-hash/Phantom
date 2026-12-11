@@ -628,3 +628,37 @@ jobs:
             test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$PREVIOUS_STABLE"
           fi
           echo "Permanent official APK: https://github.com/$GITHUB_REPOSITORY/releases/latest/download/phantom-universal-release.apk"
+      - name: Verify public stable download mirror
+        if: inputs.release_channel == 'stable'
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          apk=release-assets/phantom-universal-release.apk
+          sha="$(sha256sum "$apk" | cut -d' ' -f1)"
+          size="$(stat -c %s "$apk")"
+          base=https://phantom.veor.pro/download
+          ready=false
+          for attempt in {1..22}; do
+            if curl --fail --silent --show-error --connect-timeout 5 --max-time 8 \
+                "$base/phantom-version.json" |
+                jq -e --arg tag "$TAG" --arg sha "$sha" --argjson size "$size" \
+                  '.channel == "stable" and .tag_name == $tag and .sha256 == $sha and .size == $size' >/dev/null; then
+              ready=true
+              break
+            fi
+            sleep 10
+          done
+          if [[ "$ready" != true ]]; then
+            echo "::error::Stable GitHub release is published, but the public mirror has not synchronized"
+            exit 1
+          fi
+          target="$RUNNER_TEMP/phantom-public-mirror.apk"
+          status="$(curl --fail --silent --show-error --connect-timeout 10 --max-time 120 \
+            --output "$target" --write-out '%{http_code}' "$base/phantom-universal-release.apk")"
+          test "$status" = 200
+          test "$(stat -c %s "$target")" = "$size"
+          test "$(sha256sum "$target" | cut -d' ' -f1)" = "$sha"
+          rm -f "$target"
+          echo "Public stable APK verified: $TAG ($sha)"
