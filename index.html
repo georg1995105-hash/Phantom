@@ -178,12 +178,12 @@
           <div class="kicker">Android / Android TV</div>
           <h1><span>PHANTOM</span><span>VPN.</span></h1>
           <p class="lead">Подписки, серверы и настройки подключения. Всё, что нужно для работы с вашим VPN, в одном приложении.</p>
-          <a id="download" class="primary" href="https://github.com/georg1995105-hash/Phantom/releases/latest/download/phantom-universal-release.apk">
+          <a id="download" class="primary" href="https://phantom.veor.pro/download/phantom-universal-release.apk">
             <span>Скачать для Android</span>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v13m-5-5 5 5 5-5M4 20h16"/></svg>
           </a>
           <p class="below-dl"><span>Один универсальный APK · телефон, планшет и Android TV</span></p>
-          <p class="release-label" id="release">Последняя стабильная версия · GitHub Releases</p>
+          <p class="release-label" id="release">Последняя официальная стабильная версия</p>
         </div>
         <div class="signature" aria-hidden="true">
           <span class="sig-id">PHANTOM / 01</span>
@@ -224,9 +224,9 @@
         </div>
         <div class="choice featured">
           <div><h3>Скачать Phantom VPN</h3><p>Универсальный APK · ARM64 / ARM32 / x86 / x86_64</p></div>
-          <a href="https://github.com/georg1995105-hash/Phantom/releases/latest/download/phantom-universal-release.apk">Скачать <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 4v14m-5-5 5 5 5-5M4 21h16"/></svg></a>
+          <a href="https://phantom.veor.pro/download/phantom-universal-release.apk">Скачать <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 4v14m-5-5 5 5 5-5M4 21h16"/></svg></a>
         </div>
-        <p class="fine">Постоянная ссылка автоматически открывает последний официальный GitHub Release. Тестовые сборки и отдельные архитектуры не требуются.</p>
+        <p class="fine">Постоянная ссылка автоматически обновляется из последнего официального GitHub Release. Тестовые сборки и отдельные архитектуры не требуются.</p>
       </div>
     </section>
     <section class="install section" id="install">
@@ -252,16 +252,16 @@
     </div>
   </footer>
   <script>
-    // Optional metadata: downloads work even when the GitHub API is blocked.
+    // Optional metadata: version information is optional; download does not need JavaScript.
     const controller = new AbortController();
     const cutoff = setTimeout(() => controller.abort(), 3500);
-    fetch("https://api.github.com/repos/georg1995105-hash/Phantom/releases/latest", {
-      signal: controller.signal, headers: {Accept: "application/vnd.github+json"}
+    fetch("https://phantom.veor.pro/download/phantom-version.json", {
+      signal: controller.signal, cache: "no-store", credentials: "omit"
     }).then(r => { if (!r.ok) throw Error("API unavailable"); return r.json(); })
       .then(release => {
-        if (release && typeof release.tag_name === "string" && /^v\d+\.\d+\.\d+$/.test(release.tag_name)) {
+        if (release && release.channel === "stable" && typeof release.tag_name === "string" && /^v\d+\.\d+\.\d+$/.test(release.tag_name)) {
           document.getElementById("release").textContent =
-            "Стабильная версия " + release.tag_name.slice(1) + " · GitHub Releases";
+            "Стабильная версия " + release.tag_name.slice(1);
         }
       }).catch(() => {}).finally(() => clearTimeout(cutoff));
   </script>

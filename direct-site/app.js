@@ -4,15 +4,15 @@
   if (!label || !window.fetch || !window.AbortController) return;
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), 3500);
-  fetch('https://api.github.com/repos/georg1995105-hash/Phantom/releases/latest', {
+  fetch('https://phantom.veor.pro/download/phantom-version.json', {
     signal: controller.signal,
-    headers: { Accept: 'application/vnd.github+json' },
+    cache: 'no-store',
     credentials: 'omit'
   })
     .then(response => response.ok ? response.json() : Promise.reject(new Error('Release unavailable')))
     .then(release => {
       const version = typeof release.tag_name === 'string' ? release.tag_name : '';
-      if (!release.draft && !release.prerelease && /^v?\d+(?:\.\d+){1,3}(?:[-+][\w.-]+)?$/.test(version)) {
+      if (release.channel === 'stable' && /^v\d+\.\d+\.\d+$/.test(version)) {
         label.textContent = `Официальная версия ${version.replace(/^v/, '')}`;
       }
     })
