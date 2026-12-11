@@ -53,7 +53,8 @@ async function main() {
           assert.equal(new URL(page.url()).hash,'#'+id);
         }
       }
-      await page.locator('.hero .button-link').click();
+      if(width<=760){await page.locator('.mobile-protocol-link').click();assert.equal(new URL(page.url()).hash,'#protocols');}
+      await page.locator('.hero .button-link[href="#interface"]').click();
       assert.equal(new URL(page.url()).hash,'#interface');
       await page.evaluate(()=>Promise.all([...document.images].map(i=>{i.loading='eager';return i.decode().catch(()=>null)})));
       assert.equal(await page.evaluate(()=>[...document.images].every(i=>i.complete&&i.naturalWidth>0)),true);
