@@ -6,6 +6,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
+internal class UnreadableSubscriptions(cause: Throwable?) : IllegalStateException(
+    "Хранилище подписок повреждено или ключ недоступен. Перезапустите устройство и повторите попытку. Данные не удалены.", cause)
+
 class SubscriptionStore(context: Context) {
     private val recoveryDirectory = java.io.File(context.noBackupFilesDir, "subscription-recovery")
     private val prefs = context.getSharedPreferences("phantom_data", Context.MODE_PRIVATE)
@@ -50,12 +53,12 @@ class SubscriptionStore(context: Context) {
         if (decoded?.isSuccess == true) {
             val active = requireNotNull(current)
             if (!SubscriptionCipher.isEncrypted(active)) {
-                val values = mutableMapOf(CURRENT to cipher.encrypt(active))
+                val values = mutableMapOf(CURRENT to cipher.protectSnapshot(active))
                 // Preserve an unreadable older snapshot verbatim. It must never
                 // prevent protecting a valid current snapshot.
                 if (previous != null && !SubscriptionCipher.isEncrypted(previous) &&
                     runCatching { decode(previous) }.isSuccess) {
-                    values[PREVIOUS] = cipher.encrypt(previous)
+                    values[PREVIOUS] = cipher.protectSnapshot(previous)
                 }
                 commitValues(values, "Не удалось защитить сохранённые подписки")
             }
@@ -65,14 +68,11 @@ class SubscriptionStore(context: Context) {
         if (recovered?.isSuccess == true) {
             val fallback = requireNotNull(previous)
             val protected = if (SubscriptionCipher.isEncrypted(fallback)) fallback
-                else cipher.encrypt(fallback)
+                else cipher.protectSnapshot(fallback)
             commitValues(mapOf(CURRENT to protected), "Не удалось восстановить предыдущие подписки")
             return recovered.getOrThrow()
         }
-        throw IllegalStateException(
-            "Хранилище подписок повреждено или ключ временно недоступен. Данные не удалены; повторите чтение или восстановите внешнюю копию",
-            decoded?.exceptionOrNull() ?: recovered?.exceptionOrNull()
-        )
+        throw UnreadableSubscriptions(decoded?.exceptionOrNull() ?: recovered?.exceptionOrNull())
     }
 
     fun read(): List<Subscription> = synchronized(lock) { readLocked() }
@@ -101,11 +101,23 @@ class SubscriptionStore(context: Context) {
             }.toString().toByteArray(Charsets.UTF_8)
             output.write(raw)
             atomic.finishWrite(output)
-            check(target.length() == raw.size.toLong()) { "Не удалось проверить сохранение исходных данных" }
+            check(target.readBytes().contentEquals(raw)) { "Не удалось проверить сохранение исходных данных" }
         } catch (failure: Exception) {
             atomic.failWrite(output)
             throw failure
         }
+    }
+
+    // Explicit confirmation only. A transient failure must never reset a
+    // collection that has become readable since the dialog was opened.
+    internal fun startFreshAfterFailure() = synchronized(lock) {
+        try {
+            readLocked()
+            return@synchronized
+        } catch (_: UnreadableSubscriptions) {
+            restoreBackup(JSONArray(), null, recoverUnreadableStore = true) {}
+        }
+        Unit
     }
 
     /** Roll back reported settings/write failures; recovery never deletes existing keys. */
@@ -116,7 +128,7 @@ class SubscriptionStore(context: Context) {
         val before = mapOf(CURRENT to prefs.getString(CURRENT, null),
             PREVIOUS to prefs.getString(PREVIOUS, null), "device_id" to prefs.getString("device_id", null))
         var unreadable = false
-        val current = try { readLocked() } catch (failure: IllegalStateException) {
+        val current = try { readLocked() } catch (failure: UnreadableSubscriptions) {
             if (!recoverUnreadableStore) throw failure
             unreadable = true
             emptyList()
@@ -128,11 +140,11 @@ class SubscriptionStore(context: Context) {
         // a separate key. No existing alias is deleted or reset.
         if (unreadable) quarantine(before)
         val encrypted = if (unreadable) cipher.encryptForRecovery(merged.toString())
-            else cipher.encrypt(merged.toString())
+            else cipher.protectSnapshot(merged.toString())
         check(decode(encrypted) == decoded) { "Не удалось проверить восстановленную копию" }
         val values = mutableMapOf<String, String?>(CURRENT to encrypted)
         if (!unreadable && before[CURRENT] != null) {
-            values[PREVIOUS] = cipher.encrypt(JSONArray(current.map(::toJson)).toString())
+            values[PREVIOUS] = cipher.protectSnapshot(JSONArray(current.map(::toJson)).toString())
         } else if (unreadable) {
             // Both originals remain in the durable private quarantine.
             values[PREVIOUS] = encrypted
@@ -168,9 +180,13 @@ class SubscriptionStore(context: Context) {
         if (oldPlain == json) return
         CollectionBudget.requireMutation(previous, items, Utf8Size.of(json),
             oldPlain?.let(Utf8Size::of) ?: 0L)
-        val values = mutableMapOf<String, String?>(CURRENT to cipher.encrypt(json))
+        val protected = cipher.protectSnapshot(json)
+        // The receiving phone/TV may acknowledge the import only after a
+        // full reader can reconstruct the collection.
+        check(decode(protected).size == items.size) { "Не удалось проверить сохранение подписок" }
+        val values = mutableMapOf<String, String?>(CURRENT to protected)
         if (old != null) {
-            values[PREVIOUS] = if (SubscriptionCipher.isEncrypted(old)) old else cipher.encrypt(old)
+            values[PREVIOUS] = if (SubscriptionCipher.isEncrypted(old)) old else cipher.protectSnapshot(old)
         }
         commitValues(values, "Не удалось сохранить подписки")
     }

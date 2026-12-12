@@ -136,4 +136,40 @@ class SubscriptionFailureRecoveryTest {
         assertThrows(IllegalArgumentException::class.java) { SubscriptionParser.parse(nested) }
         assertThrows(IllegalArgumentException::class.java) { PhantomBackup.parse(nested) }
     }
+
+    @Test fun freshStartPreservesUnreadableRecordsAndDoesNotResetReadableData() {
+        val context = context()
+        val prefs = context.getSharedPreferences("phantom_data", Context.MODE_PRIVATE)
+        val store = SubscriptionStore(context)
+        val id = store.deviceId()
+        prefs.edit().putString("subscriptions", "bad-one").putString("subscriptions_previous", "bad-two").commit()
+        store.startFreshAfterFailure()
+        assertTrue(SubscriptionStore(context).read().isEmpty())
+        assertEquals(id, store.deviceId())
+        val raw = JSONObject(File(context.noBackupFilesDir, "subscription-recovery").listFiles()!!.single().readText())
+        assertEquals("bad-one", raw.getString("subscriptions"))
+        assertEquals("bad-two", raw.getString("subscriptions_previous"))
+        val next = listOf(sample())
+        store.write(next)
+        store.startFreshAfterFailure()
+        assertEquals(next, SubscriptionStore(context).read())
+    }
+
+    @Test fun largeProtectedCollectionCanChangeCountryAfterRestartAndRejectsTampering() {
+        val context = context()
+        val store = SubscriptionStore(context)
+        val original = sample()
+        val server = original.servers.single()
+        val list = original.copy(servers = List(200) { server.copy(id = "s$it", name = "Server $it") })
+        val plain = JSONArray().put(store.backupJson(list)).toString()
+        val protected = SubscriptionCipher(context).envelope(plain, null, false)
+        val prefs = context.getSharedPreferences("phantom_data", Context.MODE_PRIVATE)
+        prefs.edit().putString("subscriptions", protected).commit()
+        val updated = SubscriptionStore(context).update { it.map { owner -> owner.copy(selectedServerId = "s5") } }
+        assertEquals("s5", SubscriptionStore(context).read().single().selectedServerId)
+        assertEquals(list.servers, updated.single().servers)
+        val index = protected.lastIndexOf(':') + 22
+        val changed = protected.replaceRange(index, index + 1, if (protected[index] == 'a') "b" else "a")
+        assertThrows(Exception::class.java) { SubscriptionCipher(context).decrypt(changed) }
+    }
 }

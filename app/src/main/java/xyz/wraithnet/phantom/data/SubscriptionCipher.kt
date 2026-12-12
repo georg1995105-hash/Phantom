@@ -10,6 +10,7 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 /** App-private subscription snapshots; existing keys are never reset or deleted. */
 internal class SubscriptionCipher(private val context: Context) {
@@ -23,9 +24,10 @@ internal class SubscriptionCipher(private val context: Context) {
         private val keyCreationLock = Any()
         private const val LEGACY_ALIAS = "phantom-subscriptions-v1"
         private const val LEGACY_PREFIX = "encrypted:v1:"
+        private const val ENVELOPE = "encrypted:v3:"
         private const val PREFIX = "encrypted:v2:"
         private val idPattern = Regex("[a-f0-9]{32}")
-        fun isEncrypted(value: String) = value.startsWith(LEGACY_PREFIX) || value.startsWith(PREFIX)
+        fun isEncrypted(value: String) = value.startsWith(LEGACY_PREFIX) || value.startsWith(PREFIX) || value.startsWith(ENVELOPE)
     }
 
     private fun alias(id: String?): String = if (id == null) LEGACY_ALIAS else {
@@ -95,10 +97,56 @@ internal class SubscriptionCipher(private val context: Context) {
 
     fun encrypt(plain: String): String = encryptWith(plain, selectedId())
 
+    // Some TV keystores accept a complete collection for encryption but cannot
+    // decrypt a large GCM operation. Preserve v1/v2 wherever round trips work.
+    internal fun protectSnapshot(plain: String, id: String? = selectedId(),
+        recovery: Boolean = false): String {
+        try {
+            val value = encryptWith(plain, id, recovery)
+            check(SubscriptionCipher(context).decrypt(value) == plain)
+            return value
+        } catch (failure: Exception) {
+            if (plain.length < 1024) throw failure
+            return envelope(plain, id, recovery)
+        }
+    }
+
+    // Only the random per-snapshot key passes through AndroidKeyStore.
+    // Bind the exact wrapped key to the payload, and authenticate before parsing.
+    internal fun envelope(plain: String, id: String?, recovery: Boolean): String {
+        val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val wrapped = encryptWith("snapshot:" + Base64.encodeToString(key.encoded, Base64.NO_WRAP), id, recovery)
+        val gcm = Cipher.getInstance("AES/GCM/NoPadding")
+        gcm.init(Cipher.ENCRYPT_MODE, key)
+        check(gcm.iv.size == 12)
+        val header = ENVELOPE + wrapped + ":"
+        gcm.updateAAD(header.toByteArray(Charsets.UTF_8))
+        val value = header + Base64.encodeToString(gcm.iv + gcm.doFinal(plain.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+        check(SubscriptionCipher(context).decrypt(value) == plain) { "Не удалось проверить сохранение подписок" }
+        return value
+    }
+
+    private fun openEnvelope(value: String): String {
+        val end = value.lastIndexOf(':')
+        require(end in (ENVELOPE.length + 1)..512)
+        val wrapped = value.substring(ENVELOPE.length, end)
+        require(wrapped.startsWith(LEGACY_PREFIX) || wrapped.startsWith(PREFIX))
+        val secret = decrypt(wrapped)
+        require(secret.startsWith("snapshot:"))
+        val key = Base64.decode(secret.removePrefix("snapshot:"), Base64.NO_WRAP)
+        require(key.size == 32)
+        val blob = Base64.decode(value.substring(end + 1), Base64.NO_WRAP)
+        require(blob.size > 28)
+        val gcm = Cipher.getInstance("AES/GCM/NoPadding")
+        gcm.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, blob, 0, 12))
+        gcm.updateAAD(value.substring(0, end + 1).toByteArray(Charsets.UTF_8))
+        return String(gcm.doFinal(blob, 12, blob.size - 12), Charsets.UTF_8)
+    }
+
     /** Explicit external recovery creates a separate key and retains every old alias. */
     fun encryptForRecovery(plain: String): String {
         val id = UUID.randomUUID().toString().replace("-", "")
-        val protected = encryptWith(plain, id, explicitRecovery = true)
+        val protected = protectSnapshot(plain, id, recovery = true)
         check(decrypt(protected) == plain) { "Не удалось проверить ключ восстановления" }
         val output = selectedKey.startWrite()
         try {
@@ -114,6 +162,7 @@ internal class SubscriptionCipher(private val context: Context) {
     }
 
     fun decrypt(value: String): String {
+        if (value.startsWith(ENVELOPE)) return openEnvelope(value)
         if (!isEncrypted(value)) {
             require(!value.startsWith("encrypted:")) { "Неизвестный формат защищённых подписок" }
             return value // Validated legacy data is migrated by SubscriptionStore.

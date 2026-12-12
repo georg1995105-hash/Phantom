@@ -72,7 +72,6 @@ import kotlinx.coroutines.launch
 import xyz.wraithnet.phantom.data.ServerProfile
 import xyz.wraithnet.phantom.data.Subscription
 import xyz.wraithnet.phantom.data.ActiveVpnSubscriptionProxy
-import xyz.wraithnet.phantom.service.VpnRuntimeBridge
 import xyz.wraithnet.phantom.data.SubscriptionFetcher
 import xyz.wraithnet.phantom.data.SubscriptionDevicesApi
 import xyz.wraithnet.phantom.data.SubscriptionRefreshErrors
@@ -103,6 +102,8 @@ import xyz.wraithnet.phantom.data.SubscriptionParser
 import xyz.wraithnet.phantom.data.SubscriptionMutations
 import xyz.wraithnet.phantom.data.SubscriptionQuickImport
 import xyz.wraithnet.phantom.data.SubscriptionStore
+import xyz.wraithnet.phantom.data.UnreadableSubscriptions
+import xyz.wraithnet.phantom.service.VpnRuntimeBridge
 import xyz.wraithnet.phantom.data.DurablePreferences
 import xyz.wraithnet.phantom.data.LanRouting
 import xyz.wraithnet.phantom.service.PhantomVpnService
@@ -188,13 +189,27 @@ fun HomeScreen(
     var startupError by remember { mutableStateOf<String?>(null) }
     var startupRetry by remember { mutableIntStateOf(0) }
     var startupRecovery by rememberSaveable { mutableStateOf(false) }
+    var unreadable by remember { mutableStateOf(false) }
+    var confirmFresh by remember { mutableStateOf(false) }
+    var startFresh by remember { mutableStateOf(false) }
     LaunchedEffect(store, startupRetry) {
         startupError = null
         try {
-            initialSubscriptions = withContext(Dispatchers.IO) { store.read() }
+            initialSubscriptions = withContext(Dispatchers.IO) {
+                if (startFresh) {
+                    val runtime = VpnRuntimeBridge.snapshot(appContext)
+                    check(runtime.available && !runtime.running) { "Отключите VPN перед восстановлением" }
+                    store.startFreshAfterFailure()
+                }
+                store.read()
+            }
         } catch (cancel: CancellationException) { throw cancel }
         catch (error: Exception) {
-            startupError = error.message ?: "Не удалось прочитать подписки"
+            unreadable = error is UnreadableSubscriptions || startFresh
+            startupError = if (startFresh) "Не удалось начать заново. Отключите VPN и повторите попытку."
+                else error.message ?: "Не удалось прочитать подписки"
+        } finally {
+            startFresh = false
         }
     }
     val initial = initialSubscriptions
@@ -206,18 +221,47 @@ fun HomeScreen(
             }, allowUnreadableRecovery = true)
             return
         }
+        if (confirmFresh) {
+            val cancel = remember { FocusRequester() }
+            AlertDialog(
+                onDismissRequest = { confirmFresh = false },
+                title = { Text("Начать с пустого списка?") },
+                text = { Text("Нечитаемые данные останутся в приложении отдельно. Вернуть их без ключа может быть невозможно. Подписку можно будет снова отправить с телефона или восстановить из файла.") },
+                dismissButton = {
+                    TextButton(onClick = { confirmFresh = false }, modifier = Modifier.focusRequester(cancel).tvFocusRing()) {
+                        Text("Отмена")
+                    }
+                    LaunchedEffect(Unit) { cancel.requestFocus() }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        confirmFresh = false
+                        startFresh = true
+                        startupRetry++
+                    }, modifier = Modifier.tvFocusRing()) { Text("Начать заново") }
+                }
+            )
+        }
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(Modifier.fillMaxSize().padding(24.dp),
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
                 verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 if (startupError == null) CircularProgressIndicator()
                 else {
+                    val retry = remember { FocusRequester() }
+                    LaunchedEffect(Unit) { retry.requestFocus() }
                     Text(startupError.orEmpty(), color = MaterialTheme.colorScheme.error)
-                    TextButton(onClick = { startupRetry++ }, modifier = Modifier.tvFocusRing()) {
+                    TextButton(onClick = { startupRetry++ }, modifier = Modifier.focusRequester(retry).tvFocusRing()) {
                         Text("Повторить")
                     }
                     TextButton(onClick = { startupRecovery = true }, modifier = Modifier.tvFocusRing()) {
                         Text("Восстановить из резервной копии")
+                    }
+                    if (unreadable) TextButton(onClick = { confirmFresh = true }, modifier = Modifier.tvFocusRing()) {
+                        Text("Начать заново")
+                    }
+                    if (vpnStatus != "disconnected" && vpnStatus != "error") {
+                        TextButton(onClick = onStopVpn, modifier = Modifier.tvFocusRing()) { Text("Отключить VPN") }
                     }
                 }
             }
