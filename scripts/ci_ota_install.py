@@ -259,6 +259,8 @@ class Ui:
                 horizontal = "DPAD_RIGHT" if dx >= 0 else "DPAD_LEFT"
                 vertical = "DPAD_DOWN" if dy >= 0 else "DPAD_UP"
                 preferred = [horizontal, vertical] if abs(dx) >= abs(dy) else [vertical, horizontal]
+                if max(box[0], goal[0]) < min(box[2], goal[2]) and (box[3] <= goal[1] or goal[3] <= box[1]):
+                    preferred = [vertical, horizontal]
                 choices = preferred + ["DPAD_DOWN", "DPAD_UP", "DPAD_RIGHT", "DPAD_LEFT"]
                 identity = (focused.get("bounds"), focused.get("text"), focused.get("content-desc"), target.get("bounds"))
                 used = tried.setdefault(identity, set())
