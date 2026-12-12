@@ -1438,8 +1438,9 @@ fun HomeScreen(
         LaunchedEffect(availableUpdate!!.version) {
             prefs.edit().putLong(UpdatePromptPolicy.LAST_SHOWN, System.currentTimeMillis()).apply()
         }
-        val signingMismatch by produceState(false, appContext, availableUpdate!!.version) {
-            value = withContext(Dispatchers.IO) { PhantomUpdates.hasOfficialSigningCertificate(appContext) == false }
+        var signingMismatch by remember(appContext, availableUpdate!!.version) { mutableStateOf(false) }
+        LaunchedEffect(appContext, availableUpdate!!.version) {
+            signingMismatch = withContext(Dispatchers.IO) { PhantomUpdates.hasOfficialSigningCertificate(appContext) == false }
         }
         AppUpdateSheet(
             release = availableUpdate!!,

@@ -420,9 +420,19 @@ def stage_previous(path, info, receipt):
 
 def seed_ui_data(ui, baseline_version, inspect_private=True):
     launcher_recovered = False
+    offer_deferred = False
 
-    def dismiss_baseline_launcher_anr(tree):
-        nonlocal launcher_recovered
+    def dismiss_baseline_obstruction(tree):
+        nonlocal launcher_recovered, offer_deferred
+        if ui.remote and not offer_deferred and ui.named(tree, "Обновление Phantom", {PACKAGE}) is not None:
+            update = ui.named(tree, "Обновить", {PACKAGE})
+            assert update is not None and update.get("enabled") == "true"
+            assert ui.named(tree, "Другая подпись приложения", {PACKAGE}) is None
+            assert ui.named(tree, "Позже", {PACKAGE}) is not None
+            ui.capture("baseline-early-offer", tree)
+            adb("shell", "input", "keyevent", "KEYCODE_BACK")
+            offer_deferred = True
+            return True
         if launcher_recovered:
             return False
         titles = [n for n in tree.iter("node") if n.get("package") == "android" and
@@ -456,7 +466,7 @@ def seed_ui_data(ui, baseline_version, inspect_private=True):
                                 "-a", "android.intent.action.VIEW", "-d", uri]))
         # Dismiss at most one verified launcher obstruction within the existing
         # iteration budget; never reimport or restart the already seeded app.
-        ui.scroll_to(name, obstruction=dismiss_baseline_launcher_anr)
+        ui.scroll_to(name, obstruction=dismiss_baseline_obstruction)
     ui.tap("Главная")
     chosen = FIXTURE_NAME if inspect_private else "OtaOtherOwner"
     # The UI-only TV proof deliberately picks the second owner, so an OTA
