@@ -28,7 +28,7 @@ internal object VpnProfileSnapshotStore {
             check(target.setLastModified(System.currentTimeMillis())) { "Не удалось закрепить профиль VPN" }
             return id
         }
-        val encrypted = SubscriptionCipher(context).encrypt(raw).toByteArray(Charsets.UTF_8)
+        val encrypted = SubscriptionCipher(context).protectSnapshot(raw).toByteArray(Charsets.UTF_8)
         require(encrypted.size <= MAX_ENCRYPTED_BYTES) { "Профиль VPN слишком большой" }
         val temp = File.createTempFile("snapshot-", ".tmp", dir)
         try {

@@ -195,18 +195,20 @@ fun HomeScreen(
     LaunchedEffect(store, startupRetry) {
         startupError = null
         try {
-            initialSubscriptions = withContext(Dispatchers.IO) {
-                if (startFresh) {
-                    val runtime = VpnRuntimeBridge.snapshot(appContext)
-                    check(runtime.available && !runtime.running) { "Отключите VPN перед восстановлением" }
-                    store.startFreshAfterFailure()
+            if (startFresh) {
+                val runtime = withContext(Dispatchers.IO) { VpnRuntimeBridge.snapshot(appContext) }
+                if (!runtime.available || runtime.running || runtime.blocking || runtime.status == PhantomVpnService.STATUS_STARTING) {
+                    startupError = if (!runtime.available) "Не удалось проверить состояние VPN. Повторите попытку."
+                        else "Отключите VPN перед восстановлением"
+                    return@LaunchedEffect
                 }
-                store.read()
+                withContext(Dispatchers.IO) { store.startFreshAfterFailure() }
             }
+            initialSubscriptions = withContext(Dispatchers.IO) { store.read() }
         } catch (cancel: CancellationException) { throw cancel }
         catch (error: Exception) {
             unreadable = error is UnreadableSubscriptions || startFresh
-            startupError = if (startFresh) "Не удалось начать заново. Отключите VPN и повторите попытку."
+            startupError = if (startFresh) "Не удалось сохранить новый список. Проверьте свободное место и доступность ключа после перезапуска устройства."
                 else error.message ?: "Не удалось прочитать подписки"
         } finally {
             startFresh = false
@@ -226,7 +228,7 @@ fun HomeScreen(
             AlertDialog(
                 onDismissRequest = { confirmFresh = false },
                 title = { Text("Начать с пустого списка?") },
-                text = { Text("Нечитаемые данные останутся в приложении отдельно. Вернуть их без ключа может быть невозможно. Подписку можно будет снова отправить с телефона или восстановить из файла.") },
+                text = { Text("Выбор сервера сбросится. Нечитаемые данные останутся в приложении отдельно. Вернуть их без ключа может быть невозможно. Подписку можно будет снова отправить с телефона или восстановить из файла.") },
                 dismissButton = {
                     TextButton(onClick = { confirmFresh = false }, modifier = Modifier.focusRequester(cancel).tvFocusRing()) {
                         Text("Отмена")

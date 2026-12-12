@@ -143,7 +143,11 @@ class SubscriptionFailureRecoveryTest {
         val store = SubscriptionStore(context)
         val id = store.deviceId()
         prefs.edit().putString("subscriptions", "bad-one").putString("subscriptions_previous", "bad-two").commit()
+        val settings = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
+        settings.edit().putString("vpn_last_profile_ref", "old").putBoolean("connect_on_boot", true).commit()
         store.startFreshAfterFailure()
+        assertFalse(settings.contains("vpn_last_profile_ref"))
+        assertTrue(settings.getBoolean("connect_on_boot", false))
         assertTrue(SubscriptionStore(context).read().isEmpty())
         assertEquals(id, store.deviceId())
         val raw = JSONObject(File(context.noBackupFilesDir, "subscription-recovery").listFiles()!!.single().readText())
@@ -162,7 +166,9 @@ class SubscriptionFailureRecoveryTest {
         val server = original.servers.single()
         val list = original.copy(servers = List(200) { server.copy(id = "s$it", name = "Server $it") })
         val plain = JSONArray().put(store.backupJson(list)).toString()
-        val protected = SubscriptionCipher(context).envelope(plain, null, false)
+        val protected = SubscriptionCipher(context).protectSnapshot(plain, null, false) {
+            throw java.security.ProviderException("Simulated oversized GCM operation")
+        }
         val prefs = context.getSharedPreferences("phantom_data", Context.MODE_PRIVATE)
         prefs.edit().putString("subscriptions", protected).commit()
         val updated = SubscriptionStore(context).update { it.map { owner -> owner.copy(selectedServerId = "s5") } }
@@ -171,5 +177,32 @@ class SubscriptionFailureRecoveryTest {
         val index = protected.lastIndexOf(':') + 22
         val changed = protected.replaceRange(index, index + 1, if (protected[index] == 'a') "b" else "a")
         assertThrows(Exception::class.java) { SubscriptionCipher(context).decrypt(changed) }
+    }
+
+    @Test fun tvPublishedZipCanBeReopenedAfterLocalPreferencesAreGone() {
+        org.junit.Assume.assumeTrue(android.os.Build.VERSION.SDK_INT >= 29)
+        val sender = context()
+        val subscription = sample()
+        SubscriptionStore(sender).write(listOf(subscription))
+        val result = TvBackupFiles.export(sender)
+        assertTrue(result.startsWith("Загрузки/Phantom/"))
+        val filename = result.substringBefore(" ·").substringAfterLast('/')
+        val resolver = sender.contentResolver
+        val downloads = android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        val uri = resolver.query(downloads, arrayOf("_id"), "_display_name = ?", arrayOf(filename), null)!!.use {
+            assertEquals(1, it.count)
+            assertTrue(it.moveToFirst())
+            android.content.ContentUris.withAppendedId(downloads, it.getLong(0))
+        }
+        try {
+            val fresh = context()
+            val manual = TvBackupFiles.importDocument(fresh, uri)
+            assertEquals(subscription.id, manual.snapshot.subscriptions.getJSONObject(0).getString("id"))
+            assertTrue(TvBackupFiles.findNewest(fresh).source.endsWith(filename))
+            assertEquals(1, PhantomBackup.restore(fresh, manual.snapshot))
+            assertEquals(listOf(subscription), SubscriptionStore(fresh).read())
+        } finally {
+            resolver.delete(uri, null, null)
+        }
     }
 }

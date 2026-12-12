@@ -99,10 +99,12 @@ internal class SubscriptionCipher(private val context: Context) {
 
     // Some TV keystores accept a complete collection for encryption but cannot
     // decrypt a large GCM operation. Preserve v1/v2 wherever round trips work.
-    internal fun protectSnapshot(plain: String, id: String? = selectedId(),
-        recovery: Boolean = false): String {
+    fun protectSnapshot(plain: String): String = protectSnapshot(plain, selectedId(), false)
+
+    internal fun protectSnapshot(plain: String, id: String?, recovery: Boolean,
+        direct: () -> String = { encryptWith(plain, id, recovery) }): String {
         try {
-            val value = encryptWith(plain, id, recovery)
+            val value = direct()
             check(SubscriptionCipher(context).decrypt(value) == plain)
             return value
         } catch (failure: Exception) {
@@ -113,7 +115,7 @@ internal class SubscriptionCipher(private val context: Context) {
 
     // Only the random per-snapshot key passes through AndroidKeyStore.
     // Bind the exact wrapped key to the payload, and authenticate before parsing.
-    internal fun envelope(plain: String, id: String?, recovery: Boolean): String {
+    private fun envelope(plain: String, id: String?, recovery: Boolean): String {
         val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
         val wrapped = encryptWith("snapshot:" + Base64.encodeToString(key.encoded, Base64.NO_WRAP), id, recovery)
         val gcm = Cipher.getInstance("AES/GCM/NoPadding")

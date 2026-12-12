@@ -13,6 +13,7 @@ class SubscriptionStore(context: Context) {
     private val recoveryDirectory = java.io.File(context.noBackupFilesDir, "subscription-recovery")
     private val prefs = context.getSharedPreferences("phantom_data", Context.MODE_PRIVATE)
 
+    private val settings = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
     private val cipher = SubscriptionCipher(context)
 
     companion object {
@@ -110,20 +111,18 @@ class SubscriptionStore(context: Context) {
 
     // Explicit confirmation only. A transient failure must never reset a
     // collection that has become readable since the dialog was opened.
-    internal fun startFreshAfterFailure() = synchronized(lock) {
-        try {
-            readLocked()
-            return@synchronized
-        } catch (_: UnreadableSubscriptions) {
-            restoreBackup(JSONArray(), null, recoverUnreadableStore = true) {}
+    internal fun startFreshAfterFailure() {
+        restoreBackup(JSONArray(), null, recoverUnreadableStore = true, onlyIfUnreadable = true) {
+            DurablePreferences.write(settings, mapOf("vpn_last_profile_ref" to null, "vpn_last_profile" to null,
+                "selected_server_id" to null, "selected_subscription_id" to null, "pinned_sub_id" to null))
         }
-        Unit
     }
 
     /** Roll back reported settings/write failures; recovery never deletes existing keys. */
     internal fun restoreBackup(incoming: JSONArray, deviceId: String?,
         recoverUnreadableStore: Boolean = false,
         exportSettings: JSONObject = JSONObject(),
+        onlyIfUnreadable: Boolean = false,
         saveSettings: () -> Unit): List<Subscription> = synchronized(lock) {
         val before = mapOf(CURRENT to prefs.getString(CURRENT, null),
             PREVIOUS to prefs.getString(PREVIOUS, null), "device_id" to prefs.getString("device_id", null))
@@ -133,6 +132,7 @@ class SubscriptionStore(context: Context) {
             unreadable = true
             emptyList()
         }
+        if (onlyIfUnreadable && !unreadable) return@synchronized current
         val merged = PhantomBackup.merge(JSONArray(current.map(::toJson)), incoming)
         PhantomBackupArchive.requireExportable(merged, exportSettings, deviceId ?: before["device_id"])
         val decoded = decode(merged.toString())

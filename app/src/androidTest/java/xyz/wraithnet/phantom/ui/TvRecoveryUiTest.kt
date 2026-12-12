@@ -29,7 +29,7 @@ import xyz.wraithnet.phantom.data.Subscription
 import xyz.wraithnet.phantom.data.SubscriptionStore
 import xyz.wraithnet.phantom.ui.home.HomeScreen
 
-@OptIn(ExperimentalTestApi::class)
+@OptIn(ExperimentalTestApi::class, androidx.compose.ui.ExperimentalComposeUiApi::class)
 @RunWith(AndroidJUnit4::class)
 class TvRecoveryUiTest {
     @get:Rule val compose = createComposeRule()

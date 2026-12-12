@@ -202,7 +202,8 @@ object PhantomBackup {
     fun restore(context: Context, snapshot: Snapshot, recoverUnreadableStore: Boolean = false): Int {
         val settings = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
         val runtime = VpnRuntimeBridge.snapshot(context)
-        require(runtime.available && !runtime.running) {
+        require(runtime.available && !runtime.running && !runtime.blocking &&
+            runtime.status != xyz.wraithnet.phantom.service.PhantomVpnService.STATUS_STARTING) {
             "Отключите VPN перед восстановлением"
         }
         verifySubscriptions(snapshot.subscriptions)
