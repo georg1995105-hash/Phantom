@@ -16,10 +16,10 @@ on:
         type: string
         required: false
       ota_mode:
-        description: 'OTA UI proof; published/full/fresh require this exact APK in latest; published-full uses .44 phone only'
+        description: 'candidate-upgrade: signed APK over .62 on TV via ADB. Published/full/fresh require latest. Published-full uses .44 phone only.'
         type: choice
         default: none
-        options: [none, resume-fixture, published, published-full, fresh-full]
+        options: [none, resume-fixture, published, published-full, fresh-full, candidate-upgrade]
       device_filter:
         description: "Run all applicable devices, or repeat one failed device without retesting passed APK evidence"
         type: choice
@@ -69,8 +69,12 @@ jobs:
         run: |
           set -euo pipefail
           mode=${OTA_MODE:-none}
-          case "$mode" in none|resume-fixture|published|published-full|fresh-full) ;; *) exit 1 ;; esac
-          if [[ "$mode" == published-full ]]; then
+          case "$mode" in none|resume-fixture|published|published-full|fresh-full|candidate-upgrade) ;; *) exit 1 ;; esac
+          if [[ "$mode" == candidate-upgrade ]]; then
+            test "$DEVICE_FILTER" = tv
+            test "$BASELINE_TAG" = v0.3.62
+            [[ -n "$SOURCE" && -n "$RUN_ID" && -n "$EXPECTED_APK_SHA256" ]]
+          elif [[ "$mode" == published-full ]]; then
             test "$BASELINE_TAG" = v0.3.44
             test "$DEVICE_FILTER" = phone
           elif [[ "$mode" == published || "$mode" == resume-fixture ]]; then
@@ -681,10 +685,11 @@ jobs:
           python3 scripts/ci_device_ready.py --evidence "$evidence"
           test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = "$OTA_API"
           adb shell df -k /data > "$evidence/data-before.txt"
-          args=("$OTA_MODE" --form-factor "$OTA_DEVICE" --target signed/Phantom.apk --target-sha256 "${APK_DIGEST#sha256:}" --reset-fixture)
+          args=("$OTA_MODE" --form-factor "$OTA_DEVICE" --target signed/Phantom.apk --target-sha256 "${APK_DIGEST#sha256:}")
           case "$OTA_MODE" in
-            resume-fixture|published|published-full) args+=(--previous previous-ota.apk --kill-before-return) ;;
-            fresh-full) ;;
+            candidate-upgrade) args+=(--previous previous-ota.apk) ;;
+            resume-fixture|published|published-full) args+=(--reset-fixture --previous previous-ota.apk --kill-before-return) ;;
+            fresh-full) args+=(--reset-fixture) ;;
             *) printf 'Refusing unspecified OTA scenario: %s\n' "$OTA_MODE" >&2; exit 1 ;;
           esac
           if [[ "$OTA_MODE" == published && "$OTA_DEVICE" == phone && "$BASELINE_TAG" == v0.3.47 ]]; then
@@ -694,7 +699,7 @@ jobs:
           SH
           bash -n "$RUNNER_TEMP/ota-ui-check.sh"
 
-      - name: Exercise the exact APK through the system installer on ${{ matrix.device }}
+      - name: Exercise the exact APK on ${{ matrix.device }} (${{ needs.resolve.outputs.ota_mode }})
         env:
           # Only the host-side release metadata request uses this read-only
           # token. APK URLs and Android device requests remain unauthenticated.

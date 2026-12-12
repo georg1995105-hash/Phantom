@@ -1438,6 +1438,9 @@ fun HomeScreen(
         LaunchedEffect(availableUpdate!!.version) {
             prefs.edit().putLong(UpdatePromptPolicy.LAST_SHOWN, System.currentTimeMillis()).apply()
         }
+        val signingMismatch by produceState(false, appContext, availableUpdate!!.version) {
+            value = withContext(Dispatchers.IO) { PhantomUpdates.hasOfficialSigningCertificate(appContext) == false }
+        }
         AppUpdateSheet(
             release = availableUpdate!!,
             downloading = otaDownload,
@@ -1450,7 +1453,7 @@ fun HomeScreen(
             onMinimize = { showOtaSheet = false; otaMinimized = true; otaDismissed = true },
             onUpdate = { softTap(); startOtaInstall() },
             onDownloadInBrowser = { availableUpdate?.downloadUrl?.let(::openUrl) },
-            signingMismatch = PhantomUpdates.hasOfficialSigningCertificate(context) == false,
+            signingMismatch = signingMismatch,
             onOpenBackup = {
                 showOtaSheet = false
                 otaDismissed = true

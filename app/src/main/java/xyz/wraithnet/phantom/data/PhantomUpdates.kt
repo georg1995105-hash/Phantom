@@ -9,7 +9,6 @@ import xyz.wraithnet.phantom.service.PhantomVpnService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -76,30 +75,12 @@ object PhantomUpdates {
         "https://github.com/georg1995105-hash/Phantom/releases/latest/download/phantom-universal-release.apk"
     private val supportedAbis = setOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
 
-    // Official production signing certificate. Android package updates are
-    // impossible across unrelated signing keys, even for the same package name.
-    private const val OFFICIAL_CERT_SHA256 =
-        "86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca"
-
-    /** null = cannot determine; false = existing install must be backed up and migrated. */
-    @Suppress("DEPRECATION")
-    fun hasOfficialSigningCertificate(context: Context): Boolean? = runCatching {
-        val pm = context.packageManager
-        val digest = OFFICIAL_CERT_SHA256.chunked(2)
-            .map { it.toInt(16).toByte() }.toByteArray()
-        if (Build.VERSION.SDK_INT >= 28) {
-            // Recognizes valid Android signing-key rotation history as well.
-            pm.hasSigningCertificate(context.packageName, digest,
-                PackageManager.CERT_INPUT_SHA256)
-        } else {
-            val installed = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
-            installed.signatures.orEmpty().any { signature ->
-                MessageDigest.getInstance("SHA-256").digest(signature.toByteArray())
-                    .contentEquals(digest)
-            }
+    fun hasOfficialSigningCertificate(context: Context): Boolean? =
+        when (OtaSignatures.status(OtaSignatures.installed(context)?.signers.orEmpty())) {
+            OtaSignatures.Status.OFFICIAL_KEY -> true
+            OtaSignatures.Status.OTHER_KEY -> false
+            OtaSignatures.Status.UNKNOWN -> null
         }
-    }.getOrNull()
-
 
     // One official installer, independent of Android CPU architecture and
     // device type. The APK includes ARM64, ARM32, x86 and x86_64.
@@ -202,12 +183,11 @@ object PhantomUpdates {
     private fun protectedCacheNames(context: Context, release: PhantomRelease): Set<String> = buildSet {
         addAll(installingCacheNames.keys)
         add(cacheName(release))
-        add("phantom-${release.version}-${release.sha256.take(12)}.part")
+        addAll(recoveryNames(release))
+        add(fullPartName(release))
         release.delta?.let {
             add("delta-${release.version}-${it.sha256.take(16)}.apkdelta")
             add("delta-${release.version}-${it.sha256.take(16)}.apkdelta.part")
-            add(reconstructedName(release))
-            add(reconstructedName(release) + ".rebuild")
         }
         for (key in listOf("permission_request", "installer_record")) {
             runCatching {
@@ -243,8 +223,16 @@ object PhantomUpdates {
         return "phantom-${release.version}-${release.sha256}.apk"
     }
 
+    internal fun checkingName(release: PhantomRelease) = cacheName(release).removeSuffix(".apk") + ".checking.apk"
+
     private fun reconstructedName(release: PhantomRelease) =
         "delta-rebuilt-${release.version}-${release.sha256.take(16)}.apk"
+
+    private fun fullPartName(release: PhantomRelease) =
+        "phantom-${release.version}-${release.sha256.take(12)}.part"
+
+    internal fun recoveryNames(release: PhantomRelease) = listOf(
+        checkingName(release), reconstructedName(release), reconstructedName(release) + ".rebuild")
 
     private fun cachedApk(context: Context, release: PhantomRelease): File =
         File(File(context.cacheDir, "updates").apply { mkdirs() }, cacheName(release))
@@ -264,9 +252,6 @@ object PhantomUpdates {
         }
         requireArtifact(digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) } == release.sha256) {
             "Контрольная сумма APK не совпадает"
-        }
-        check(hasOfficialSigningCertificate(context) == true) {
-            "Не удалось подтвердить официальную подпись установленного приложения. Скачанный APK сохранён."
         }
         verifyApk(context, file, release.version)
     }
@@ -480,6 +465,9 @@ object PhantomUpdates {
     ): File {
         downloadMutex.lock()
         try {
+            check(hasOfficialSigningCertificate(context) == true) {
+                "Не удалось подтвердить подпись установленного приложения. Повторите проверку."
+            }
             val cached = cachedApk(context, release)
             val directory = cached.parentFile!!
             synchronized(cacheOwnershipLock) {
@@ -500,8 +488,33 @@ object PhantomUpdates {
                         throw FileSystemException(cached, reason = "Не удалось убрать повреждённый APK")
                 }
             }
+            // Retry complete bytes before any network request, even if a newer
+            // metadata response no longer advertises a delta for this base.
             val patch = release.delta
-            if (patch != null && hasOfficialSigningCertificate(context) == true) {
+            val checking = File(directory, checkingName(release))
+            val temp = File(directory, fullPartName(release))
+            val candidates = recoveryNames(release).map { File(directory, it) } +
+                listOfNotNull(temp.takeIf { it.isFile && it.length() == release.sizeBytes })
+            for (saved in candidates) {
+                if (!saved.isFile) continue
+                if (saved != checking && !saved.renameTo(checking))
+                    throw FileSystemException(saved, checking, "Не удалось подготовить APK")
+                try {
+                    onStatus?.invoke("Проверяем ранее скачанный APK")
+                    verifyReleaseFile(context, checking, release)
+                    PhantomDelta.publishVerifiedFile(checking, cached)
+                    patch?.let {
+                        val name = "delta-${release.version}-${it.sha256.take(16)}.apkdelta"
+                        File(directory, name).delete()
+                        File(directory, "$name.part").delete()
+                    }
+                    onProgress(100)
+                    return cached
+                } catch (_: InvalidUpdateArtifact) {
+                    if (!checking.delete()) throw FileSystemException(checking, reason = "Не удалось убрать повреждённый APK")
+                }
+            }
+            if (patch != null) {
                 try {
                     onStatus?.invoke("Загружаем только изменения")
                     return downloadAndApplyDelta(context, release, patch,
@@ -535,8 +548,6 @@ object PhantomUpdates {
             }
             val target = cached
             // Hash-qualified cache avoids mixing different version or asset content.
-            val temp = File(directory, "phantom-" + release.version + "-" +
-                release.sha256.take(12) + ".part")
             if (temp.length() > size && !temp.delete())
                 throw FileSystemException(temp, reason = "Не удалось убрать повреждённую загрузку")
             val required = storageRequired(context, release, (size - temp.length()).coerceAtLeast(0), false)
@@ -615,8 +626,11 @@ object PhantomUpdates {
                 requireArtifact(hash == release.sha256) {
                     "Контрольная сумма APK не совпадает"
                 }
-                verifyApk(context, temp, release.version)
-                PhantomDelta.publishVerifiedFile(temp, target)
+                // Some Android package parsers require an .apk suffix for signing info.
+                // Keep unverified bytes separate from the installable cache entry.
+                if (!temp.renameTo(checking)) throw FileSystemException(temp, checking, "Не удалось подготовить APK")
+                verifyApk(context, checking, release.version)
+                PhantomDelta.publishVerifiedFile(checking, target)
                 onProgress(100)
                 VpnEventLog.record(context, "update",
                     "APK: получено $transferred байт; загрузка ${downloadedAt - startedAt} мс; " +
@@ -626,6 +640,7 @@ object PhantomUpdates {
                 // On a transport error keep the hash-qualified partial asset
                 // so the next attempt may resume safely using HTTP Range.
                 if (error is InvalidUpdateArtifact) {
+                    checking.delete()
                     temp.delete()
                 }
                 VpnEventLog.record(context, "update",
@@ -668,26 +683,6 @@ object PhantomUpdates {
         val job = currentCoroutineContext()
         val operationStarted = SystemClock.elapsedRealtime()
         var transferredBytes = 0L
-
-        // A verified output may remain after an operational rename failure.
-        // Reuse it before reserving space for another reconstruction or download.
-        for (saved in listOf(reconstructed, File(directory, reconstructed.name + ".rebuild"))) {
-            if (!saved.isFile) continue
-            try {
-                onStatus?.invoke("Проверяем восстановленный APK")
-                verifyReleaseFile(context, saved, release)
-                PhantomDelta.publishVerifiedFile(saved, target)
-                onProgress(100)
-                VpnEventLog.record(context, "update", "Восстановленный APK из кэша: получено 0 байт; " +
-                    "проверка ${SystemClock.elapsedRealtime() - operationStarted} мс")
-                patchFile.delete()
-                patchPart.delete()
-                return target
-            } catch (_: InvalidUpdateArtifact) {
-                if (!saved.delete()) throw FileSystemException(saved,
-                    reason = "Не удалось убрать повреждённое восстановление APK")
-            }
-        }
 
         fun verifiedPatch(file: File): Boolean = file.length() == delta.sizeBytes &&
             PhantomDelta.sha256(file).joinToString("") {
@@ -800,13 +795,12 @@ object PhantomUpdates {
     @Suppress("DEPRECATION")
     private fun verifyApk(context: Context, file: File, expectedVersion: String) {
         val pm = context.packageManager
-        val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES
-            else PackageManager.GET_SIGNATURES
-        @Suppress("DEPRECATION")
-        val archive = pm.getPackageArchiveInfo(file.absolutePath, flags)
-            ?: throw InvalidUpdateArtifact("Установочный пакет повреждён")
-        @Suppress("DEPRECATION")
-        val current = pm.getPackageInfo(context.packageName, flags)
+        val candidate = OtaSignatures.archive(pm, file)
+            ?: error("Android не смог прочитать APK. Повторите проверку, файл сохранён.")
+        val installed = OtaSignatures.installed(context)
+            ?: error("Android не смог прочитать данные приложения. Повторите проверку.")
+        val archive = candidate.info
+        val current = installed.info
         requireArtifact(archive.packageName == context.packageName) {
             "Идентификатор приложения в APK не совпадает"
         }
@@ -820,19 +814,14 @@ object PhantomUpdates {
         requireArtifact(archiveCode > installedCode) {
             "Скачанная версия не новее установленной"
         }
-        val currentKeys = if (Build.VERSION.SDK_INT >= 28)
-            current.signingInfo?.apkContentsSigners?.map { it.toCharsString() }?.toSet()
-            else current.signatures?.map { it.toCharsString() }?.toSet()
-        val nextKeys = if (Build.VERSION.SDK_INT >= 28)
-            archive.signingInfo?.apkContentsSigners?.map { it.toCharsString() }?.toSet()
-            else archive.signatures?.map { it.toCharsString() }?.toSet()
-        check(!currentKeys.isNullOrEmpty() && hasOfficialSigningCertificate(context) == true) {
-            "Не удалось подтвердить подпись установленного приложения. Скачанный APK сохранён."
+        check(installed.signers.isNotEmpty() && candidate.signers.isNotEmpty()) {
+            "Android не вернул сертификат. Повторите проверку. Удалять приложение не нужно."
         }
-        requireArtifact(!nextKeys.isNullOrEmpty() && currentKeys == nextKeys) {
-            "Подпись обновления не совпадает с установленным приложением. " +
-                "Сначала сохраните подписки и настройки: Настройки → Резервная копия. " +
-                "Android не позволяет обновить приложение с другим ключом подписи."
+        check(OtaSignatures.status(installed.signers) == OtaSignatures.Status.OFFICIAL_KEY) {
+            "Подпись установленного приложения отличается от официальной."
+        }
+        requireArtifact(candidate.signers == installed.signers) {
+            "Подпись скачанного APK не прошла проверку. Установка отменена. Скачайте обновление заново."
         }
     }
 

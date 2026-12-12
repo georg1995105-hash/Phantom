@@ -956,8 +956,7 @@ internal fun AppUpdateSheet(
     val tv = isTelevision()
     val maxHeight = (LocalConfiguration.current.screenHeightDp.dp *
         (if (tv) 0.80f else 0.82f)).coerceAtLeast(280.dp)
-    val blocked = signingMismatch ||
-        error?.startsWith("Подпись обновления не совпадает") == true
+    val blocked = signingMismatch
     val sheetBody: @Composable () -> Unit = {
         Column(
             Modifier.fillMaxWidth().heightIn(max = maxHeight)
