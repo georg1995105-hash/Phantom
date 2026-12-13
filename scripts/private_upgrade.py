@@ -1,6 +1,10 @@
 """Disposable emulator proof. No access credential or owner data on the runner."""
 from pathlib import Path
+import hashlib
+import json
 import re
+import secrets
+import shlex
 import subprocess
 import time
 from xml.etree import ElementTree
@@ -13,7 +17,7 @@ def adb(*args):
 
 
 def ui(label, *, scroll=False, click=False):
-    for attempt in range(14):
+    for attempt in range(24):
         path = f"/sdcard/private-proof-{time.monotonic_ns()}.xml"
         adb("shell", "uiautomator", "dump", path)
         try:
@@ -23,7 +27,8 @@ def ui(label, *, scroll=False, click=False):
         if "</hierarchy>" in result:
             tree = ElementTree.fromstring(result[:result.index("</hierarchy>") + 12])
             for node in tree.iter("node"):
-                if label in (node.get("text"), node.get("content-desc")):
+                values = (node.get("text", "") + "\n" + node.get("content-desc", "")).splitlines()
+                if node.get("package") == PKG and label in values:
                     if click:
                         x, y, x1, y1 = map(int, re.findall(r"\d+", node.get("bounds")))
                         adb("shell", "input", "tap", str((x+x1)//2), str((y+y1)//2))
@@ -43,23 +48,109 @@ def installed():
     return int(re.search(r"versionCode=(\d+)", info)[1]), re.search(r"versionName=(\S+)", info)[1]
 
 
+def verify_tun_transfer(host="198.18.0.1"):
+    # A separate Android UID enters TUN. This synthetic address exists only
+    # behind the XHTTP peer, so a direct request cannot pass the check.
+    payload = secrets.token_bytes(1048576)
+    request = (f"POST /VpnTransfer HTTP/1.1\r\nHost: {host}:34301\r\n"
+               f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode() + payload
+    started = time.monotonic()
+    response = subprocess.run(["adb", "shell", "-T", "toybox", "nc", "-w", "5", "-W", "12", host, "34301"],
+                              input=request, capture_output=True, timeout=25)
+    headers, _, body = response.stdout.partition(b"\r\n\r\n")
+    if (response.returncode != 0 or not re.match(rb"HTTP/1\.[01] 200\b", headers) or
+            body != hashlib.sha256(payload).digest() * 32768):
+        raise AssertionError(f"Android TUN transfer failed: code={response.returncode}, bytes={len(body)}, "
+                             f"stderr={response.stderr[:150]!r}")
+    print(f"Signed APK: Android TUN transferred 1 MiB up and down via XHTTP in {time.monotonic() - started:.2f}s",
+          flush=True)
+
+
+def snapshot():
+    # Only the disposable emulator's VPN state and interface names need root.
+    # Never print preference contents. Data probes run as the independent shell UID.
+    links = adb("shell", "su", "0", "ip", "-o", "link", "show")
+    names = re.findall(r"(?m)^\d+:\s+([^\s:@]+)(?:@[^:]+)?:", links)
+    assert "lo" in names, "No readable Android interface table"
+    tun = any(re.fullmatch(r"tun\d+", name) for name in names)
+    path = f"/data/user/0/{PKG}/shared_prefs/phantom_preferences.xml"
+    for _ in range(5):
+        try:
+            root = ElementTree.fromstring(adb("shell", "su", "0", "cat", path))
+            return {node.get("name"): node.text or node.get("value") for node in root}, tun
+        except (ElementTree.ParseError, subprocess.CalledProcessError):
+            time.sleep(.1)
+    raise AssertionError("Persisted VPN state unavailable")
+
+
+def active(previous=None):
+    deadline = time.monotonic() + 65
+    while time.monotonic() < deadline:
+        state, tun = snapshot()
+        since = int(state.get("vpn_connected_since_elapsed") or 0)
+        profile = state.get("vpn_last_profile_ref")
+        if (tun and state.get("vpn_status") == "connected" and profile and since > 0
+                and (previous is None or (since > previous[0] and profile == previous[1]))):
+            assert adb("shell", "id", "-u").strip() == "2000"
+            verify_tun_transfer()
+            return since, profile
+        time.sleep(1)
+    raise AssertionError("Expected a fresh TUN connection with the selected XHTTP profile")
+
+
+def stopped():
+    state, tun = snapshot()
+    return (not tun and state.get("vpn_status") == "disconnected"
+            and state.get("vpn_requested") == "false" and state.get("vpn_running") == "false")
+
+
+assert adb("shell", "getprop", "ro.kernel.qemu").strip() == "1", "Disposable emulator required"
+peers = Path("peers.json")
+if not peers.is_file():
+    peers = Path("app/src/androidTest/assets/peers.json")
+fixture = json.loads(peers.read_text())["VLESS-XHTTP"]
 install("previous.apk", "-g")
 old, previous = installed()
-adb("shell", "svc", "wifi", "disable")
-adb("shell", "svc", "data", "disable")
+adb("shell", "appops", "set", PKG, "ACTIVATE_VPN", "allow")
 activity = PKG + "/.MainActivity"
-adb("shell", "am", "start", "-W", "-n", activity, "-a", "android.intent.action.VIEW",
-    "-d", "vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443#PersonalUpgrade")
+adb("shell", shlex.join(["am", "start", "-W", "-n", activity, "-a", "android.intent.action.VIEW",
+                        "-d", fixture + "#PersonalUpgrade"]))
 ui("PersonalUpgrade")
-adb("shell", "am", "force-stop", PKG)
+ui("Подключить VPN", click=True)
+ui("Подключено")
+before = active()
+adb("shell", "input", "keyevent", "KEYCODE_HOME")
 install("signed/Phantom.apk", "-r")
 code, version = installed()
 gradle = Path("selected.gradle").read_text()
 assert code > old and code == int(re.search(r"versionCode = (\d+)", gradle)[1])
 assert version == re.search(r'versionName = "([^"]+)"', gradle)[1]
 print("Upgrade", previous, old, "to", version, code, flush=True)
+# Neither foreground launch nor an ADB service start may help the updated app.
+active(before)
+print("Same XHTTP profile resumed and transferred data before reopening Phantom", flush=True)
 adb("shell", "am", "start", "-W", "-n", activity)
 ui("PersonalUpgrade")
+ui("Отключить VPN", click=True)
+ui("Отключено")
+for _ in range(20):
+    if stopped():
+        break
+    time.sleep(.5)
+else:
+    raise AssertionError("Explicit UI disconnect did not persist")
+
+# A same-version package replacement also sends MY_PACKAGE_REPLACED.
+adb("shell", "input", "keyevent", "KEYCODE_HOME")
+install("signed/Phantom.apk", "-r")
+assert installed() == (code, version)
+for _ in range(15):
+    time.sleep(1)
+    assert stopped(), "Package replacement reactivated a manually stopped VPN"
+adb("shell", "am", "start", "-W", "-n", activity)
+ui("Отключено")
+assert stopped(), "Opening the app reactivated a manually stopped VPN"
+print("Explicit disconnect retained through replacement and relaunch", flush=True)
 ui("Настройки", click=True)
 ui("О приложении", scroll=True, click=True)
 ui("Версия " + version, click=True)
