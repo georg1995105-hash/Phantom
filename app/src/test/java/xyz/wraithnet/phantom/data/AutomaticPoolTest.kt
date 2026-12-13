@@ -37,6 +37,24 @@ class AutomaticPoolTest {
 
     private val exactPool = pool.replace("""["x"]""", """["x1","x2","x3","x4"]""")
 
+    @Test fun reserveRequiresTheExactCommittedOwnerAndOneDistinctAutomaticProfile() {
+        val active = ServerProfile("a", "Manual", "xray", raw = pool.replace("Автовыбор", "Manual"))
+        val auto = ServerProfile("b", "Automatic", "xray", raw = exactPool)
+        val owner = Subscription("sub", "Example", "source", listOf(active, auto))
+        fun backup(item: Subscription = owner, others: List<Subscription> = emptyList(),
+                   raw: String = active.raw, key: String? = VpnResumeProfile.key(owner, active)) =
+            VpnResumeProfile.stallBackup(listOf(item) + others, raw, owner.id, key)
+        assertEquals(auto, backup())
+        assertNull(backup(key = null))
+        assertNull(backup(owner.copy(source = "changed")))
+        assertNull(backup(owner.copy(servers = listOf(auto))))
+        assertNull(backup(owner.copy(servers = listOf(active, auto.copy(raw = pool)))))
+        assertNull(backup(owner.copy(servers = listOf(active, auto, auto.copy(id = "c")))))
+        assertNull(backup(others = listOf(owner.copy(id = "other"))))
+        assertNull(backup(raw = auto.raw, key = VpnResumeProfile.key(owner, auto)))
+        assertNull(backup(raw = "stale"))
+    }
+
     @Test fun onlyComparableDownloadsCanNudgeTheExistingAutoBalancer() {
         fun prepare(enabled: Boolean, rates: Map<String, Long>) =
             VpnProfilePreflight.prepare(exactPool, VpnDnsSettings(), FragmentationOptions(), enabled, rates)

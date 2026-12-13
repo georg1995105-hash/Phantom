@@ -32,6 +32,7 @@ fun PingSettingsScreen(onBack: () -> Unit) {
     var timeout by rememberSaveable { mutableFloatStateOf(LatencyProbe.timeoutMs(context) / 1000f) }
     var autoTuic by rememberSaveable { mutableStateOf(LatencyProbe.autoTuicEnabled(context)) }
     var smoothAuto by rememberSaveable { mutableStateOf(LatencyProbe.smoothAutoEnabled(context)) }
+    var stallAuto by rememberSaveable { mutableStateOf(LatencyProbe.stallAutoEnabled(context)) }
     val tv = isTelevision()
     val tvScroll = Modifier.verticalScroll(rememberScrollState())
     val scope = rememberCoroutineScope()
@@ -115,6 +116,19 @@ fun PingSettingsScreen(onBack: () -> Unit) {
                 }
                 Switch(checked = smoothAuto, onCheckedChange = null)
             }
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 60.dp).tvFocusRing()
+                    .toggleable(value = stallAuto, role = Role.Switch, enabled = !saving,
+                        onValueChange = { stallAuto = it }),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Резерв при зависании XHTTP", fontWeight = FontWeight.SemiBold)
+                    Text("После двух неудачных проверок разрешить переход на «Автовыбор» в той же подписке. Страна выхода может измениться. Вернуться можно вручную.",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Switch(checked = stallAuto, onCheckedChange = null)
+            }
             message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Spacer(Modifier.height(8.dp))
             Button(
@@ -124,9 +138,10 @@ fun PingSettingsScreen(onBack: () -> Unit) {
                         val savedTimeout = timeout.toInt()
                         val savedAuto = autoTuic
                         val savedSmooth = smoothAuto
+                        val savedStall = stallAuto
                         scope.launch {
                             try {
-                                withContext(Dispatchers.IO) { LatencyProbe.configure(context, savedTimeout, savedAuto, savedSmooth) }
+                                withContext(Dispatchers.IO) { LatencyProbe.configure(context, savedTimeout, savedAuto, savedSmooth, savedStall) }
                                 android.widget.Toast.makeText(context, "Параметры пинга сохранены", android.widget.Toast.LENGTH_SHORT).show()
                                 onBack()
                             } catch (cancel: CancellationException) { throw cancel }

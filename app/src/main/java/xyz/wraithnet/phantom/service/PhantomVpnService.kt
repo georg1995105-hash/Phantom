@@ -479,10 +479,10 @@ class PhantomVpnService : VpnService() {
     }
 
     /** Only explicit START may install a new snapshot without rechecking the live collection. */
-    private fun restartLocked(raw: String, command: Long) {
+    private fun restartLocked(raw: String, command: Long, stalled: Boolean = false) {
         fun current() = requested && !destroyed && !revokedByAndroid && command == commandEpoch.get()
         if (!current() || raw.isBlank()) return
-        val verified = runCatching { VpnSettingsBridge.forRetry(this, raw) }
+        val verified = runCatching { VpnSettingsBridge.forRetry(this, raw, stalled) }
         if (!current()) return
         val profile = verified.getOrNull()
         if (profile != null) {
@@ -1120,7 +1120,7 @@ class PhantomVpnService : VpnService() {
                         if (raw.isNotBlank()) {
                             // Reuse the existing protected manual-reload path.
                             // The lifecycle mutex prevents overlapping starts.
-                            restartLocked(raw, epoch)
+                            restartLocked(raw, epoch, stalled = recoverStall && !retry)
                             return@withLock
                         }
                     }

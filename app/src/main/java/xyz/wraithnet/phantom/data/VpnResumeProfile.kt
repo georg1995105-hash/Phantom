@@ -35,6 +35,27 @@ internal object VpnResumeProfile {
         return candidate?.takeIf { ProtocolSupport.isSupported(it.scheme) && it.raw.isNotBlank() }
     }
 
+    /** The optional backup belongs to the committed, still-current subscription.
+     * Never choose between duplicate owners, duplicated routes or unrelated JSON. */
+    fun stallBackup(items: List<Subscription>, raw: String, ownerId: String?, binding: String?): ServerProfile? {
+        if (ownerId == null || binding == null) return null
+        val owner = items.singleOrNull { it.id == ownerId } ?: return null
+        val active = resolve(items, raw, ownerId, binding) ?: return null
+        if (active.raw != raw) return null
+        val target = owner.servers.filter { it.scheme.lowercase() in setOf("xray", "json") }
+            .singleOrNull { server ->
+                if (!server.raw.contains("Автовыбор", ignoreCase = true)) return@singleOrNull false
+                runCatching {
+                    var matched = false
+                    XrayConfigBuilder.tuneAutomaticPool(org.json.JSONObject(server.raw)) { matched = true }
+                    matched
+                }.getOrDefault(false)
+            } ?: return null
+        if (target.id == active.id || target.raw == raw ||
+            owner.servers.count { it.id == target.id } != 1) return null
+        return target.takeIf { match(items, target.raw)?.first?.id == ownerId }
+    }
+
     fun shouldStopOnDelete(deleting: String, activeOwner: String?, activeDigest: String?,
         savedOwner: String?, savedDigest: String?, pendingOwner: String?): Boolean {
         if (activeDigest == null && pendingOwner != null) return pendingOwner == deleting
