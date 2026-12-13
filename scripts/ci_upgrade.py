@@ -869,6 +869,24 @@ tap("Настройки")
 node("Тема оформления")
 node("Светлая")
 screenshot("settings")
+# Both options require deliberate consent and must survive leaving the screen.
+keys = ("smooth_xhttp_auto", "stall_xhttp_auto")
+assert all(read_private_preferences().get(key, "false") == "false" for key in keys)
+tap("Подключение")
+for expected_value in ("true", "false"):
+    tap_in_list("Пинг серверов")
+    node("Проверка пинга")
+    for option in ("Автовыбор XHTTP по трём замерам", "Резерв при зависании XHTTP"):
+        visible_after_scroll(option)
+        tap(option)
+    visible_after_scroll("Сохранить")
+    tap("Сохранить")
+    node("Пинг серверов")
+    actual_flags = read_private_preferences()
+    assert all(actual_flags.get(key) == expected_value for key in keys), "Recovery settings not saved"
+    print("XHTTP settings persisted", expected_value, flush=True)
+tap("Подключение")
+
 # The APK-update action is separate and reachable in About, not on the VPN home.
 tap_in_list("О приложении")
 tap_in_list("Проверить обновление приложения")
