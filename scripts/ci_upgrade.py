@@ -754,9 +754,21 @@ if os.environ.get("PHANTOM_ACTIVE_UPGRADE"):
     verify_tun_transfer()
     before = persisted_state()
     assert before["profile_sha256"] and before["since"] > 0
+    def update_diagnostics(stage):
+        prefs = ET.fromstring(adb("shell", "su", "0", "cat",
+            f"/data/user/0/{PACKAGE}/shared_prefs/phantom_preferences.xml"))
+        flags = {n.get("name"): n.get("value") for n in prefs if n.get("name") in
+                 {"vpn_requested", "vpn_running", "vpn_session_boot", "vpn_connected_since_elapsed"}}
+        snap = persisted_state()
+        print("Update snapshot", stage, flags, snap["status"], "same profile",
+              snap["profile_sha256"] == before["profile_sha256"], "tunnels", tunnels(),
+              "appop", adb("shell", "appops", "get", PACKAGE, "ACTIVATE_VPN").strip(),
+              "processes", processes(), flush=True)
+    update_diagnostics("before")
     adb("shell", "input", "keyevent", "KEYCODE_HOME")
     measured_full_install(new, "-r")
     verify_native(new, PACKAGE)
+    update_diagnostics("after")
     deadline = time.monotonic() + 65
     while time.monotonic() < deadline:
         after = persisted_state()
@@ -765,6 +777,14 @@ if os.environ.get("PHANTOM_ACTIVE_UPGRADE"):
             break
         time.sleep(1)
     else:
+        update_diagnostics("timeout")
+        for entry in adb("logcat", "-d", "-b", "system", "-s", "ActivityManager", "Vpn",
+                         "VpnManagerService", "BroadcastQueue", "ActivityTaskManager").splitlines():
+            if PACKAGE in entry and not any(k in entry for k in ("://", "dat=", "extras")):
+                print(entry[:450], flush=True)
+        for entry in adb("shell", "dumpsys", "activity", "broadcasts").splitlines():
+            if "PhantomBootReceiver" in entry or "MY_PACKAGE_REPLACED" in entry:
+                print(entry[:220], flush=True)
         raise AssertionError("Previous active profile did not resume after package replacement")
     verify_tun_transfer()
     print("Real XHTTP egress resumed without opening the updated app", flush=True)
