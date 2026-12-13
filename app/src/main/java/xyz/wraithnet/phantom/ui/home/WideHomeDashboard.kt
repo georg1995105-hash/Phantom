@@ -94,6 +94,7 @@ internal fun WideHomeDashboard(
     checkingExit: Boolean = false,
     openExit: () -> Unit = {},
     sharedExpansion: SubscriptionExpansionStore? = null,
+    pingGeneration: Int = 0,
 ) {
     val tv = isTelevision()
     val uiVisible = rememberUiVisible()
@@ -450,7 +451,7 @@ internal fun WideHomeDashboard(
                     }
                 }
                 if (visible && owner.id !in probing) {
-                    LaunchedEffect(owner.id, owner.servers, uiVisible) { if (uiVisible) onProbe(owner) }
+                    LaunchedEffect(owner.id, owner.servers, uiVisible, pingGeneration) { if (uiVisible) onProbe(owner) }
                 }
             }
             if (tv && visible && profiles.isNotEmpty()) item(key = "wide-group-divider:" + owner.id) {
@@ -465,6 +466,9 @@ internal fun WideHomeDashboard(
                 profiles.chunked(gridColumns).forEachIndexed { index, pair ->
                     item(key = if (tv) "wide-row:" + owner.id + ":" + pair.joinToString("|") { it.id }
                         else "tablet-row:" + owner.id + ":" + pair.first().id) {
+                        if (uiVisible && owner.id !in probing) {
+                            LaunchedEffect(owner.id, owner.servers, pingGeneration) { onProbe(owner) }
+                        }
                         Column(if (tv) Modifier.fillMaxWidth() else Modifier.fillMaxWidth()
                             .testTag("tablet-subscription-row:" + owner.id + ":" + pair.first().id)
                             .groupSurface(first = false, last = index == profiles.lastIndex)) {

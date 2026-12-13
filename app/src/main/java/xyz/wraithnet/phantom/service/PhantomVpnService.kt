@@ -117,6 +117,8 @@ class PhantomVpnService : VpnService() {
     private var sessionBytes: TrafficBytes? = null
     private var lastTrafficAt = 0L
     private var trafficJob: Job? = null
+    private var reportingToUi = false
+    private var stall = TrafficStall()
     private var verificationJob: Job? = null
     private var verificationSession: Any? = null
     // Store only in memory while this native session is alive; never persist credentials.
@@ -408,6 +410,30 @@ class PhantomVpnService : VpnService() {
                     }
                 }
             }
+            ACTION_UPDATE_RESUME -> {
+                // settingsReady re-resolves the encrypted snapshot against the
+                // live subscription. A newer manual command always wins.
+                ioScope.launch {
+                    settingsReady.await()
+                    mutex.withLock {
+                        if (destroyed || running || revokedByAndroid) return@withLock
+                        if (!requested) {
+                            stopSelfResult(startId)
+                            return@withLock
+                        }
+                        if (commandEpoch.get() != 0L) return@withLock
+                        if (lastProfile.isBlank() || !VpnBootPolicy.authorized(this@PhantomVpnService)) {
+                            requested = false
+                            persist(requested = false)
+                            stopSelfResult(startId)
+                            return@withLock
+                        }
+                        setState(STATUS_STARTING)
+                        updateNotification("Восстановление VPN после обновления")
+                        scheduleNetworkCheck()
+                    }
+                }
+            }
             ACTION_BOOT_START -> {
                 val epoch = commandEpoch.get()
                 ioScope.launch {
@@ -621,6 +647,7 @@ class PhantomVpnService : VpnService() {
             check(command == null || command == commandEpoch.get()) {
                 "Подключение заменено новым действием"
             }
+            stall = TrafficStall()
             sessionBytes = null
             lastTrafficAt = SystemClock.elapsedRealtime()
             running = true
@@ -637,7 +664,7 @@ class PhantomVpnService : VpnService() {
             scheduleNetworkCheck()
             setState(STATUS_DEGRADED)
             updateNotification("VPN · проверка соединения")
-            if (settings.uiVisible) startTrafficReports()
+            startTrafficReports(settings.uiVisible)
             verificationTarget = VerificationTarget(
                 runningConfig, egressPort, password, singBoxPort)
             verifyCurrentTunnel()
@@ -1287,18 +1314,30 @@ class PhantomVpnService : VpnService() {
     }
 
     /** Only the running Xray core is queried; no root access, server API or device-wide counters. */
-    private fun startTrafficReports() {
+    private fun startTrafficReports(visible: Boolean) {
+        reportingToUi = visible
         trafficJob?.cancel()
         trafficJob = ioScope.launch {
             var lastTransport: String? = null
+            var previous: TrafficBytes? = null
             while (isActive) {
-                delay(1500L)
+                // In the background read counters much less often. No UI
+                // broadcasts or extra wake lock, and no probes while idle.
+                delay(if (visible) 1_500L else 15_000L)
                 val worker = mutex.withLock { if (running) controller else null } ?: continue
                 val sample = worker.traffic()
                 val total = sample?.bytes
                 mutex.withLock {
                     if (!isActive || !running || controller !== worker) return@withLock
                     val now = SystemClock.elapsedRealtime()
+                    val delta = previous?.let { total?.since(it) }
+                    previous = total
+                    if (stall.needsCheck(delta, now) && requested && !destroyed && !revokedByAndroid &&
+                        state == STATUS_CONNECTED && pendingExplicitStartEpoch == 0L &&
+                        verificationJob?.isActive != true && endpointFallbackJob?.isActive != true &&
+                        lastPhysicalRoute != null && runCatching { physicalRoute() }.getOrNull() == lastPhysicalRoute) {
+                        verifyCurrentTunnel(quietEndpointCheck = true)
+                    }
                     sample?.transport?.takeIf(String::isNotBlank)?.let { lastTransport = it }
                     // Worker sends session totals. Missing/stale replies never erase a good sample.
                     val rate = total?.since(sessionBytes ?: TrafficBytes())?.rate(now - lastTrafficAt)
@@ -1306,7 +1345,7 @@ class PhantomVpnService : VpnService() {
                         sessionBytes = total
                         lastTrafficAt = now
                     }
-                    sendBroadcast(
+                    if (visible) sendBroadcast(
                         Intent(ACTION_TRAFFIC).setPackage(packageName)
                             .putExtra(EXTRA_DOWNLOAD_BYTES, sessionBytes?.download ?: -1L)
                             .putExtra(EXTRA_UPLOAD_BYTES, sessionBytes?.upload ?: -1L)
@@ -1496,11 +1535,8 @@ class PhantomVpnService : VpnService() {
                         (service.singBoxPinnedPort != null && service.singBoxSession == null &&
                             service.singBoxRecoveryAttempts >= SingBoxRecoveryPolicy.MAX_ATTEMPTS)) return@withLock
                     val settings = runCatching { VpnSettingsBridge.read(service) }.getOrNull() ?: return@withLock
-                    if (settings.uiVisible && service.trafficJob?.isActive != true) service.startTrafficReports()
-                    if (!settings.uiVisible) {
-                        service.trafficJob?.cancel()
-                        service.trafficJob = null
-                    }
+                    if (settings.uiVisible != service.reportingToUi || service.trafficJob?.isActive != true)
+                        service.startTrafficReports(settings.uiVisible)
                     if (settings.keepActive != (service.wakeLock?.isHeld == true))
                         service.configureWakeLock(settings.keepActive)
                 }
@@ -1510,6 +1546,7 @@ class PhantomVpnService : VpnService() {
         const val ACTION_START = "xyz.wraithnet.phantom.START_VPN"
         const val ACTION_TILE_TOGGLE = "xyz.wraithnet.phantom.TILE_TOGGLE"
         private const val ACTION_START_FROM_TILE = "xyz.wraithnet.phantom.START_FROM_TILE"
+        internal const val ACTION_UPDATE_RESUME = "xyz.wraithnet.phantom.UPDATE_RESUME"
         const val ACTION_BOOT_START = "xyz.wraithnet.phantom.BOOT_START_VPN"
         const val ACTION_STOP = "xyz.wraithnet.phantom.STOP_VPN"
         const val ACTION_QUERY = "xyz.wraithnet.phantom.QUERY_VPN"

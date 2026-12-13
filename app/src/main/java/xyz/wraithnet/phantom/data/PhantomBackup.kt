@@ -42,6 +42,12 @@ object PhantomBackup {
         }
     }
 
+    internal fun verifyDeviceId(id: String?) {
+        require(id == null || id.length in 1..128 && id.all { it.code in 33..126 }) {
+            "Недопустимый ID устройства"
+        }
+    }
+
     internal fun verifySubscriptions(array: JSONArray) {
         for (i in 0 until array.length()) {
             val item = array.optJSONObject(i)
@@ -50,6 +56,10 @@ object PhantomBackup {
                     item.optString("title").isNotBlank() &&
                     item.has("source") && item.opt("source") is String) {
                 "В подписке отсутствуют необходимые поля"
+            }
+            if (item.has("providerHwid")) {
+                require(item.opt("providerHwid") is String) { "Некорректный ID провайдера" }
+                verifyDeviceId(item.getString("providerHwid"))
             }
             val servers = item.optJSONArray("servers")
                 ?: throw IllegalArgumentException("У подписки нет списка серверов")
@@ -141,7 +151,7 @@ object PhantomBackup {
         verifySubscriptions(subscriptions)
         verifySettings(settings)
         val deviceId = root.optString("deviceId").takeIf { it.isNotBlank() }
-        require(deviceId == null || deviceId.length <= 128) { "Недопустимый ID устройства" }
+        verifyDeviceId(deviceId)
         return Snapshot(subscriptions, settings, deviceId, root.getInt("version"))
     }
 
@@ -191,9 +201,11 @@ object PhantomBackup {
         return encode(subscriptions, captureSettings(context), deviceId)
     }
 
-    fun write(context: Context, output: java.io.OutputStream) = PhantomBackupArchive.write(context, output)
+    fun write(context: Context, output: java.io.OutputStream, password: CharArray) =
+        PhantomBackupArchive.write(context, output, password)
 
-    fun read(input: java.io.InputStream): Snapshot = PhantomBackupArchive.read(input)
+    fun read(input: java.io.InputStream, password: CharArray? = null): Snapshot =
+        PhantomBackupArchive.read(input, password)
 
     /**
      * Explicit user-approved restore. Does not reconnect a VPN or delete unrelated subscriptions.

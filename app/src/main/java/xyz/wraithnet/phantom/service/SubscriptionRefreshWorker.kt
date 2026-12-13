@@ -26,7 +26,7 @@ class SubscriptionRefreshWorker(context: Context, parameters: WorkerParameters) 
             val interval = old.updateIntervalSeconds.coerceAtLeast(900L) * 1000
             if (now - old.updatedAt < interval) continue
             try {
-                val downloaded = SubscriptionFetcher.download(applicationContext, old.source, store.deviceId(), old)
+                val downloaded = SubscriptionFetcher.download(applicationContext, old.source, store.deviceId(old.source), old)
                 val parsed = SubscriptionParser.parse(downloaded.body,
                     old.customTitle ?: downloaded.title ?: old.title)
                 replacements[old.id] = old to SubscriptionMutations.downloaded(

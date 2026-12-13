@@ -33,8 +33,11 @@ internal object XrayOutboundLabels {
     }
 
     /** Configured entry before runtime traffic exists, including an inactive automatic row. */
-    fun configured(root: JSONObject): String? {
-        val array = root.optJSONArray("outbounds") ?: return describe(root)
+    fun configured(root: JSONObject): String? = configuredEntry(root)?.let(::describe)
+
+    /** The entry represented by the row, before any runtime fallback. */
+    fun configuredEntry(root: JSONObject): JSONObject? {
+        val array = root.optJSONArray("outbounds") ?: return root.takeIf { describe(it) != null }
         val outbounds = (0 until array.length()).mapNotNull(array::optJSONObject)
         val routing = root.optJSONObject("routing")
         val rules = routing?.optJSONArray("rules")
@@ -65,13 +68,18 @@ internal object XrayOutboundLabels {
             }
             return null
         }
-        var entry = route(null) ?: outbounds.firstOrNull()
+        val inputs = root.optJSONArray("inbounds")
+        val protocols = listOf("tun", "socks", "mixed", "http")
+        val inbound = (0 until (inputs?.length() ?: 0)).mapNotNull { inputs?.optJSONObject(it) }
+            .filter { it.optString("protocol").lowercase() in protocols }
+            .minByOrNull { protocols.indexOf(it.optString("protocol").lowercase()) }
+        var entry = route(inbound?.optString("tag")) ?: outbounds.firstOrNull()
         val visited = mutableSetOf<JSONObject>()
         while (entry != null && visited.add(entry)) {
-            describe(entry)?.let { return it }
+            if (describe(entry) != null) return entry
             if (entry.optString("protocol") != "loopback") break
             entry = route(entry.optJSONObject("settings")?.optString("inboundTag"))
         }
-        return outbounds.firstNotNullOfOrNull(::describe)
+        return outbounds.firstOrNull { describe(it) != null }
     }
 }

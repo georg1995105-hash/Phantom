@@ -26,6 +26,7 @@ data class DownloadedSubscription(
 
 object SubscriptionFetcher {
     private const val PHANTOM_SUBSCRIPTIONS_HOST = "sub2.wraithnet.xyz"
+    internal const val PHANTOM_ORIGIN = "https://$PHANTOM_SUBSCRIPTIONS_HOST"
     private val shortId = Regex("[A-Za-z0-9_-]{1,64}")
 
     private fun firstPartyPath(url: HttpUrl): Boolean =

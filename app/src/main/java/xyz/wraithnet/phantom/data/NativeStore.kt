@@ -322,7 +322,7 @@ internal class NativeStore(context: Context,
         if (existing != null && vault.read().optJSONObject("imported")?.optString(existing.id) == marker) {
             return@withContext true
         }
-        val downloaded = SubscriptionFetcher.download(app, existing?.source ?: source, store.deviceId())
+        val downloaded = SubscriptionFetcher.download(app, existing?.source ?: source, store.deviceId(existing?.source ?: source))
         val parsed = SubscriptionParser.parse(downloaded.body, downloaded.title)
         require(parsed.servers.isNotEmpty())
         val saved = SubscriptionMutations.downloaded(parsed, downloaded, source, existing)

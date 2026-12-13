@@ -473,6 +473,7 @@ internal fun ServersPage(
     activeSelected: Pair<Subscription, ServerProfile>? = null,
     activeTransport: String? = null,
     sharedExpansion: SubscriptionExpansionStore? = null,
+    pingGeneration: Int = 0,
 ) {
     val uiVisible = rememberUiVisible()
     val expansion = sharedExpansion ?: rememberSubscriptionExpansionStore()
@@ -574,7 +575,7 @@ internal fun ServersPage(
                             details = ArrayList(if (owner.id in details) details - owner.id else details + owner.id)
                         }, openUrl)
                     }
-                    if (show && owner.id !in probing) LaunchedEffect(owner.id, owner.servers, uiVisible) { if (uiVisible) onAutoProbe(owner) }
+                    if (show && owner.id !in probing) LaunchedEffect(owner.id, owner.servers, uiVisible, pingGeneration) { if (uiVisible) onAutoProbe(owner) }
                 }
             }
             if (single || show) items(servers.size, key = { "server:${owner.id}:${servers[it].id}" }) { index ->
@@ -661,7 +662,7 @@ internal fun ServersPage(
                             "Ключ закреплён", Modifier.size(14.dp), tint = c.primary)
                         if (single) OwnerMenu(name) { manage(owner) }
                     }
-                    if (single && owner.id !in probing) LaunchedEffect(owner.id, server.raw, uiVisible) { if (uiVisible) onAutoProbe(owner) }
+                    if (owner.id !in probing) LaunchedEffect(owner.id, owner.servers, uiVisible, pingGeneration) { if (uiVisible) onAutoProbe(owner) }
                 }
             }
             item(key = "gap:${owner.id}") { Spacer(Modifier.height(6.dp)) }

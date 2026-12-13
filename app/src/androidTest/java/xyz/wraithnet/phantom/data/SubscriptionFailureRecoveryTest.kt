@@ -40,6 +40,7 @@ class SubscriptionFailureRecoveryTest {
         }
     }
     private fun context() = IsolatedContext(InstrumentationRegistry.getInstrumentation().targetContext)
+    private val password = "test-архив-2026".toCharArray()
     private fun sample() = SubscriptionParser.parse(
         "vless://00000000-0000-0000-0000-000000000001@example.org:443#Saved")
 
@@ -82,19 +83,51 @@ class SubscriptionFailureRecoveryTest {
         val context = context()
         val store = SubscriptionStore(context)
         store.write(listOf(sample()))
-        val archive = ByteArrayOutputStream().also { PhantomBackup.write(context, it) }.toByteArray()
+        val archive = ByteArrayOutputStream().also { PhantomBackup.write(context, it, password) }.toByteArray()
         assertEquals(0x50, archive[0].toInt())
-        val snapshot = PhantomBackup.read(ByteArrayInputStream(archive))
+        assertThrows(BackupPasswordRequired::class.java) { PhantomBackup.read(ByteArrayInputStream(archive)) }
+        val snapshot = PhantomBackup.read(ByteArrayInputStream(archive), password)
         assertEquals(1, snapshot.count)
         val shortReads = object : java.io.FilterInputStream(ByteArrayInputStream(archive)) {
             override fun read(bytes: ByteArray, offset: Int, length: Int): Int =
                 super.read(bytes, offset, minOf(1, length))
         }
-        assertEquals(1, PhantomBackup.read(shortReads).count)
+        assertEquals(1, PhantomBackup.read(shortReads, password).count)
         assertEquals(sample().servers.single().raw,
             snapshot.subscriptions.getJSONObject(0).getJSONArray("servers").getJSONObject(0).getString("raw"))
         val legacy = PhantomBackup.capture(context).toByteArray()
         assertEquals(1, PhantomBackup.read(ByteArrayInputStream(legacy)).count)
+    }
+
+    @Test fun identityMigrationRestoreAndRollbackDoNotRebindExistingProviders() {
+        val sender = context()
+        val store = SubscriptionStore(sender)
+        val old = sample().copy(source = "https://a.example/old", id = "a")
+        val fresh = sample().copy(source = "https://b.example/new", id = "b")
+        store.write(listOf(old))
+        val legacy = store.deviceId()
+        assertEquals(legacy, store.deviceId(old.source))
+        val id = store.deviceId(fresh.source)
+        assertNotEquals(legacy, id)
+        assertNotEquals(id, store.deviceId("https://c.example/same"))
+        store.write(listOf(old, fresh))
+        assertEquals(id, SubscriptionStore(sender).deviceId("https://B.example:443/other/json"))
+        val archive = ByteArrayOutputStream().also { PhantomBackup.write(sender, it, password) }.toByteArray()
+        val snapshot = PhantomBackup.read(archive.inputStream(), password)
+        val receiver = SubscriptionStore(context())
+        val local = receiver.deviceId(old.source)
+        receiver.write(listOf(old))
+        val allocated = receiver.deviceId(fresh.source)
+        assertThrows(IllegalStateException::class.java) {
+            receiver.restoreBackup(snapshot.subscriptions, snapshot.deviceId) { error("settings failed") }
+        }
+        assertEquals(allocated, receiver.deviceId(fresh.source))
+        receiver.restoreBackup(snapshot.subscriptions, snapshot.deviceId) {}
+        assertEquals(id, receiver.deviceId(fresh.source))
+        assertEquals(local, receiver.deviceId(old.source))
+        val absent = sample().copy(source = "https://missing.example/key", id = "unbound")
+        receiver.restoreBackup(JSONArray().put(receiver.backupJson(absent)), null) {}
+        assertNotEquals(legacy, receiver.deviceId(absent.source))
     }
 
     @Test fun mergingBeyondTheArchiveLimitKeepsConfirmedDataAndSettings() {
@@ -184,7 +217,7 @@ class SubscriptionFailureRecoveryTest {
         val sender = context()
         val subscription = sample()
         SubscriptionStore(sender).write(listOf(subscription))
-        val result = TvBackupFiles.export(sender)
+        val result = TvBackupFiles.export(sender, password)
         assertTrue(result.startsWith("Загрузки/Phantom/"))
         val filename = result.substringBefore(" ·").substringAfterLast('/')
         val resolver = sender.contentResolver
@@ -196,9 +229,9 @@ class SubscriptionFailureRecoveryTest {
         }
         try {
             val fresh = context()
-            val manual = TvBackupFiles.importDocument(fresh, uri)
+            val manual = TvBackupFiles.importDocument(fresh, uri, password)
             assertEquals(subscription.id, manual.snapshot.subscriptions.getJSONObject(0).getString("id"))
-            assertTrue(TvBackupFiles.findNewest(fresh).source.endsWith(filename))
+            assertTrue(TvBackupFiles.findNewest(fresh, password).source.endsWith(filename))
             assertEquals(1, PhantomBackup.restore(fresh, manual.snapshot))
             assertEquals(listOf(subscription), SubscriptionStore(fresh).read())
         } finally {

@@ -2,6 +2,8 @@ package xyz.wraithnet.phantom.ui.settings
 
 import android.Manifest
 import android.content.ActivityNotFoundException
+import android.content.Context
+import android.net.Uri
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.BackHandler
@@ -29,12 +31,66 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import xyz.wraithnet.phantom.data.BackupPasswordRequired
 import xyz.wraithnet.phantom.data.PhantomBackup
 import xyz.wraithnet.phantom.data.TvBackupFiles
 import xyz.wraithnet.phantom.ui.home.isTelevision
+
+private class BackupActions(private val context: Context, private val scope: CoroutineScope) {
+    var busy by mutableStateOf(false)
+    var feedback by mutableStateOf<String?>(null)
+    var preview by mutableStateOf<TvBackupFiles.Preview?>(null)
+    var prompt by mutableStateOf<BackupPrompt?>(null)
+
+    fun save(uri: Uri? = null) {
+        prompt = BackupPrompt(create = true) { password ->
+            busy = true
+            feedback = null
+            scope.launch {
+                try {
+                    feedback = "Сохранено: " + withContext(Dispatchers.IO) {
+                        if (uri == null) TvBackupFiles.export(context, password)
+                        else TvBackupFiles.exportDocument(context, uri, password)
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    feedback = "Запись и проверка ZIP не завершены. Не удаляйте приложение. Выберите другой файл."
+                } finally {
+                    password.fill('\u0000')
+                    busy = false
+                }
+            }
+        }
+    }
+
+    fun open(uri: Uri? = null, password: CharArray? = null) {
+        busy = true
+        feedback = null
+        scope.launch {
+            try {
+                preview = withContext(Dispatchers.IO) {
+                    if (uri == null) TvBackupFiles.findNewest(context, password)
+                    else TvBackupFiles.importDocument(context, uri, password)
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (required: BackupPasswordRequired) {
+                prompt = BackupPrompt(create = false, retry = required.retry) { open(uri, it) }
+            } catch (_: Exception) {
+                feedback = if (uri == null) "Копия недоступна. Нажмите «Выбрать файл» и откройте ZIP в Загрузки/Phantom или на USB."
+                    else "Архив повреждён или недоступен. Выберите другой ZIP или прежнюю копию JSON."
+            } finally {
+                password?.fill('\u0000')
+                busy = false
+            }
+        }
+    }
+}
 
 /** User-controlled, local archive; never uploads credentials or runs an imported profile. */
 @Composable
@@ -45,52 +101,19 @@ fun BackupScreen(onBack: () -> Unit, onRestored: () -> Unit, allowUnreadableReco
     }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var busy by remember { mutableStateOf(false) }
-    var feedback by remember { mutableStateOf<String?>(null) }
-    var pending by remember { mutableStateOf<PhantomBackup.Snapshot?>(null) }
+    val actions = remember(context, scope) { BackupActions(context, scope) }
+    var busy by actions::busy
+    var feedback by actions::feedback
+    var pending by actions::preview
+    actions.prompt?.let { BackupPasswordDialog(it) { actions.prompt = null } }
 
     val export = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/zip")
-    ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                busy = true
-                try {
-                    feedback = "Сохранено: " + withContext(Dispatchers.IO) {
-                        TvBackupFiles.exportDocument(context, uri)
-                    }
-                } catch (cancel: CancellationException) {
-                    throw cancel
-                } catch (_: Exception) {
-                    feedback = "Запись и проверка ZIP не завершены. Не удаляйте приложение. Выберите другой файл."
-                } finally {
-                    busy = false
-                }
-            }
-        }
-    }
+    ) { uri -> if (uri != null) actions.save(uri) }
 
     val import = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                busy = true
-                try {
-                    val snapshot = withContext(Dispatchers.IO) {
-                        context.contentResolver.openInputStream(uri)?.use { input ->
-                            PhantomBackup.read(input)
-                        } ?: error("Не удалось открыть файл")
-                    }
-                    pending = snapshot
-                } catch (e: Exception) {
-                    feedback = e.message ?: "Не удалось прочитать резервную копию"
-                } finally {
-                    busy = false
-                }
-            }
-        }
-    }
+    ) { uri -> if (uri != null) actions.open(uri) }
 
     BackHandler(enabled = pending == null) { if (!busy) onBack() }
     Scaffold(
@@ -161,7 +184,7 @@ fun BackupScreen(onBack: () -> Unit, onRestored: () -> Unit, allowUnreadableReco
             }
             item {
                 Text("Копия содержит приватные ссылки и ключи подключения, а также ID клиента. " +
-                    "Файл не шифруется — сохраняйте его только в надёжном месте. " +
+                    "Новые копии зашифрованы паролем. Старые ZIP и JSON не защищены. " +
                     (if (allowUnreadableRecovery) "Повреждённые локальные данные будут сохранены отдельно; подписки восстановятся из выбранного архива. " else "Восстановление объединяет подписки с существующими; ") +
                     "одноимённые записи заменяются и возвращаются сохранённые настройки. " +
                     "Текущий VPN должен быть отключён.",
@@ -181,7 +204,8 @@ fun BackupScreen(onBack: () -> Unit, onRestored: () -> Unit, allowUnreadableReco
         }
     }
 
-    pending?.let { snapshot ->
+    pending?.let { preview ->
+        val snapshot = preview.snapshot
         AlertDialog(
             onDismissRequest = { pending = null },
             containerColor = MaterialTheme.colorScheme.surface,
@@ -226,54 +250,32 @@ fun BackupScreen(onBack: () -> Unit, onRestored: () -> Unit, allowUnreadableReco
  * attempting ACTION_CREATE_DOCUMENT or ACTION_OPEN_DOCUMENT can close the
  * application or leave the user on an unusable system screen.
  *
- * Downloads is public storage, so the original plain-JSON privacy warning
- * still applies. Import only PREPARES a snapshot; restore needs confirmation.
+ * Downloads is public storage. Exports must be encrypted and checked.
+ * Import only PREPARES a snapshot; restore needs confirmation.
  */
 @Composable
 private fun TvBackupScreen(onBack: () -> Unit, onRestored: () -> Unit, allowUnreadableRecovery: Boolean) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var busy by remember { mutableStateOf(false) }
-    var feedback by remember { mutableStateOf<String?>(null) }
-    var pending by remember { mutableStateOf<TvBackupFiles.Preview?>(null) }
-
-    fun runAction(failure: String, action: suspend () -> Unit) {
-        if (busy) return
-        busy = true
-        feedback = null
-        scope.launch {
-            try { action() }
-            catch (cancel: CancellationException) { throw cancel }
-            catch (_: Exception) { feedback = failure }
-            finally { busy = false }
-        }
-    }
-
-    val saveError = "Не удалось записать и проверить ZIP. Не удаляйте приложение. Выберите другой файл."
-    fun exportPublic() = runAction(saveError) {
-        feedback = "Сохранено: " + withContext(Dispatchers.IO) { TvBackupFiles.export(context) }
-    }
-    fun findBackup() = runAction("Доступных копий не найдено. Нажмите «Выбрать файл» и откройте ZIP в Загрузки/Phantom или на USB.") {
-        pending = withContext(Dispatchers.IO) { TvBackupFiles.findNewest(context) }
-    }
+    val actions = remember(context, scope) { BackupActions(context, scope) }
+    var busy by actions::busy
+    var feedback by actions::feedback
+    var pending by actions::preview
+    actions.prompt?.let { BackupPasswordDialog(it) { actions.prompt = null } }
 
     val storagePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
-        if (granted[Manifest.permission.WRITE_EXTERNAL_STORAGE] == true) exportPublic()
+        if (granted[Manifest.permission.WRITE_EXTERNAL_STORAGE] == true) actions.save()
         else feedback = "Разрешение не предоставлено. Сохраните копию через выбор файла."
     }
     val readPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) findBackup()
+        if (granted) actions.open()
         else feedback = "Нет доступа к Загрузкам. Нажмите «Выбрать файл» и укажите архив вручную."
     }
     val chooseExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
-        if (uri != null) runAction(saveError) {
-            feedback = "Сохранено: " + withContext(Dispatchers.IO) { TvBackupFiles.exportDocument(context, uri) }
-        }
+        if (uri != null) actions.save(uri)
     }
-    fun openArchive(uri: android.net.Uri?) {
-        if (uri != null) runAction("Архив повреждён или недоступен. Выберите другой ZIP или прежнюю копию JSON.") {
-            pending = withContext(Dispatchers.IO) { TvBackupFiles.importDocument(context, uri) }
-        }
+    fun openArchive(uri: Uri?) {
+        if (uri != null) actions.open(uri)
     }
     val chooseImport = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), ::openArchive)
     val chooseContent = rememberLauncherForActivityResult(ActivityResultContracts.GetContent(), ::openArchive)
@@ -321,7 +323,7 @@ private fun TvBackupScreen(onBack: () -> Unit, onRestored: () -> Unit, allowUnre
                     if (Build.VERSION.SDK_INT <= 28 && context.checkSelfPermission(
                             Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
                         storagePermission.launch(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE))
-                    } else exportPublic()
+                    } else actions.save()
                 }
             ) {
                 Icon(Icons.Default.SaveAlt, null)
@@ -335,7 +337,7 @@ private fun TvBackupScreen(onBack: () -> Unit, onRestored: () -> Unit, allowUnre
                     if (Build.VERSION.SDK_INT <= 28 && context.checkSelfPermission(
                             Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
                         readPermission.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
-                    } else findBackup()
+                    } else actions.open()
                 }
             ) {
                 Icon(Icons.Default.FileOpen, null)
@@ -351,7 +353,7 @@ private fun TvBackupScreen(onBack: () -> Unit, onRestored: () -> Unit, allowUnre
                 }) { Text("Сохранить в выбранный файл") }
             Text(
                 "«Восстановить из файла» ищет доступную копию с подписками. Android может скрыть старые архивы от автоматического поиска. " +
-                    "Перед восстановлением отключите VPN. ZIP содержит приватные ссылки, ключи и ID клиента без шифрования. Храните его в надёжном месте.",
+                    "Перед восстановлением отключите VPN. Новые копии зашифрованы паролем. Старые ZIP и JSON не защищены.",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall,
                 lineHeight = 19.sp

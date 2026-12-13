@@ -5,16 +5,16 @@ package xyz.wraithnet.phantom.data
  * Keep the import, chooser and latency UI on the same protocol policy.
  */
 object ProtocolSupport {
-    val xray = setOf("vless", "vmess", "trojan", "ss", "xray", "json",
-        "hysteria", "hysteria2", "hy2")
+    private val hysteria = setOf("hysteria", "hysteria2", "hy2")
+    val xray = setOf("vless", "vmess", "trojan", "ss", "xray", "json") + hysteria
     val singBox = setOf("tuic", "anytls")
     fun isSupported(scheme: String): Boolean = scheme.lowercase() in xray || scheme.lowercase() in singBox
-    // TCP SYN is not a TUIC latency measurement: TUIC uses QUIC over UDP.
-    // Preserve the existing TCP server-list pings for every other protocol.
+    fun isHysteria(scheme: String): Boolean = scheme.lowercase() in hysteria
+
+    // Only TUIC uses the opt-in sing-box latency worker. Hysteria2 uses Xray.
     fun usesNativeLatency(scheme: String): Boolean = scheme.equals("tuic", ignoreCase = true)
     // Do not cold-start another QUIC/Go runtime automatically while users
     // browse server lists. TUIC latency remains available on explicit request.
-    // All pre-existing non-TUIC automatic pings keep their original behaviour.
     fun shouldAutoProbe(scheme: String, enableTuic: Boolean): Boolean =
         !usesNativeLatency(scheme) || enableTuic
 }

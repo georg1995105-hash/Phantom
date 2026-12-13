@@ -20,7 +20,6 @@ No HTTPS interception, app test hooks, private-key signing or version bypasses.
 """
 import argparse
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -990,23 +989,17 @@ def verify_retained_ui(ui, selected, inspect_private=True):
     ui.capture("retained-theme")
 
 
-def tv_backup_identity(data, suffix, selected):
+def tv_backup_identity(data, suffix, selected, encrypted):
+    from ci_backup import read_zip
+    assert not encrypted or suffix == ".zip"
     if suffix == ".json":
         legacy = json.loads(data)
         assert (legacy["format"], legacy["version"]) == ("phantom-backup", 2)
         records, settings, device_id = legacy["subscriptions"], legacy["settings"], legacy.get("deviceId")
     else:
         assert suffix == ".zip"
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            assert sum(entry.file_size for entry in archive.infolist()) <= 2 * 1024 * 1024
-            assert archive.testzip() is None
-            expected = ["manifest.json", "subscriptions/0.json", "subscriptions/1.json"]
-            assert archive.namelist() == expected, "OTA did not retain both fixture subscriptions"
-            manifest = json.loads(archive.read(expected[0]))
-            assert (manifest["format"], manifest["version"], manifest["backupVersion"], manifest["count"]) == (
-                "phantom-backup-archive", 1, 2, 2)
-            records = [json.loads(archive.read(name)) for name in expected[1:]]
-            settings, device_id = manifest["settings"], manifest.get("deviceId")
+        manifest, records = read_zip(data, encrypted)
+        settings, device_id = manifest["settings"], manifest.get("deviceId")
     assert len(records) == 2 and {record["title"] for record in records} == {FIXTURE_NAME, "OtaOtherOwner"}
     assert sum(len(record["servers"]) for record in records) == 2
     for record in records:
@@ -1037,7 +1030,11 @@ def verify_tv_public_backup(ui, selected, evidence_name):
     """Compare ordinary exports across JSON/ZIP; never read an app-private fallback."""
     ui.tap("Настройки")
     ui.tap_node(ui.scroll_to("Резервная копия"))
+    from ci_backup import enter_password
+    encrypted = installed()[1] >= 92
     ui.tap("Сохранить резервную копию")
+    if encrypted:
+        enter_password(adb, ui.wait, create=True)
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         tree = ui.tree()
@@ -1057,7 +1054,7 @@ def verify_tv_public_backup(ui, selected, evidence_name):
     data = subprocess.check_output(["adb", "exec-out", "cat", path], timeout=15)
     sha = hashlib.sha256(data).hexdigest()
     assert len(data) == int(size) and adb("shell", "sha256sum", path).split()[0] == sha
-    semantic_sha = tv_backup_identity(data, Path(path).suffix, selected)
+    semantic_sha = tv_backup_identity(data, Path(path).suffix, selected, encrypted)
     adb("shell", "input", "keyevent", "KEYCODE_BACK")
     # Neither contents nor device/profile IDs are written to CI artifacts.
     return {"path": path, "bytes": len(data), "sha256": sha, "semantic_sha256": semantic_sha,

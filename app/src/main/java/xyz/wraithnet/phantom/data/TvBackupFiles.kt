@@ -35,28 +35,28 @@ object TvBackupFiles {
 
     fun filename() = "$PREFIX-${System.currentTimeMillis()}.zip"
 
-    private fun write(context: Context, output: OutputStream): ByteArray {
+    private fun write(context: Context, output: OutputStream, password: CharArray): ByteArray {
         val digest = MessageDigest.getInstance("SHA-256")
         val stream = DigestOutputStream(output, digest).buffered()
-        PhantomBackup.write(context, stream)
+        PhantomBackup.write(context, stream, password)
         stream.flush()
         return digest.digest()
     }
 
     /** Parse the actual closed file. ZipInputStream may stop before the central directory. */
-    internal fun verify(input: InputStream, expected: ByteArray): Int {
+    internal fun verify(input: InputStream, expected: ByteArray, password: CharArray? = null): Int {
         val stream = DigestInputStream(input, MessageDigest.getInstance("SHA-256"))
         val snapshot = PhantomBackup.read(object : FilterInputStream(stream) {
             override fun close() = Unit
-        })
+        }, password)
         val buffer = ByteArray(8192)
         while (stream.read(buffer) != -1) { /* include unread ZIP footer in digest */ }
         check(MessageDigest.isEqual(stream.messageDigest.digest(), expected)) { VERIFY_ERROR }
         return snapshot.count
     }
 
-    private fun verifyUri(context: Context, uri: Uri, hash: ByteArray): Int = try {
-        context.contentResolver.openInputStream(uri)?.use { verify(it, hash) } ?: error(VERIFY_ERROR)
+    private fun verifyUri(context: Context, uri: Uri, hash: ByteArray, password: CharArray): Int = try {
+        context.contentResolver.openInputStream(uri)?.use { verify(it, hash, password) } ?: error(VERIFY_ERROR)
     } catch (cancel: CancellationException) {
         throw cancel
     } catch (_: Exception) {
@@ -69,23 +69,23 @@ object TvBackupFiles {
         }
     }.getOrNull() ?: "Выбранный файл"
 
-    fun exportDocument(context: Context, uri: Uri): String {
+    fun exportDocument(context: Context, uri: Uri, password: CharArray): String {
         require(uri.scheme == "content") { "Выберите файл через системный диалог" }
-        val hash = context.contentResolver.openOutputStream(uri, "wt")?.use { write(context, it) }
+        val hash = context.contentResolver.openOutputStream(uri, "wt")?.use { write(context, it, password) }
             ?: error("Не удалось записать копию")
-        val count = verifyUri(context, uri, hash)
+        val count = verifyUri(context, uri, hash, password)
         return "${documentName(context, uri)} · проверено подписок: $count"
     }
 
-    internal fun importDocument(context: Context, uri: Uri): Preview {
+    internal fun importDocument(context: Context, uri: Uri, password: CharArray? = null): Preview {
         require(uri.scheme == "content") { "Выберите файл через системный диалог" }
-        val snapshot = context.contentResolver.openInputStream(uri)?.use { PhantomBackup.read(it) }
+        val snapshot = context.contentResolver.openInputStream(uri)?.use { PhantomBackup.read(it, password) }
             ?: error("Не удалось открыть файл")
         return Preview(documentName(context, uri), snapshot)
     }
 
     /** A provider can rename the document on collision. Report its published name, never the requested one. */
-    fun export(context: Context): String {
+    fun export(context: Context, password: CharArray): String {
         val name = filename()
         if (Build.VERSION.SDK_INT >= 29) {
             val resolver = context.contentResolver
@@ -98,7 +98,7 @@ object TvBackupFiles {
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: error("Загрузки недоступны. Выберите другую папку.")
             val hash = try {
-                val digest = resolver.openOutputStream(uri, "w")?.use { write(context, it) }
+                val digest = resolver.openOutputStream(uri, "w")?.use { write(context, it, password) }
                     ?: error("Не удалось записать копию")
                 check(resolver.update(uri, ContentValues().apply {
                     put(MediaStore.MediaColumns.IS_PENDING, 0)
@@ -108,7 +108,7 @@ object TvBackupFiles {
                 runCatching { resolver.delete(uri, null, null) }
                 throw error
             }
-            val count = verifyUri(context, uri, hash)
+            val count = verifyUri(context, uri, hash, password)
             val columns = arrayOf(MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.DISPLAY_NAME,
                 MediaStore.MediaColumns.IS_PENDING)
             val location = resolver.query(uri, columns, null, null, null)?.use {
@@ -126,10 +126,10 @@ object TvBackupFiles {
         val destination = File(directory, name)
         try {
             val hash = temporary.outputStream().use { output ->
-                write(context, output).also { output.fd.sync() }
+                write(context, output, password).also { output.fd.sync() }
             }
             Files.move(temporary.toPath(), destination.toPath())
-            val count = destination.inputStream().use { verify(it, hash) }
+            val count = destination.inputStream().use { verify(it, hash, password) }
             return "Загрузки/$DIR/$name · проверено подписок: $count"
         } finally { temporary.delete() }
     }
@@ -145,24 +145,29 @@ object TvBackupFiles {
     }
 
     /** A broken, inaccessible or settings-only export must not hide a usable older backup. */
-    internal fun newest(candidates: List<Candidate>): Preview {
+    internal fun newest(candidates: List<Candidate>, password: CharArray? = null): Preview {
         var empty: Preview? = null
         for ((index, item) in candidates.sortedByDescending { it.modified }.withIndex()) {
             val snapshot = try {
-                item.open()?.use { PhantomBackup.read(it) } ?: continue
+                item.open()?.use { PhantomBackup.read(it, password) } ?: continue
             } catch (cancel: CancellationException) {
                 throw cancel
+            } catch (required: BackupPasswordRequired) {
+                // A password failure must never silently select an older archive.
+                throw required
             } catch (_: Exception) {
                 continue
             }
             val preview = Preview(item.source, snapshot, skipped = index > 0)
-            if (snapshot.count > 0) return preview
+            // The supplied password is for this archive alone. Never try it against
+            // other archives with different passwords, even for an empty export.
+            if (snapshot.count > 0 || password != null) return preview
             if (empty == null) empty = preview
         }
         return empty ?: error("Доступных копий не найдено. Нажмите «Выбрать файл» и откройте ZIP в Загрузки/Phantom или на USB.")
     }
 
-    internal fun findNewest(context: Context): Preview {
+    internal fun findNewest(context: Context, password: CharArray? = null): Preview {
         val candidates = mutableListOf<Candidate>()
         if (Build.VERSION.SDK_INT >= 29) {
             val resolver = context.contentResolver
@@ -199,7 +204,7 @@ object TvBackupFiles {
         }
         // Old app-private archives can be migrated before uninstall, but never written here.
         collect(File(context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: context.filesDir, DIR))
-        return newest(candidates)
+        return newest(candidates, password)
     }
 
     fun importNewest(context: Context): PhantomBackup.Snapshot = findNewest(context).snapshot

@@ -385,6 +385,7 @@ object XrayConfigBuilder {
         // Removed local listeners are not opened on Android; their tags must
         // never be aliased onto the chosen TUN.
         root.put("inbounds", JSONArray().put(tun))
+        tuneAutomaticPool(root)
         // Fail clearly on profiles created for removed transport networks.
         // Do not rewrite third-party profiles: that could alter their security semantics.
         for (i in 0 until outbounds.length()) {
@@ -399,6 +400,43 @@ object XrayConfigBuilder {
         // Phantom's defaults, but imported outbounds must not be rewritten.
         if (!root.has("log")) root.put("log", JSONObject().put("loglevel", "warning"))
         return enableTrafficStats(root).toString()
+    }
+
+    // Only the single automatic XHTTP pool with the original one-sample
+    // policy. Keep manual countries, fallback chains and custom policies intact.
+    // Xray leastLoad ranks jitter, then response time. One sample cannot
+    // measure jitter. Three samples retain the average probe frequency and
+    // tolerate a single miss, excluding a persistently failing route.
+    internal fun tuneAutomaticPool(root: JSONObject) {
+        if (!root.optString("remarks").contains("Автовыбор", ignoreCase = true)) return
+        val pool = root.optJSONObject("routing")?.optJSONArray("balancers")
+            ?.takeIf { it.length() == 1 }?.optJSONObject(0) ?: return
+        val strategy = pool.optJSONObject("strategy") ?: return
+        val settings = strategy.optJSONObject("settings") ?: return
+        if (strategy.optString("type") != "leastLoad" || settings.length() != 1 ||
+            settings.optInt("expected") != 1) return
+        val ping = root.optJSONObject("burstObservatory")?.optJSONObject("pingConfig") ?: return
+        if (ping.optInt("sampling") != 1 || ping.optString("interval") != "10s" ||
+            ping.optString("timeout") != "3s") return
+        val outbounds = root.optJSONArray("outbounds") ?: return
+        val selectors = pool.optJSONArray("selector") ?: return
+        val observed = root.optJSONObject("burstObservatory")?.optJSONArray("subjectSelector") ?: return
+        if (selectors.toString() != observed.toString() || ping.optString("httpMethod") != "HEAD") return
+        val fallback = pool.optString("fallbackTag").takeIf { it.isNotBlank() } ?: return
+        var blockedFallback = false
+        var members = 0
+        for (index in 0 until outbounds.length()) {
+            val item = outbounds.optJSONObject(index) ?: return
+            val tag = item.optString("tag")
+            if (tag == fallback) blockedFallback = item.optString("protocol") == "blackhole"
+            if ((0 until selectors.length()).none { tag.startsWith(selectors.optString(it)) }) continue
+            if (item.optString("protocol") != "vless" ||
+                item.optJSONObject("streamSettings")?.optString("network") != "xhttp") return
+            members++
+        }
+        if (!blockedFallback || members != 4) return
+        ping.put("sampling", 3)
+        settings.put("tolerance", 0.34)
     }
 
     /** Preserve provider routing and policies while enabling outbound byte counters. */

@@ -7,6 +7,9 @@ internal data class TcpEndpoint(val host: String, val port: Int) {
     companion object {
         /** Physical addresses published for this row. A balancer can name several entries. */
         fun listEntries(profile: ServerProfile): List<TcpEndpoint> {
+            if (ProtocolSupport.isHysteria(profile.scheme) || ProtocolSupport.usesNativeLatency(profile.scheme)) {
+                return emptyList()
+            }
             if (!profile.raw.trimStart().startsWith("{")) {
                 // Old backups may lack the parsed address or port. Recover them from the share link.
                 val entry = if (profile.address.isNotBlank() && profile.port != null) profile
@@ -38,8 +41,9 @@ internal data class TcpEndpoint(val host: String, val port: Int) {
         private fun publishedEntry(outbound: JSONObject): TcpEndpoint? {
             val protocol = outbound.optString("protocol", outbound.optString("type")).lowercase()
             if (protocol !in setOf("vless", "vmess", "trojan", "shadowsocks", "socks", "http",
-                    "hysteria", "hysteria2", "tuic", "anytls")) return null
+                    "anytls")) return null
             val stream = outbound.optJSONObject("streamSettings")
+            if (ProtocolSupport.isHysteria(stream?.optString("network").orEmpty())) return null
             val settings = outbound.optJSONObject("settings") ?: outbound
             val peers = settings.optJSONArray(if (protocol in setOf("vmess", "vless")) "vnext" else "servers")
             val peer = if (peers == null) settings else peers.optJSONObject(0)?.takeIf { peers.length() == 1 } ?: return null

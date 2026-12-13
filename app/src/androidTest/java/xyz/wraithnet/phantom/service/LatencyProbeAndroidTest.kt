@@ -91,14 +91,36 @@ class LatencyProbeAndroidTest {
         assertNull(LatencyProbe.checkTraffic(instrumentation.targetContext, wrong, target, 2_000))
     }
 
-    @Test fun udpProfileMeasuresOnlyTcpAtItsPublishedPort() = runBlocking {
+    @Test fun hysteriaListPingNeverAcceptsABareTcpListener() = runBlocking {
         val ctx = instrumentation.targetContext
-        val listener = java.net.ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
-        val profile = SubscriptionParser.parse("hy2://secret@127.0.0.1:${listener.localPort}").servers.single()
-        listener.use {
-            assertTrue((LatencyProbe.measureTcp(ctx, profile) ?: 0) > 0)
+        java.net.ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { listener ->
+            val profile = SubscriptionParser.parse("hy2://secret@127.0.0.1:${listener.localPort}").servers.single()
+            val ping = LatencyProbe.measureServer(ctx, profile, target)
+            assertTrue(ping.isHysteria)
+            assertNull(ping.milliseconds)
         }
-        assertNull(LatencyProbe.measureTcp(ctx, profile))
+    }
+
+    @Test fun hysteriaListPingRequiresTheActualUdpPeerEvenWithAWorkingXhttpBackup() = runBlocking {
+        val ctx = instrumentation.targetContext
+        val cases = JSONObject(fixture("peers.json"))
+        val hy = SubscriptionParser.parse(cases.getString("hysteria2")).servers.single()
+        val xhttp = SubscriptionParser.parse(cases.getString("VLESS-XHTTP")).servers.single()
+        assertTrue((LatencyProbe.measureServer(ctx, hy, target).milliseconds ?: 0L) >= 45L)
+        val entry = XrayConfigBuilder.shareOutbound(hy).put("tag", "primary")
+        val backup = XrayConfigBuilder.shareOutbound(xhttp).put("tag", "backup")
+        val json = JSONObject("""{"routing":{"rules":[
+            {"type":"field","port":34301,"outboundTag":"backup"},
+            {"type":"field","network":"tcp,udp","outboundTag":"primary"}
+        ]}}""").put("outbounds", org.json.JSONArray().put(entry).put(backup))
+        fun row() = SubscriptionParser.parse(json.toString()).servers.single()
+        val valid = LatencyProbe.measureServer(ctx, row(), target)
+        assertTrue(valid.isHysteria)
+        assertTrue((valid.milliseconds ?: 0L) >= 45L)
+        entry.getJSONObject("streamSettings").getJSONObject("hysteriaSettings").put("auth", "wrong")
+        // The unmodified provider route deliberately reaches this origin via XHTTP.
+        assertTrue((LatencyProbe.checkTraffic(ctx, row(), target, 6_000) ?: 0L) >= 45L)
+        assertNull(LatencyProbe.measureServer(ctx, row(), target).milliseconds)
     }
 
     @Test fun listTcpReturnsForASilentPortWhileTrafficVerificationFails() = runBlocking {
@@ -108,7 +130,7 @@ class LatencyProbeAndroidTest {
             "vless://00000000-0000-4000-8000-000000000001@10.0.2.2:34304?type=xhttp#Автовыбор"
         ).servers.single()
         val start = android.os.SystemClock.elapsedRealtime()
-        val result = LatencyProbe.measureTcp(ctx, profile)
+        val result = LatencyProbe.measureServer(ctx, profile).milliseconds
         Log.i("PhantomLatencyTest", "TCP connect: $result ms, first result after " +
             "${android.os.SystemClock.elapsedRealtime() - start} ms")
         assertTrue("Bare TCP listener did not yield a handshake", (result ?: 0) > 0)
@@ -122,7 +144,7 @@ class LatencyProbeAndroidTest {
         addr.put("address", "10.0.2.2")
         peer.getJSONObject("streamSettings").remove("sockopt")
         val profile = SubscriptionParser.parse(raw.toString()).servers.single()
-        assertTrue((LatencyProbe.measureTcp(instrumentation.targetContext, profile) ?: 0) > 0)
+        assertTrue((LatencyProbe.measureServer(instrumentation.targetContext, profile).milliseconds ?: 0) > 0)
         val timing = ProfileLatencyClient.measure(instrumentation.targetContext,
             XrayConfigBuilder.build(profile), false, target, 6_000)
         assertTrue((timing?.milliseconds ?: 0) >= 45)

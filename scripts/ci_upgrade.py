@@ -736,6 +736,37 @@ old, new = sys.argv[1:]
 # Native smoke installs a debug package on this disposable emulator.
 if PACKAGE in adb("shell", "pm", "list", "packages", PACKAGE):
     adb("uninstall", PACKAGE)
+# Separate live replacement from the historic stopped/offline migration below.
+# No launch or UI tap on the new version is allowed before proof of egress.
+if os.environ.get("PHANTOM_ACTIVE_UPGRADE"):
+    active_base = os.environ["PHANTOM_ACTIVE_UPGRADE"]
+    measured_full_install(active_base, "-g")
+    assert installed_version() == (91, "0.3.64")
+    adb("shell", "appops", "set", PACKAGE, "ACTIVATE_VPN", "allow")
+    fixture = json.loads(Path("app/src/androidTest/assets/peers.json").read_text())["VLESS-XHTTP"]
+    adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY,
+                            "-a", "android.intent.action.VIEW", "-d", fixture + "#LiveUpgrade"]))
+    node("LiveUpgrade", attempts=25)
+    tap("Подключить VPN")
+    node("Подключено", attempts=30)
+    verify_tun_transfer()
+    before = persisted_state()
+    assert before["profile_sha256"] and before["since"] > 0
+    adb("shell", "input", "keyevent", "KEYCODE_HOME")
+    measured_full_install(new, "-r")
+    verify_native(new, PACKAGE)
+    deadline = time.monotonic() + 65
+    while time.monotonic() < deadline:
+        after = persisted_state()
+        if (after["status"] == "connected" and after["since"] > before["since"]
+                and after["profile_sha256"] == before["profile_sha256"] and tunnels()):
+            break
+        time.sleep(1)
+    else:
+        raise AssertionError("Previous active profile did not resume after package replacement")
+    verify_tun_transfer()
+    print("Real XHTTP egress resumed without opening the updated app", flush=True)
+    adb("uninstall", PACKAGE)
 measured_full_install(old, "-g")
 previous_code, previous_name = installed_version()
 assert (previous_code, previous_name) == (BASELINE_CODE, BASELINE_NAME), (
@@ -892,7 +923,7 @@ def entry_counts():
 
 
 visible_after_scroll("XhttpProbe")
-wait_compact_latencies(min_count=3)
+wait_compact_latencies(min_count=4, attempts=50)
 before, payloads = entry_counts()
 subprocess.run(["adb", "shell", "-T", "toybox", "nc", "-w", "2", "-W", "2", "10.0.2.2", "34304"],
                input=b"via-tun", capture_output=True, timeout=8)
@@ -900,10 +931,9 @@ assert entry_counts()[1] == payloads, "Control UID unexpectedly reached the phys
 # The per-owner ping control is now visible directly on its card.
 visible_after_scroll("Проверить пинг Germany-TUIC-v5", max_swipes=14)
 tap("Проверить пинг Germany-TUIC-v5")
-# Three TCP peers already worked before this change. TUIC has no TCP listener,
-# so a fourth number must come from its isolated QUIC/HTTPS latency probe.
-# Hysteria2 TCP SYN is intentionally not converted into a synthetic UDP RTT.
-wait_compact_latencies(min_count=4, attempts=65)
+# Three TCP peers plus HY2 are measured automatically. The fifth
+# reading requires the explicitly requested TUIC HTTPS probe.
+wait_compact_latencies(min_count=5, attempts=65)
 print("Native TUIC ping and original TCP server pings are both visible", flush=True)
 for _ in range(30):
     count, sent = entry_counts()

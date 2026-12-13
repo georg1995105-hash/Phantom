@@ -209,8 +209,13 @@ object PhantomHttp {
                 .connectTimeout(5, TimeUnit.SECONDS)
                 .readTimeout(10, TimeUnit.SECONDS)
                 .build() else baseClient
-            val client = if (allowRedirects) requestClient else requestClient.newBuilder()
-                .followRedirects(false).build()
+            val client = when {
+                !allowRedirects -> requestClient.newBuilder().followRedirects(false).build()
+                request.header("x-hwid") == null -> requestClient
+                else -> requestClient.newBuilder().addNetworkInterceptor { chain ->
+                    chain.proceed(ProviderIdentity.forHop(request.url, chain.request()))
+                }.build()
+            }
             val call = client.newCall(request)
             if (callTimeoutMs > 0L) call.timeout().timeout(callTimeoutMs, TimeUnit.MILLISECONDS)
             val responseReceived = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -249,7 +254,10 @@ object PhantomHttp {
     }
 
     /** Strict bound prevents huge subscription/release JSON from exhausting memory. */
-    fun readUtf8Limited(input: InputStream, maxBytes: Int): String {
+    fun readUtf8Limited(input: InputStream, maxBytes: Int): String =
+        readBytesLimited(input, maxBytes).toString(Charsets.UTF_8)
+
+    internal fun readBytesLimited(input: InputStream, maxBytes: Int): ByteArray {
         require(maxBytes > 0)
         val result = ByteArrayOutputStream()
         val buffer = ByteArray(8192)
@@ -262,6 +270,6 @@ object PhantomHttp {
             }
             result.write(buffer, 0, count)
         }
-        return result.toString(Charsets.UTF_8.name())
+        return result.toByteArray()
     }
 }

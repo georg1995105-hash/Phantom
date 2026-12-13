@@ -179,8 +179,10 @@ class VpnSettingsProvider : ContentProvider() {
                 values["vpn_last_profile_ref"] = reference
                 values["vpn_last_profile"] = null
             }
-            if (changes.containsKey("running"))
+            if (changes.containsKey("running")) {
                 values["vpn_running"] = changes.getBoolean("running")
+                if (changes.getBoolean("running")) values[VpnBootPolicy.SESSION_BOOT] = VpnBootPolicy.bootCount(context)
+            }
             if (changes.containsKey("status"))
                 values["vpn_status"] = changes.getString("status")
             if (changes.containsKey("since"))

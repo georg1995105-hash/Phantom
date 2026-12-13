@@ -291,6 +291,15 @@ jobs:
           echo '1cdc2e8141e518125d886ea3c8359bae8d92e4f22653dfb322730f737aecfaeb  previous.apk' | sha256sum -c -
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs previous.apk | grep -Fx 'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
 
+      - name: Authenticate active VPN upgrade baseline
+        if: matrix.device == 'phone-api37-ui' || matrix.device == 'phone-api35-ui' || matrix.device == 'phone-api37'
+        run: |
+          set -euo pipefail
+          curl --retry 3 -fsSL -o active-base.apk https://github.com/georg1995105-hash/Phantom/releases/download/v0.3.64/phantom-universal-release.apk
+          echo 'edbf647faa63f81d34a7c87fce32e1f2ed7657ca2be08b8fa306e0910f03b879  active-base.apk' | sha256sum -c -
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs active-base.apk | grep -Fx 'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
+          echo "PHANTOM_ACTIVE_UPGRADE=active-base.apk" >> "$GITHUB_ENV"
+
       - name: Require hardware acceleration
         run: |
           test -c /dev/kvm

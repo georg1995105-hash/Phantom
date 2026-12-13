@@ -27,10 +27,23 @@ class SubscriptionStore(context: Context) {
     private fun commitValues(values: Map<String, String?>, message: String) =
         DurablePreferences.write(prefs, values, message)
 
-    fun deviceId(): String = synchronized(lock) {
+    // Legacy backup identity. Never send this value directly in a request.
+    internal fun deviceId(): String = synchronized(lock) {
         prefs.getString("device_id", null) ?: UUID.randomUUID().toString().also {
             commitValues(mapOf("device_id" to it), "Не удалось сохранить ID устройства")
         }
+    }
+
+    fun deviceId(source: String): String = synchronized(lock) {
+        val key = requireNotNull(ProviderIdentity.key(source)) { "Некорректный адрес подписки" }
+        prefs.getString(key, null)?.let { return@synchronized it }
+        // Only origins already in the pre-upgrade collection may retain an old binding.
+        val legacy = prefs.getString("device_id", null)?.takeIf {
+            readLocked().any { item -> ProviderIdentity.key(item.source) == key }
+        }
+        val value = legacy ?: UUID.randomUUID().toString()
+        commitValues(mapOf(key to value), "Не удалось сохранить ID устройства")
+        value
     }
 
     private fun decode(json: String): List<Subscription> {
@@ -78,13 +91,21 @@ class SubscriptionStore(context: Context) {
 
     fun read(): List<Subscription> = synchronized(lock) { readLocked() }
 
-    internal fun backupSnapshot(): Pair<String, String?> = synchronized(lock) {
-        JSONArray(readLocked().map(::toJson)).toString() to prefs.getString("device_id", null)
+    internal fun backupSnapshot(): Pair<String, String?> {
+        val (records, device, bindings) = backupRecords()
+        return JSONArray(records.map { backupJson(it, bindings) }).toString() to device
     }
 
-    internal fun backupRecords(): Pair<List<Subscription>, String?> = synchronized(lock) {
-        readLocked() to prefs.getString("device_id", null)
+    internal fun backupRecords() = synchronized(lock) {
+        val records = readLocked()
+        val legacy = prefs.getString("device_id", null)
+        val bindings = records.mapNotNull { ProviderIdentity.key(it.source) }.distinct()
+            .associateWith { prefs.getString(it, legacy) }
+        Triple(records, legacy, bindings)
     }
+
+    internal fun backupJson(item: Subscription, bindings: Map<String, String?>): JSONObject =
+        toJson(item).apply { ProviderIdentity.key(item.source)?.let { put("providerHwid", bindings[it]) } }
 
     internal fun backupJson(item: Subscription): JSONObject = toJson(item)
 
@@ -124,7 +145,7 @@ class SubscriptionStore(context: Context) {
         exportSettings: JSONObject = JSONObject(),
         onlyIfUnreadable: Boolean = false,
         saveSettings: () -> Unit): List<Subscription> = synchronized(lock) {
-        val before = mapOf(CURRENT to prefs.getString(CURRENT, null),
+        val before = mutableMapOf(CURRENT to prefs.getString(CURRENT, null),
             PREVIOUS to prefs.getString(PREVIOUS, null), "device_id" to prefs.getString("device_id", null))
         var unreadable = false
         val current = try { readLocked() } catch (failure: UnreadableSubscriptions) {
@@ -134,10 +155,34 @@ class SubscriptionStore(context: Context) {
         }
         if (onlyIfUnreadable && !unreadable) return@synchronized current
         val merged = PhantomBackup.merge(JSONArray(current.map(::toJson)), incoming)
+        PhantomBackup.verifyDeviceId(deviceId)
+        // Preserve the local device binding when merging a second backup from another device.
+        // On a fresh install an eager first-party lookup may have allocated an unused UUID.
+        val existing = current.mapNotNull { ProviderIdentity.key(it.source) }.toSet()
+        val bindings = mutableMapOf<String, String>()
+        existing.forEach { key -> prefs.getString(key, before["device_id"])?.let { bindings[key] = it } }
+        for (index in 0 until incoming.length()) {
+            val record = incoming.getJSONObject(index)
+            val key = ProviderIdentity.key(record.getString("source")) ?: continue
+            if (key !in bindings) {
+                val id = record.optString("providerHwid").takeIf(String::isNotBlank) ?: deviceId
+                    ?: prefs.getString(key, null) ?: UUID.randomUUID().toString()
+                bindings[key] = id
+            }
+        }
+        for (index in 0 until merged.length()) {
+            val item = merged.getJSONObject(index)
+            val key = ProviderIdentity.key(item.getString("source"))
+            if (key != null && key in bindings) {
+                val updated = JSONObject(item.toString()).put("providerHwid", bindings[key])
+                merged.put(index, updated)
+            }
+        }
         PhantomBackupArchive.requireExportable(merged, exportSettings, deviceId ?: before["device_id"])
         val decoded = decode(merged.toString())
         // Preserve the exact old bytes before the user-selected recovery creates
         // a separate key. No existing alias is deleted or reset.
+        bindings.keys.forEach { key -> before[key] = prefs.getString(key, null) }
         if (unreadable) quarantine(before)
         val encrypted = if (unreadable) cipher.encryptForRecovery(merged.toString())
             else cipher.protectSnapshot(merged.toString())
@@ -148,6 +193,9 @@ class SubscriptionStore(context: Context) {
         } else if (unreadable) {
             // Both originals remain in the durable private quarantine.
             values[PREVIOUS] = encrypted
+        }
+        bindings.forEach { (key, id) ->
+            values[key] = id
         }
         deviceId?.let { values["device_id"] = it }
         try {

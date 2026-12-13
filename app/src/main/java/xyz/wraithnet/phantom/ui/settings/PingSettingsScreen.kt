@@ -56,7 +56,7 @@ fun PingSettingsScreen(onBack: () -> Unit) {
             Text("Проверка пинга", fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
             Text(
-                "Пинг помогает сравнить задержку серверов. У TUIC выполняется отдельная проверка соединения по кнопке «Пинг».",
+                "Для Hysteria2 и TUIC измеряется время ответа HTTPS через туннель, для остальных серверов — время подключения по TCP. Пинг TUIC можно запустить вручную.",
                 fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             HorizontalDivider()

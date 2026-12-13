@@ -13,7 +13,7 @@ import org.json.JSONObject
 /** One independently readable JSON record per entry; no extraction to filesystem. */
 internal object PhantomBackupArchive {
     private const val FORMAT = "phantom-backup-archive"
-    private const val MANIFEST = "manifest.json"
+    private const val MANIFEST = "manifest.p1"
     private const val MAX_ARCHIVE_BYTES = 128L * 1024 * 1024
     private const val MAX_RECORDS = 20_000
 
@@ -43,9 +43,10 @@ internal object PhantomBackupArchive {
         }
     }
 
-    fun write(context: Context, output: OutputStream) {
+    fun write(context: Context, output: OutputStream, password: CharArray) {
+        val protection = BackupProtection(password)
         val store = SubscriptionStore(context)
-        val (records, device) = store.backupRecords()
+        val (records, device, bindings) = store.backupRecords()
         val settings = PhantomBackup.captureSettings(context)
         PhantomBackup.verifySettings(settings)
         // Legacy records beyond the normal collection quota are exported as
@@ -59,23 +60,25 @@ internal object PhantomBackupArchive {
             override fun close() = output.flush() // the caller owns fsync/close
         }
         ZipOutputStream(borrowed).use { zip ->
-            fun entry(name: String, text: String) {
+            zip.setLevel(0)
+            fun entry(index: Int, name: String, text: String) {
                 val bytes = text.toByteArray(Charsets.UTF_8)
                 budget.add(bytes.size.toLong())
                 zip.putNextEntry(ZipEntry(name))
-                zip.write(bytes)
+                if (index == 0) zip.write(protection.salt)
+                zip.write(protection.seal(index, bytes))
                 zip.closeEntry()
             }
-            entry(MANIFEST, manifest.toString())
+            entry(0, MANIFEST, manifest.toString())
             records.forEachIndexed { index, record ->
-                val json = store.backupJson(record)
+                val json = store.backupJson(record, bindings)
                 PhantomBackup.verifySubscriptions(JSONArray().put(json))
-                entry("subscriptions/$index.json", json.toString())
+                entry(index + 1, "subscriptions/$index.p1", json.toString())
             }
         }
     }
 
-    fun read(input: InputStream): PhantomBackup.Snapshot {
+    fun read(input: InputStream, password: CharArray?): PhantomBackup.Snapshot {
         val buffered = BufferedInputStream(input)
         buffered.mark(4)
         val signature = ByteArray(4)
@@ -91,24 +94,38 @@ internal object PhantomBackupArchive {
         }
         buffered.reset()
         if (read != 4 || !signature.contentEquals(byteArrayOf(0x50, 0x4b, 0x03, 0x04))) {
+            require(password == null) { "Ожидалась зашифрованная копия" }
             return PhantomBackup.parse(PhantomHttp.readUtf8Limited(buffered, PhantomBackup.MAX_SIZE))
         }
         return ZipInputStream(buffered).use { zip ->
             var total = 0L
-            fun readEntry(expected: String, limit: Int): String {
-                val entry = zip.nextEntry ?: error("В архиве не хватает данных")
+            val first = zip.nextEntry ?: error("Пустой архив")
+            val encrypted = first.name == MANIFEST
+            if (encrypted && password == null) throw BackupPasswordRequired()
+            require(encrypted || password == null) { "Ожидалась зашифрованная копия" }
+            val protection = if (encrypted) {
+                val salt = ByteArray(BackupProtection.SALT)
+                java.io.DataInputStream(zip).readFully(salt)
+                BackupProtection(requireNotNull(password), salt)
+            } else null
+            fun readEntry(index: Int, name: String, limit: Int): String {
+                val entry = if (index == 0) first else zip.nextEntry ?: error("В архиве не хватает данных")
+                val expected = name + if (encrypted) ".p1" else ".json"
                 require(!entry.isDirectory && entry.name == expected) { "Неверная структура архива" }
-                require(entry.size <= limit) { "Запись архива слишком большая" }
+                require(entry.size <= limit + BackupProtection.TAG + BackupProtection.SALT) { "Запись архива слишком большая" }
                 val remaining = (MAX_ARCHIVE_BYTES - total).coerceAtMost(limit.toLong()).toInt()
                 require(remaining > 0) { "Архив слишком большой" }
-                val text = PhantomHttp.readUtf8Limited(zip, remaining)
+                val text = if (protection != null) {
+                    val sealedBytes = PhantomHttp.readBytesLimited(zip, remaining + BackupProtection.TAG)
+                    protection.open(index, sealedBytes).toString(Charsets.UTF_8)
+                } else PhantomHttp.readUtf8Limited(zip, remaining)
                 total += Utf8Size.of(text)
                 JsonInputBudget.validate(text, maxChars = limit, maxStringChars = limit,
                     maxValues = 4_000_000)
                 zip.closeEntry()
                 return text
             }
-            val manifest = JSONObject(readEntry(MANIFEST, PhantomBackup.MAX_SIZE))
+            val manifest = JSONObject(readEntry(0, "manifest", PhantomBackup.MAX_SIZE))
             require(manifest.optString("format") == FORMAT && manifest.optInt("version") == 1 &&
                 manifest.optInt("backupVersion") == 2) { "Несовместимая версия архива" }
             val count = manifest.getInt("count")
@@ -116,10 +133,10 @@ internal object PhantomBackupArchive {
             val settings = manifest.getJSONObject("settings")
             PhantomBackup.verifySettings(settings)
             val device = manifest.optString("deviceId").takeIf(String::isNotBlank)
-            require(device == null || device.length <= 128) { "Недопустимый ID устройства" }
+            PhantomBackup.verifyDeviceId(device)
             val records = JSONArray()
             repeat(count) { index ->
-                val record = JSONObject(readEntry("subscriptions/$index.json", PhantomBackup.MAX_SIZE))
+                val record = JSONObject(readEntry(index + 1, "subscriptions/$index", PhantomBackup.MAX_SIZE))
                 PhantomBackup.verifySubscriptions(JSONArray().put(record))
                 records.put(record)
             }

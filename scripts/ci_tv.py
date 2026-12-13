@@ -1,7 +1,6 @@
 """Exercise both native VPN cores on x86 TV and the x86_64 16 KiB image."""
 import json
 import hashlib
-import io
 import os
 import re
 from pathlib import Path
@@ -12,7 +11,7 @@ from ci_verify_installed_native import install_apk, verify_native
 import sys
 import time
 import xml.etree.ElementTree as ET
-import zipfile
+from ci_backup import enter_password, read_zip
 
 PACKAGE = "xyz.wraithnet.phantom"
 CATEGORY = "android.intent.category.LEANBACK_LAUNCHER"
@@ -75,19 +74,11 @@ def verify_public_backup(expected_server_label):
     data = subprocess.check_output(["adb", "exec-out", "cat", path])
     digest = hashlib.sha256(data).hexdigest()
     assert adb("shell", "sha256sum", path).split()[0] == digest, "Public backup bytes changed while reading"
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        assert archive.testzip() is None, "Public backup failed ZIP CRC verification"
-        manifest = json.loads(archive.read("manifest.json"))
-        assert manifest.get("format") == "phantom-backup-archive" and manifest.get("version") == 1
-        assert manifest.get("backupVersion") == 2
-        count = manifest["count"]
-        assert isinstance(count, int) and count > 0, "Public backup omitted its subscriptions"
-        entries = ["manifest.json"] + [f"subscriptions/{index}.json" for index in range(count)]
-        assert archive.namelist() == entries, "Public backup has missing or unexpected records"
-        records = [json.loads(archive.read(name)) for name in entries[1:]]
-        servers = [server for record in records for server in record.get("servers", [])]
-        assert any(server.get("name") == expected_server_label for server in servers), (
-            "Public backup omitted the selected fixture server")
+    manifest, records = read_zip(data, encrypted=True)
+    count = manifest["count"]
+    servers = [server for record in records for server in record.get("servers", [])]
+    assert any(server.get("name") == expected_server_label for server in servers), (
+        "Public backup omitted the selected fixture server")
     print(f"TV public ZIP backup: path={path}, bytes={len(data)}, subscriptions={count}, "
           f"servers={len(servers)}, SHA256={digest}", flush=True)
     return path, data, digest
@@ -651,14 +642,17 @@ if not page_size_16k:
     # Save via the physical remote, not the Android system file picker.
     remote_to("Сохранить резервную копию")
     key("DPAD_CENTER")
+    enter_password(adb, wait_label, create=True)
     wait_contains("Сохранено:")
     screenshot("05-backup-saved")
     public_backup_path, public_backup_bytes, public_backup_sha = verify_public_backup(label)
     tap("Восстановить из файла")
+    enter_password(adb, wait_label, create=False)
     wait_label("Восстановить резервную копию?")
     key("BACK")  # cancellation must preserve all existing profiles
     wait_label("Восстановить из файла")
     tap("Восстановить из файла")
+    enter_password(adb, wait_label, create=False)
     wait_label("Восстановить резервную копию?")
     tap("Восстановить")
     wait_label(label)  # restored mock server remains available

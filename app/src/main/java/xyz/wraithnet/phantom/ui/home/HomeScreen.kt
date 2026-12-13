@@ -58,6 +58,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CoroutineScope
@@ -304,6 +305,38 @@ fun HomeScreen(
     val scanned = remember { mutableMapOf<String, List<ServerProfile>>() }
     val scannedWithAutoTuic = remember { mutableMapOf<String, Boolean>() }
     val latencies = remember { mutableStateMapOf<String, Long>() }
+    val nextScanAt = remember { mutableMapOf<String, Long>() }
+    val pingJobs = remember { mutableMapOf<String, Job>() }
+    val connectivity = remember { appContext.getSystemService(ConnectivityManager::class.java) }
+    var pingNetwork by remember { mutableStateOf(runCatching { connectivity.physicalNetwork() }.getOrNull()) }
+    var pingGeneration by remember { mutableIntStateOf(0) }
+    var settling by remember { mutableStateOf(false) }
+    LaunchedEffect(connectivity) {
+        connectivity.pingNetworks().collectLatest { route ->
+            if (route == pingNetwork && !settling) return@collectLatest
+            pingNetwork = route
+            settling = true
+            pingGeneration++
+            pingJobs.values.toList().forEach { it.cancel() }
+            pingJobs.clear()
+            probing = emptySet()
+            measuring.clear()
+            scanned.clear()
+            scannedWithAutoTuic.clear()
+            nextScanAt.clear()
+            latencies.clear()
+            delay(900)
+            settling = false
+            pingGeneration++
+        }
+    }
+    var retryTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(uiVisible) {
+        while (uiVisible) {
+            delay(45_000L)
+            if (nextScanAt.values.any { it <= SystemClock.elapsedRealtime() }) retryTick++
+        }
+    }
     var showImportMenu by remember { mutableStateOf(false) }
     var showTvPairing by remember { mutableStateOf(false) }
     var tvPairGeneration by remember { mutableIntStateOf(0) }
@@ -323,13 +356,14 @@ fun HomeScreen(
     var importError by remember { mutableStateOf<String?>(null) }
     var tab by rememberSaveable { mutableStateOf(Destination.HOME) }
     var managingDevicesFor by rememberSaveable { mutableStateOf<String?>(null) }
-    val deviceSnapshots = remember { mutableStateMapOf<String, SubscriptionDevicesApi.Snapshot>() }
-    val deviceSnapshotTimes = remember { mutableMapOf<String, Long>() }
+    var identityGeneration by remember { mutableIntStateOf(0) }
+    val deviceSnapshots = remember(identityGeneration) { mutableStateMapOf<String, SubscriptionDevicesApi.Snapshot>() }
+    val deviceSnapshotTimes = remember(identityGeneration) { mutableMapOf<String, Long>() }
     val deviceRequests = remember { Mutex() }
     var deviceMutationBusy by remember { mutableStateOf(false) }
-    var localHwid by remember(store) { mutableStateOf("") }
-    LaunchedEffect(store) {
-        try { localHwid = withContext(Dispatchers.IO) { store.deviceId() } }
+    var localHwid by remember(store, identityGeneration) { mutableStateOf("") }
+    LaunchedEffect(store, identityGeneration) {
+        try { localHwid = withContext(Dispatchers.IO) { store.deviceId(SubscriptionFetcher.PHANTOM_ORIGIN) } }
         catch (cancel: CancellationException) { throw cancel }
         catch (error: Exception) { snackbar.showSnackbar(error.message ?: "Не удалось прочитать ID устройства") }
     }
@@ -452,6 +486,7 @@ fun HomeScreen(
         }.forEach {
             latencies.remove(it)
         }
+        nextScanAt.keys.retainAll(list.map { it.id }.toSet())
         scanned.keys.retainAll(list.map { it.id }.toSet())
         scannedWithAutoTuic.keys.retainAll(list.map { it.id }.toSet())
         subscriptions = list
@@ -541,7 +576,7 @@ fun HomeScreen(
             val message = try {
                 val remote = source.startsWith("https://") || source.startsWith("http://")
                 val downloaded = if (remote) SubscriptionFetcher.download(context, source,
-                    withContext(Dispatchers.IO) { store.deviceId() }) else null
+                    withContext(Dispatchers.IO) { store.deviceId(source) }) else null
                 val parsed = withContext(Dispatchers.Default) {
                     SubscriptionParser.parse(downloaded?.body ?: source, customTitle ?: downloaded?.title)
                 }
@@ -723,7 +758,7 @@ fun HomeScreen(
             // Never silently use the physical network when an active-node
             // refresh fails. Background refreshes intentionally stay direct.
             val remote = SubscriptionFetcher.download(
-                context, item.source, withContext(Dispatchers.IO) { store.deviceId() }, item, vpnRoute = vpnRoute,
+                context, item.source, withContext(Dispatchers.IO) { store.deviceId(item.source) }, item, vpnRoute = vpnRoute,
                 manual = !quiet)
             val parsed = withContext(Dispatchers.Default) {
                 SubscriptionParser.parse(remote.body, item.customTitle ?: remote.title ?: item.title)
@@ -762,10 +797,12 @@ fun HomeScreen(
     }
 
     fun probeSubscription(item: Subscription, notify: Boolean = true, tuicOnly: Boolean = false) {
-        if (!notify && !uiVisible) return
+        if (settling || (!notify && (!uiVisible || pingNetwork == null))) return
+        val generation = pingGeneration
         val autoTuic = LatencyProbe.autoTuicEnabled(context)
         if (item.id in probing || (!notify && scanned[item.id] == item.servers &&
-                    scannedWithAutoTuic[item.id] == autoTuic)) return
+                    scannedWithAutoTuic[item.id] == autoTuic &&
+                    SystemClock.elapsedRealtime() < (nextScanAt[item.id] ?: Long.MAX_VALUE))) return
         probing = probing + item.id
         // A manually requested TUIC probe must not suppress later automatic
         // TCP pings for another protocol in the same subscription.
@@ -773,7 +810,7 @@ fun HomeScreen(
             scanned[item.id] = item.servers
             scannedWithAutoTuic[item.id] = autoTuic
         }
-        scope.launch {
+        pingJobs[item.id] = scope.launch {
             val message = try {
                 val probeOrder = item.servers.filter {
                     ProtocolSupport.isSupported(it.scheme) &&
@@ -788,19 +825,21 @@ fun HomeScreen(
                 coroutineScope {
                     repeat(minOf(8, probeOrder.size)) {
                         launch {
-                            while (remaining.hasNext()) {
+                            while (generation == pingGeneration && remaining.hasNext()) {
                                 val server = remaining.next()
                                 val key = pingKey(item, server)
-                                val result = try {
-                                    LatencyProbe.measureTcp(context.applicationContext, server)
+                                val ping = try {
+                                    LatencyProbe.measureServer(context.applicationContext, server)
                                 } catch (cancel: CancellationException) {
                                     throw cancel
                                 } catch (_: Exception) {
                                     null
                                 }
+                                if (generation != pingGeneration) break
+                                val result = ping?.milliseconds
                                 if (currentProfileRaws[key] == server.raw) {
                                     if (result == null) latencies.remove(key) else latencies[key] = result
-                                    val label = when (server.scheme.lowercase(Locale.ROOT)) {
+                                    val label = if (ping?.isHysteria == true) "Hysteria2" else when (server.scheme.lowercase(Locale.ROOT)) {
                                         "tuic" -> "TUIC"
                                         "hysteria2", "hy2", "hysteria" -> "Hysteria2"
                                         "anytls" -> "AnyTLS"
@@ -816,6 +855,10 @@ fun HomeScreen(
                             }
                         }
                     }
+                }
+                if (!tuicOnly && generation == pingGeneration) {
+                    nextScanAt[item.id] = SystemClock.elapsedRealtime() +
+                        if (outcomes.any { !it.second }) 45_000L else 300_000L
                 }
                 // No server domains, profile names, URLs, keys, or payloads are
                 // logged. This can be copied from Settings > VPN journal when
@@ -857,8 +900,11 @@ fun HomeScreen(
             } catch (_: Exception) {
                 "Не удалось проверить задержку"
             } finally {
-                item.servers.forEach { measuring.remove(pingKey(item, it)) }
-                probing = probing - item.id
+                if (generation == pingGeneration) {
+                    item.servers.forEach { measuring.remove(pingKey(item, it)) }
+                    probing = probing - item.id
+                    pingJobs.remove(item.id)
+                }
             }
             if (notify) snackbar.showSnackbar(message)
         }
@@ -1256,7 +1302,7 @@ fun HomeScreen(
                             exit = if (vpnStatus == "connected") exitNetwork else null,
                             checkingExit = vpnStatus == "connected" && exitLoading,
                             openExit = { exitDetails = true },
-                            sharedExpansion = subscriptionExpansion,
+                            sharedExpansion = subscriptionExpansion, pingGeneration = pingGeneration + retryTick,
                         )
                     } else {
                         serverPageState.SaveableStateProvider("servers") {
@@ -1267,7 +1313,7 @@ fun HomeScreen(
                         onAutoProbe = { sub -> probeSubscription(sub, notify = false) },
                         onManualPing = { sub -> probeSubscription(sub, notify = true) },
                         favorite = ::toggleFavorite, choose = onServerPicked, openUrl = ::openUrl,
-                        sharedExpansion = subscriptionExpansion,
+                        sharedExpansion = subscriptionExpansion, pingGeneration = pingGeneration + retryTick,
                         header = if (tv) null else ({
                             Column {
                                 PageTitle(Destination.HOME,
@@ -1398,6 +1444,7 @@ fun HomeScreen(
                         otaChannelEpoch++ // Fresh check; ignore the six-hour cache.
                     },
                     onBackupRestored = {
+                        identityGeneration++
                         scope.launch { reloadSubscriptions() }
                         selectedId = prefs.getString("selected_server_id", null)
                         selectedSubId = prefs.getString("selected_subscription_id", null)

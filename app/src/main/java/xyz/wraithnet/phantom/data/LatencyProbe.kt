@@ -10,13 +10,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import xyz.wraithnet.phantom.service.ProfileLatencyClient
 import xyz.wraithnet.phantom.service.ProfileTiming
 import xyz.wraithnet.phantom.service.TcpPing
 
-/** Server list RTTs use physical TCP sockets except TUIC, which requires an actual QUIC tunnel. */
+internal data class ServerPing(val milliseconds: Long?, val isHysteria: Boolean)
+
+/** A TCP handshake on a shared port says nothing about a QUIC service. */
 object LatencyProbe {
     private val tcpSlots = Semaphore(12)
+    // Queue before binding. XrayLatencyService can run three measurements at once.
+    private val xraySlots = Semaphore(3)
     private const val AUTO_TUIC_PING = "auto_tuic_ping"
 
     fun autoTuicEnabled(context: Context): Boolean =
@@ -46,14 +52,43 @@ object LatencyProbe {
         }
     }
 
-    internal suspend fun measureTcp(context: Context, server: ServerProfile): Long? {
-        // TUIC has no TCP handshake to measure. Test a real HTTPS roundtrip
-        // through the isolated libbox engine; do not change the old TCP ping
-        // path for VLESS, Hysteria2, AnyTLS or provider balancers.
-        if (ProtocolSupport.usesNativeLatency(server.scheme)) {
-            return checkTraffic(context, server, "https://www.gstatic.com/generate_204",
-                timeoutMs(context).coerceAtLeast(6_000))
+    internal suspend fun measureServer(
+        context: Context, server: ServerProfile, target: String = "https://www.gstatic.com/generate_204",
+    ): ServerPing {
+        val hysteria = withContext(Dispatchers.Default) { hysteriaEntry(server) }
+        val elapsed = when {
+            hysteria != null -> xraySlots.withPermit {
+                checkTraffic(context, hysteria, target, timeoutMs(context).coerceAtLeast(6_000))
+            }
+            ProtocolSupport.usesNativeLatency(server.scheme) ->
+                checkTraffic(context, server, target, timeoutMs(context).coerceAtLeast(6_000))
+            else -> measureTcp(context, server)
         }
+        return ServerPing(elapsed, hysteria != null)
+    }
+
+    /** Test only the advertised primary entry, never its XHTTP fallback, observers or direct routes.
+     * The app's live TUN and normal connectivity checks still use the full provider configuration.
+     */
+    internal fun hysteriaEntry(server: ServerProfile): ServerProfile? {
+        if (!server.raw.trimStart().startsWith("{")) {
+            return server.takeIf { ProtocolSupport.isHysteria(it.scheme) }
+        }
+        val root = JSONObject(server.raw)
+        val entry = XrayOutboundLabels.configuredEntry(root) ?: return null
+        if (!ProtocolSupport.isHysteria(entry.optString("protocol")) &&
+            !ProtocolSupport.isHysteria(entry.optJSONObject("streamSettings")?.optString("network").orEmpty())) return null
+        // Never bypass an upstream chain by silently removing a required dialer.
+        require(!entry.has("proxySettings") &&
+            entry.optJSONObject("streamSettings")?.optJSONObject("sockopt")?.optString("dialerProxy").isNullOrBlank())
+        val isolated = JSONObject().put("outbounds", JSONArray().put(entry))
+        root.optJSONObject("dns")?.optJSONObject("hosts")?.let {
+            isolated.put("dns", JSONObject().put("hosts", it))
+        }
+        return server.copy(raw = isolated.toString())
+    }
+
+    private suspend fun measureTcp(context: Context, server: ServerProfile): Long? {
         val peers = withContext(Dispatchers.Default) {
             runCatching { TcpEndpoint.listEntries(server) }.getOrDefault(emptyList())
         }
