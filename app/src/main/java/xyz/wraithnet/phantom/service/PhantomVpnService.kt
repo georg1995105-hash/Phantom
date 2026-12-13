@@ -81,7 +81,7 @@ class PhantomVpnService : VpnService() {
 
     /** TUN with no native reader: included apps and DNS cannot use physical egress. */
     private fun establishBlockingTun(settings: VpnSettingsBridge.Snapshot): ParcelFileDescriptor? {
-        val builder = Builder().setSession("Phantom · переключение")
+        val builder = Builder().setSession(getString(R.string.app_name) + " · переключение")
             .setMtu(1400)
             .addAddress("10.111.0.2", 30)
             .addRoute("0.0.0.0", 0)
@@ -540,7 +540,7 @@ class PhantomVpnService : VpnService() {
             // per-app policy now, including removed/empty allowlists, before
             // stopping the old VPN. Never turn an invalid setting into an outage.
             val builder = Builder()
-                .setSession("Phantom")
+                .setSession(getString(R.string.app_name))
                 .setMtu(1400)
                 .addAddress("10.111.0.2", 30)
                 .addAddress("fd00:1111::2", 64)
@@ -1464,7 +1464,7 @@ class PhantomVpnService : VpnService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val builder = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("Phantom")
+            .setContentTitle(getString(R.string.app_name))
             .setContentText(listOf(sessionServerName, message).filter(String::isNotBlank).joinToString(" · "))
             .setStyle(Notification.BigTextStyle().bigText(
                 listOf(sessionServerName, message).filter(String::isNotBlank).joinToString("\n")))

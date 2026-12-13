@@ -18,12 +18,14 @@ val prepareLibbox by tasks.registering(Exec::class) {
 }
 tasks.named("preBuild").configure { dependsOn(prepareLibbox) }
 
+val standaloneBeta = providers.gradleProperty("standaloneBeta").orNull == "true"
+
 android {
     namespace = "xyz.wraithnet.phantom"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "xyz.wraithnet.phantom"
+        applicationId = if (standaloneBeta) "xyz.wraithnet.phantom.beta" else "xyz.wraithnet.phantom"
         minSdk = 26
         targetSdk = 35
         versionCode = 95
@@ -40,7 +42,10 @@ android {
     }
 
     // The only produced distribution APK contains all four supported ABIs.
-    // No ABI splits, no separate beta application: both release channels use one package.
+    if (standaloneBeta) {
+        sourceSets.getByName("release").res.srcDir("src/personal/res")
+        sourceSets.getByName("debug").res.srcDir("src/personal/res")
+    }
     splits {
         abi { isEnable = false }
     }

@@ -56,7 +56,7 @@ object PhantomUpdates {
     const val BETA_UPDATES_PREF = "beta_apk_updates"
 
     fun selectedChannel(context: Context): UpdateChannel =
-        if (context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
+        if (PersonalOta.standalone || context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
                 .getBoolean(BETA_UPDATES_PREF, false)) UpdateChannel.BETA
         else UpdateChannel.STABLE
 
@@ -418,6 +418,11 @@ object PhantomUpdates {
 
     suspend fun check(context: Context, channel: UpdateChannel = selectedChannel(context)):
         PhantomRelease? = withContext(Dispatchers.IO) {
+        if (PersonalOta.standalone) {
+            if (!PersonalOta.enrolled(context)) throw IOException(
+                "Для обновлений откройте «О приложении» и нажмите «Личная бета».")
+            return@withContext PersonalOta.checkForUpdate(context, xyz.wraithnet.phantom.BuildConfig.VERSION_NAME)
+        }
         if (channel == UpdateChannel.BETA && PersonalOta.enrolled(context)) {
             val installed = context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
             val stable = async {

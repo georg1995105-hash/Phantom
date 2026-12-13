@@ -200,7 +200,7 @@ internal fun PageTitle(
                 tint = MaterialTheme.colorScheme.primary)
             Spacer(Modifier.width(8.dp))
         }
-        Text(if (page == Destination.HOME) "Phantom" else page.title,
+        Text(if (page == Destination.HOME) androidx.compose.ui.res.stringResource(R.string.app_name) else page.title,
             modifier = Modifier.weight(1f),
             maxLines = 1, overflow = TextOverflow.Ellipsis,
             style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold,

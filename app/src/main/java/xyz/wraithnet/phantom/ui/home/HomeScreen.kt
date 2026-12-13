@@ -1056,7 +1056,7 @@ fun HomeScreen(
             }
             val action = snackbar.showSnackbar(
                 failureMessage,
-                actionLabel = if (PhantomUpdates.selectedChannel(context) == xyz.wraithnet.phantom.data.UpdateChannel.BETA &&
+                actionLabel = if (PersonalOta.standalone || PhantomUpdates.selectedChannel(context) == xyz.wraithnet.phantom.data.UpdateChannel.BETA &&
                     PersonalOta.enrolled(context)) null else "Скачать APK",
                 duration = SnackbarDuration.Long,
             )
@@ -2696,7 +2696,7 @@ private fun AboutSettings(
             fontWeight = FontWeight.SemiBold)
         Panel {
             Column(Modifier.fillMaxWidth().padding(18.dp)) {
-                Text("PHANTOM", style = MaterialTheme.typography.titleLarge,
+                Text(if (PersonalOta.standalone) "PHANTOM BETA" else "PHANTOM", style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(6.dp))
                 Text("Версия ${version}", modifier = Modifier.clickable { activating = true },
@@ -2719,7 +2719,17 @@ private fun AboutSettings(
                 Switch(checked = autoApkUpdates, onCheckedChange = null)
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = .22f))
-            Row(
+            if (PersonalOta.standalone) {
+                Row(Modifier.fillMaxWidth().tvFocusRing().clickable { activating = true }
+                    .padding(horizontal = 18.dp, vertical = 12.dp)) {
+                    Column {
+                        Text("Личная бета", fontWeight = FontWeight.Medium)
+                        Text(if (enrolled) "Обновления подключены · изменить код" else "Ввести код для обновлений",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            } else Row(
                 Modifier.fillMaxWidth().tvFocusRing().toggleable(
                     value = betaApkUpdates, role = Role.Switch, onValueChange = onToggleBeta
                 ).padding(horizontal = 18.dp, vertical = 12.dp),

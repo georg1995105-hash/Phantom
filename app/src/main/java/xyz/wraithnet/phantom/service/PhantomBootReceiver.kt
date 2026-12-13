@@ -63,7 +63,7 @@ internal object UpdateRecovery {
 
     internal fun eligible(version: Int, current: Int, foreground: Boolean, since: Long,
                           elapsed: Long, updateAge: Long, knownBoot: Boolean): Boolean {
-        if (version > 0) return version < current && knownBoot
+        if (version > 0) return (version < current || (!foreground && version == current)) && knownBoot
         // Legacy sessions have no version marker. Outside the actual package broadcast
         // require evidence that the tunnel predates this recent installation.
         return !foreground || (knownBoot && updateAge in 0L..900_000L && elapsed - since > updateAge)
@@ -74,7 +74,12 @@ internal object UpdateRecovery {
         val ref = prefs.getString("vpn_last_profile_ref", null) ?: prefs.getString("vpn_last_profile", null)
         if (ref.isNullOrBlank() || !prefs.getBoolean("vpn_requested", false)) return@withLock
         val version = prefs.getInt(VERSION, 0)
-        if (version >= BuildConfig.VERSION_CODE) return@withLock
+        if (foreground && version >= BuildConfig.VERSION_CODE) return@withLock
+        // An accepted foreground-service request is not proof of a running tunnel.
+        // On devices that suppress it, keep the first visible retry alive.
+        if (foreground) {
+            dispatchedAt?.let { delay((4000L - (SystemClock.elapsedRealtime() - it)).coerceAtLeast(0L)) }
+        }
         val since = prefs.getLong("vpn_connected_since_elapsed", 0L)
         val boot = VpnBootPolicy.bootCount(context)
         val saved = prefs.getInt(VpnBootPolicy.SESSION_BOOT, -2)
@@ -84,11 +89,6 @@ internal object UpdateRecovery {
         val wall = System.currentTimeMillis()
         if (!eligible(version, BuildConfig.VERSION_CODE, foreground, since, SystemClock.elapsedRealtime(),
                 wall - installed, saved >= 0 && saved == boot)) return@withLock
-        // An accepted foreground-service request is not proof of a running tunnel.
-        // On devices that suppress it, keep the first visible retry alive.
-        if (foreground) {
-            dispatchedAt?.let { delay((4000L - (SystemClock.elapsedRealtime() - it)).coerceAtLeast(0L)) }
-        }
         for (pause in longArrayOf(0L, 350L, 900L, 1800L)) {
             if (pause > 0) delay(pause)
             val now = SystemClock.elapsedRealtime()

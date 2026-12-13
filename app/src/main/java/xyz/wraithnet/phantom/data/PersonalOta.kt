@@ -10,7 +10,8 @@ import org.json.JSONObject
 
 /** Personal builds use the release signature and immutable APK paths, never a public prerelease. */
 internal object PersonalOta {
-    private const val BASE = "https://phantom.veor.pro/personal-ota/v1/"
+    val standalone = xyz.wraithnet.phantom.BuildConfig.APPLICATION_ID == "xyz.wraithnet.phantom.beta"
+    private val BASE = "https://phantom.veor.pro/personal-ota/" + if (standalone) "beta/" else "v1/"
     private val digest = Regex("[a-f0-9]{64}")
     private val format = Regex("[a-f0-9]{32}")
     private fun store(ctx: Context) = AtomicFile(File(ctx.noBackupFilesDir, "personal-ota-v1"))

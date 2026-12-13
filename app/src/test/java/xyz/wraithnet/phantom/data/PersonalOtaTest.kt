@@ -11,7 +11,8 @@ class PersonalOtaTest {
 
     @Test fun personalIsOptInAndCannotRedirect() {
         val r = PersonalOta.parse(manifest().put("url", "https://example.invalid").toString())
-        assertEquals("https://phantom.veor.pro/personal-ota/v1/$digest.apk", r.downloadUrl)
+        val channel = if (xyz.wraithnet.phantom.BuildConfig.APPLICATION_ID.endsWith(".beta")) "beta" else "v1"
+        assertEquals("https://phantom.veor.pro/personal-ota/$channel/$digest.apk", r.downloadUrl)
         assertEquals(94L, requireNotNull(r.personalCode))
         assertTrue(r.isBeta && r.isPersonal)
         assertFalse(PhantomUpdates.channelAllows(r, UpdateChannel.STABLE))
