@@ -5,6 +5,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class VpnDnsSettingsTest {
+    @Test fun invalidAndroidDnsIsRejectedBeforeReplacingAnExistingTunnel() {
+        for (invalid in listOf("127.0.0.1", "127.20.1.1", "0.0.0.0", "::", "::1", "0:0:0:0:0:0:0:1")) {
+            assertNotNull(invalid, VpnDnsSettings(VpnDnsSettings.Mode.CUSTOM, invalid).validate())
+            assertNotNull(invalid, VpnDnsSettings(VpnDnsSettings.Mode.CUSTOM, "1.1.1.1", invalid).validate())
+        }
+        assertNull(VpnDnsSettings(VpnDnsSettings.Mode.CUSTOM, "192.168.1.1", "2001:4860:4860::8888").validate())
+    }
+
     @Test fun defaultPreservesProviderJson() {
         val original = """{"dns":{"servers":[{"address":"https://provider.example/dns-query"}]}}"""
         assertEquals(original, VpnDnsSettings().applyToXray(original))

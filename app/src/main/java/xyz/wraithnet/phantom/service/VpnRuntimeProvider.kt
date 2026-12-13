@@ -39,6 +39,11 @@ internal object VpnRuntimeBridge {
 
     private fun uri(context: Context) = Uri.parse("content://${context.packageName}.vpn-runtime")
 
+    /** Signal only an already-running coordinator. No foreground-service launch. */
+    fun syncOptions(context: Context) {
+        runCatching { context.contentResolver.call(uri(context), "syncOptions", null, null) }
+    }
+
     fun snapshot(context: Context): Snapshot = runCatching {
         val data = requireNotNull(context.contentResolver.call(uri(context), "state", null, null))
         Snapshot(
@@ -80,6 +85,10 @@ class VpnRuntimeProvider : ContentProvider() {
     override fun onCreate(): Boolean = true
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? = when (method) {
+        "syncOptions" -> {
+            PhantomVpnService.syncRuntimeOptions()
+            Bundle.EMPTY
+        }
         "state" -> {
             val s = VpnRuntimeBridge.localSnapshot()
             Bundle().apply {

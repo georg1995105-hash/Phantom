@@ -115,6 +115,7 @@ class PhantomVpnService : VpnService() {
     private var singBoxRecoveryAttempts = 0
     private var wakeLock: PowerManager.WakeLock? = null
     private var sessionBytes: TrafficBytes? = null
+    private var lastTrafficAt = 0L
     private var trafficJob: Job? = null
     private var verificationJob: Job? = null
     private var verificationSession: Any? = null
@@ -147,7 +148,7 @@ class PhantomVpnService : VpnService() {
         VpnRuntimeBridge.publish(STATUS_DISCONNECTED)
         ioScope.launch {
             try {
-                runCatching { VpnSettingsBridge.persisted(this@PhantomVpnService) }.onSuccess {
+                runCatching { VpnSettingsBridge.persisted(this@PhantomVpnService, forResume = true) }.onSuccess {
                     synchronized(commandIntentLock) { if (commandEpoch.get() == 0L) requested = it.requested }
                     if (lastProfile.isBlank()) lastProfile = it.lastProfile
                 }.onFailure {
@@ -250,7 +251,7 @@ class PhantomVpnService : VpnService() {
                             else {
                                 reconcileAttempts = 0
                                 val profile = pendingRaw.ifBlank { lastProfile }
-                                if (profile.isNotBlank()) startLocked(profile, commandEpoch.get())
+                                if (profile.isNotBlank()) restartLocked(profile, commandEpoch.get())
                             }
                         }
                     }
@@ -280,7 +281,8 @@ class PhantomVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = if (intent?.action == ACTION_TILE_TOGGLE) {
             if (QuickTileCommandPolicy.shouldStop(requested, commandEpoch.get() != 0L,
-                    running || blockingInterface != null || isTunnelActive(state), state == STATUS_STARTING))
+                    running || blockingInterface != null || isTunnelActive(state), state == STATUS_STARTING,
+                    failed = state == STATUS_ERROR, startPending = pendingExplicitStartEpoch != 0L))
                 ACTION_STOP else ACTION_START_FROM_TILE
         } else intent?.action
         when (action) {
@@ -299,6 +301,8 @@ class PhantomVpnService : VpnService() {
                     mutex.withLock {
                         if (epoch != commandEpoch.get()) return@withLock
                         persist(requested = false)
+                        pendingRaw = ""
+                        lastProfile = ""
                         stopLocked()
                     }
                     if (epoch == commandEpoch.get() &&
@@ -307,36 +311,43 @@ class PhantomVpnService : VpnService() {
                 }
             }
             ACTION_QUERY -> sendStatus(state)
-            ACTION_TRAFFIC_ON -> ioScope.launch {
-                mutex.withLock { if (running) startTrafficReports() }
-            }
-            ACTION_TRAFFIC_OFF -> ioScope.launch {
-                mutex.withLock {
-                    trafficJob?.cancel()
-                    trafficJob = null
-                }
-            }
             ACTION_RELOAD, ACTION_APPLY_LAN -> {
                 // A delayed settings tap must never reconnect after an explicit STOP.
-                if (action == ACTION_APPLY_LAN && !requested) {
-                    if (!running && blockingInterface == null) stopSelfResult(startId)
+                if (!requested) {
+                    // An in-flight STOP may already be retiring the core. Wait for its
+                    // mutex rather than leaving this newer startId owning an idle service.
+                    ioScope.launch {
+                        mutex.withLock {
+                            if (!requested) stopSelfResult(startId)
+                        }
+                    }
                     return START_NOT_STICKY
+                }
+                // A delayed settings event must not supersede a user-selected profile while
+                // its snapshot is still loading. That START reads the latest settings itself.
+                val pending = pendingExplicitStartEpoch
+                if (pending != 0L && pending == commandEpoch.get()) {
+                    ioScope.launch {
+                        mutex.withLock {
+                            // If START had already read settings, apply the change to its result.
+                            // Otherwise the pending START itself will read the current options.
+                            if (pending == commandEpoch.get() && pendingExplicitStartEpoch == 0L &&
+                                requested && running) restartLocked(lastProfile, pending)
+                        }
+                    }
+                    return START_STICKY
                 }
                 val epoch = commandEpoch.incrementAndGet()
                 startupBridge?.cancelStartup()
                 startupXray?.cancelStartup()
                 endpointFallbackJob?.cancel()
                 ioScope.launch { settingsReady.await(); mutex.withLock {
-                    if (epoch == commandEpoch.get() &&
-                        (action != ACTION_APPLY_LAN || requested)) {
+                    if (epoch == commandEpoch.get() && requested) {
                         reconcileAttempts = 0
                         xrayCrashAttempts = 0
-                        startLocked(pendingRaw.ifBlank { lastProfile }, epoch)
+                        restartLocked(pendingRaw.ifBlank { lastProfile }, epoch)
                     }
                 } }
-            }
-            ACTION_KEEP_ALIVE -> ioScope.launch {
-                mutex.withLock { configureWakeLock() }
             }
             ACTION_START, ACTION_START_FROM_TILE -> {
                 val fromTile = action == ACTION_START_FROM_TILE
@@ -362,26 +373,38 @@ class PhantomVpnService : VpnService() {
                     }
                     mutex.withLock {
                         if (epoch != commandEpoch.get() || destroyed) return@withLock
-                        pendingExplicitStartEpoch = 0L
-                        if (fromTile && profile.getOrNull().isNullOrBlank()) {
-                            if (running) rejectLiveReplacement("Профиль быстрого доступа недоступен")
-                            else {
-                                requested = false
-                                persist(requested = false)
-                                setState(STATUS_ERROR, "Откройте Phantom и выберите профиль VPN")
-                                stopSelfResult(startId)
+                        try {
+                            if (fromTile && profile.getOrNull().isNullOrBlank()) {
+                                if (running || blockingInterface != null)
+                                    rejectLiveReplacement("Профиль быстрого доступа недоступен")
+                                else {
+                                    requested = false
+                                    persist(requested = false)
+                                    setState(STATUS_ERROR, "Откройте Phantom и выберите профиль VPN")
+                                    stopSelfResult(startId)
+                                }
+                                return@withLock
                             }
-                            return@withLock
+                            if (profile.isFailure) {
+                                if (running || blockingInterface != null)
+                                    rejectLiveReplacement("Сохранённый профиль VPN недоступен")
+                                else {
+                                    requested = false
+                                    persist(requested = false)
+                                    setState(STATUS_ERROR, "Не удалось прочитать сохранённый профиль VPN")
+                                    stopSelfResult(startId)
+                                }
+                                return@withLock
+                            }
+                            persist(requested = true)
+                            reconcileAttempts = 0
+                            xrayCrashAttempts = 0
+                            startLocked(profile.getOrThrow().orEmpty(), epoch, testDelayMs)
+                        } finally {
+                            synchronized(commandIntentLock) {
+                                if (pendingExplicitStartEpoch == epoch) pendingExplicitStartEpoch = 0L
+                            }
                         }
-                        if (profile.isFailure) {
-                            if (running) rejectLiveReplacement("Сохранённый профиль VPN недоступен")
-                            else setState(STATUS_ERROR, "Не удалось прочитать сохранённый профиль VPN")
-                            return@withLock
-                        }
-                        persist(requested = true)
-                        reconcileAttempts = 0
-                        xrayCrashAttempts = 0
-                        startLocked(profile.getOrThrow().orEmpty(), epoch, testDelayMs)
                     }
                 }
             }
@@ -422,6 +445,28 @@ class PhantomVpnService : VpnService() {
         return if (action == ACTION_STOP) START_NOT_STICKY else START_STICKY
     }
 
+    /** Only explicit START may install a new snapshot without rechecking the live collection. */
+    private fun restartLocked(raw: String, command: Long) {
+        fun current() = requested && !destroyed && !revokedByAndroid && command == commandEpoch.get()
+        if (!current() || raw.isBlank()) return
+        val verified = runCatching { VpnSettingsBridge.forRetry(this, raw) }
+        if (!current()) return
+        val profile = verified.getOrNull()
+        if (profile != null) {
+            startLocked(profile, command)
+            return
+        }
+        val reason = if (verified.isFailure) "Не удалось проверить сохранённый профиль VPN"
+            else "Профиль удалён или изменился. Выберите сервер заново"
+        if (running) rejectLiveReplacement(reason)
+        else {
+            // Preserve a protective TUN. Never start the previous owner or silently drop protection.
+            setState(if (blockingInterface == null) STATUS_ERROR else STATUS_DEGRADED, reason)
+            updateNotification(reason)
+            if (verified.isFailure) scheduleReconciliation()
+        }
+    }
+
     private fun startLocked(raw: String, command: Long? = null, testDelayMs: Long = 0L) {
         fun commandCurrent() = !destroyed && !revokedByAndroid &&
             (command == null || command == commandEpoch.get())
@@ -435,7 +480,11 @@ class PhantomVpnService : VpnService() {
             if (running) rejectLiveReplacement("Новые настройки VPN не получены")
             else if (blockingInterface != null)
                 setState(STATUS_DEGRADED, "Трафик заблокирован: настройки VPN недоступны")
-            else setState(STATUS_ERROR, "Не удалось получить настройки VPN")
+            else {
+                requested = false
+                persist(requested = false)
+                setState(STATUS_ERROR, "Не удалось получить настройки VPN")
+            }
             return
         }
         if (!commandCurrent()) return
@@ -461,6 +510,7 @@ class PhantomVpnService : VpnService() {
                 InetAddress.getByName(it)
             }).forEach { builder.addRoute(it.address, it.prefixLength) }
             AppRouting.apply(this, builder, settings.routeMode, settings.applications)
+            profile.systemDns.forEach { builder.addDnsServer(it) }
             profile to builder
         } catch (e: Exception) {
             if (!commandCurrent()) return
@@ -539,12 +589,7 @@ class PhantomVpnService : VpnService() {
             }
             val config = if (prepared.usesSingBox)
                 dns.applyToXray(settings.fragmentation.apply(baseConfig)) else baseConfig
-            val systemDns = prepared.systemDns
-            // The VPN's own sockets must not recursively enter the VPN TUN.
-            // The app is intentionally excluded; user apps still route via VPN.
-            val tun = tunBuilder
-                .also { builder -> systemDns.forEach { builder.addDnsServer(it) } }
-                .establish() ?: error("Android не создал VPN-интерфейс")
+            val tun = tunBuilder.establish() ?: error("Android не создал VPN-интерфейс")
             vpnInterface = tun
 
             check(commandCurrent()) { "Подключение отменено" }
@@ -576,7 +621,8 @@ class PhantomVpnService : VpnService() {
             check(command == null || command == commandEpoch.get()) {
                 "Подключение заменено новым действием"
             }
-            sessionBytes = TrafficBytes()
+            sessionBytes = null
+            lastTrafficAt = SystemClock.elapsedRealtime()
             running = true
             singBoxRaw = if (singBoxPort != null) raw else null
             singBoxPinnedPort = singBoxPort
@@ -664,6 +710,9 @@ class PhantomVpnService : VpnService() {
                 xrayHealthySince = 0L
                 interruptHealthyPeriod(failedAt)
                 running = false
+                // Nothing can consume traffic or supply stats until a fresh worker starts.
+                // Keep the blocking TUN, not a permanent CPU lock during an outage.
+                releaseRuntimeResources()
                 connectedSince = 0L
                 vpnInterface?.let { tun ->
                     runCatching { blockingInterface?.close() }
@@ -704,6 +753,7 @@ class PhantomVpnService : VpnService() {
                     if (retired) scheduleSingBoxRecovery()
                     else {
                         singBoxRecoveryAttempts = SingBoxRecoveryPolicy.MAX_ATTEMPTS
+                        releaseRuntimeResources()
                         setState(STATUS_DEGRADED,
                             "Старый sing-box не завершён; требуется ручное переподключение")
                     }
@@ -754,6 +804,7 @@ class PhantomVpnService : VpnService() {
         workerHealthySince = 0L
         if (singBoxRecoveryJob?.isActive == true) return
         if (singBoxRecoveryAttempts >= SingBoxRecoveryPolicy.MAX_ATTEMPTS) {
+            releaseRuntimeResources()
             setState(STATUS_DEGRADED,
                 "Автоматическое восстановление остановлено после трёх попыток. Нажмите «Повторить» в уведомлении VPN.")
             updateNotification("VPN · требуется повторное подключение")
@@ -832,6 +883,7 @@ class PhantomVpnService : VpnService() {
                         !requested) return@withLock 0
                     if (!exited) singBoxRecoveryAttempts = SingBoxRecoveryPolicy.MAX_ATTEMPTS
                     val exhausted = singBoxRecoveryAttempts >= SingBoxRecoveryPolicy.MAX_ATTEMPTS
+                    if (exhausted) releaseRuntimeResources()
                     setState(STATUS_DEGRADED, if (!exited)
                         "Старый процесс sing-box не завершился; автоматический запуск остановлен"
                     else if (exhausted)
@@ -888,7 +940,7 @@ class PhantomVpnService : VpnService() {
                 if (!running) {
                     if (xrayCrashAttempts >= SingBoxRecoveryPolicy.MAX_ATTEMPTS) return@withLock
                     val raw = pendingRaw.ifBlank { lastProfile }
-                    if (raw.isNotBlank()) startLocked(raw, epoch)
+                    if (raw.isNotBlank()) restartLocked(raw, epoch)
                 } else if (singBoxPinnedPort != null && singBoxSession == null) {
                     scheduleSingBoxRecovery()
                 } else if (state != STATUS_CONNECTED) {
@@ -1021,7 +1073,7 @@ class PhantomVpnService : VpnService() {
                         if (raw.isNotBlank()) {
                             // Reuse the existing protected manual-reload path.
                             // The lifecycle mutex prevents overlapping starts.
-                            startLocked(raw, epoch)
+                            restartLocked(raw, epoch)
                             return@withLock
                         }
                     }
@@ -1211,9 +1263,7 @@ class PhantomVpnService : VpnService() {
         verificationJob = null
         if (liveService === this) ActiveVpnSubscriptionProxy.clear()
         running = false
-        trafficJob?.cancel()
-        trafficJob = null
-        releaseWakeLock()
+        releaseRuntimeResources()
         singBoxSession = null
         val previousBridge = singBoxBridge
         singBoxBridge = null
@@ -1240,20 +1290,22 @@ class PhantomVpnService : VpnService() {
     private fun startTrafficReports() {
         trafficJob?.cancel()
         trafficJob = ioScope.launch {
-            var lastAt = SystemClock.elapsedRealtime()
             var lastTransport: String? = null
             while (isActive) {
                 delay(1500L)
                 val worker = mutex.withLock { if (running) controller else null } ?: continue
                 val sample = worker.traffic()
-                val delta = sample?.bytes
+                val total = sample?.bytes
                 mutex.withLock {
-                    if (!running || controller !== worker) return@withLock
+                    if (!isActive || !running || controller !== worker) return@withLock
                     val now = SystemClock.elapsedRealtime()
                     sample?.transport?.takeIf(String::isNotBlank)?.let { lastTransport = it }
-                    sessionBytes = delta?.let { sessionBytes?.plus(it) }
-                    val rate = delta?.rate(now - lastAt)
-                    lastAt = now
+                    // Worker sends session totals. Missing/stale replies never erase a good sample.
+                    val rate = total?.since(sessionBytes ?: TrafficBytes())?.rate(now - lastTrafficAt)
+                    if (total != null && rate != null) {
+                        sessionBytes = total
+                        lastTrafficAt = now
+                    }
                     sendBroadcast(
                         Intent(ACTION_TRAFFIC).setPackage(packageName)
                             .putExtra(EXTRA_DOWNLOAD_BYTES, sessionBytes?.download ?: -1L)
@@ -1268,7 +1320,13 @@ class PhantomVpnService : VpnService() {
         }
     }
 
-    private fun configureWakeLock(enabled: Boolean = VpnSettingsBridge.read(this).keepActive) {
+    private fun releaseRuntimeResources() {
+        trafficJob?.cancel()
+        trafficJob = null
+        releaseWakeLock()
+    }
+
+    private fun configureWakeLock(enabled: Boolean) {
         releaseWakeLock()
         if (!running || !enabled) return
         val pm = getSystemService(PowerManager::class.java)
@@ -1429,19 +1487,36 @@ class PhantomVpnService : VpnService() {
 
     companion object {
         @Volatile private var liveService: PhantomVpnService? = null
+        /** Passive UI events must not advance the startId of a foreground service stopping asynchronously. */
+        internal fun syncRuntimeOptions() {
+            val service = liveService ?: return
+            service.ioScope.launch {
+                service.mutex.withLock {
+                    if (!service.running || service.destroyed || service.revokedByAndroid ||
+                        (service.singBoxPinnedPort != null && service.singBoxSession == null &&
+                            service.singBoxRecoveryAttempts >= SingBoxRecoveryPolicy.MAX_ATTEMPTS)) return@withLock
+                    val settings = runCatching { VpnSettingsBridge.read(service) }.getOrNull() ?: return@withLock
+                    if (settings.uiVisible && service.trafficJob?.isActive != true) service.startTrafficReports()
+                    if (!settings.uiVisible) {
+                        service.trafficJob?.cancel()
+                        service.trafficJob = null
+                    }
+                    if (settings.keepActive != (service.wakeLock?.isHeld == true))
+                        service.configureWakeLock(settings.keepActive)
+                }
+            }
+        }
+
         const val ACTION_START = "xyz.wraithnet.phantom.START_VPN"
         const val ACTION_TILE_TOGGLE = "xyz.wraithnet.phantom.TILE_TOGGLE"
         private const val ACTION_START_FROM_TILE = "xyz.wraithnet.phantom.START_FROM_TILE"
         const val ACTION_BOOT_START = "xyz.wraithnet.phantom.BOOT_START_VPN"
         const val ACTION_STOP = "xyz.wraithnet.phantom.STOP_VPN"
         const val ACTION_QUERY = "xyz.wraithnet.phantom.QUERY_VPN"
-        const val ACTION_KEEP_ALIVE = "xyz.wraithnet.phantom.KEEP_ALIVE"
         const val ACTION_RELOAD = "xyz.wraithnet.phantom.RELOAD_VPN"
         const val ACTION_APPLY_LAN = "xyz.wraithnet.phantom.APPLY_LAN"
         const val ACTION_STATUS = "xyz.wraithnet.phantom.VPN_STATUS"
         const val ACTION_TRAFFIC = "xyz.wraithnet.phantom.VPN_TRAFFIC"
-        const val ACTION_TRAFFIC_ON = "xyz.wraithnet.phantom.TRAFFIC_ON"
-        const val ACTION_TRAFFIC_OFF = "xyz.wraithnet.phantom.TRAFFIC_OFF"
         const val EXTRA_DOWNLOAD_BYTES = "session_download_bytes"
         const val EXTRA_UPLOAD_BYTES = "session_upload_bytes"
         const val EXTRA_DOWNLOAD_BPS = "download_bytes_per_second"

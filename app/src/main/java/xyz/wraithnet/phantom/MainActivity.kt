@@ -80,8 +80,10 @@ class MainActivity : ComponentActivity() {
             if (intent?.action == PhantomVpnService.ACTION_TRAFFIC) {
                 val since = intent.getLongExtra(PhantomVpnService.EXTRA_CONNECTED_SINCE, 0L)
                 val transport = intent.getStringExtra(PhantomVpnService.EXTRA_TRANSPORT)
-                if (since > 0 && transport != null && since == connectedSinceElapsed.longValue &&
-                    PhantomVpnService.isTunnelActive(vpnStatus.value)) transportSample.value = since to transport
+                // A late sample from the previous core must not overwrite the current session.
+                if (since <= 0L || since != connectedSinceElapsed.longValue ||
+                    !PhantomVpnService.isTunnelActive(vpnStatus.value)) return
+                if (transport != null) transportSample.value = since to transport
                 downloadBytes.longValue = intent.getLongExtra(PhantomVpnService.EXTRA_DOWNLOAD_BYTES, -1L)
                 uploadBytes.longValue = intent.getLongExtra(PhantomVpnService.EXTRA_UPLOAD_BYTES, -1L)
                 return
@@ -217,7 +219,10 @@ class MainActivity : ComponentActivity() {
         val generation = statusGeneration
         lifecycleScope.launch {
             val snapshot = withContext(Dispatchers.IO) {
-                VpnRuntimeBridge.snapshot(applicationContext)
+                VpnRuntimeBridge.snapshot(applicationContext).also {
+                    if (it.running || it.status == PhantomVpnService.STATUS_STARTING)
+                        VpnRuntimeBridge.syncOptions(applicationContext)
+                }
             }
             if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch
             if (!snapshot.available) {
@@ -235,14 +240,6 @@ class MainActivity : ComponentActivity() {
                     uploadBytes.longValue = -1L
                 }
             }
-            if (snapshot.status != PhantomVpnService.STATUS_DISCONNECTED) {
-                startService(Intent(this@MainActivity, PhantomVpnService::class.java)
-                    .setAction(PhantomVpnService.ACTION_QUERY))
-            }
-            if (snapshot.running) {
-                startService(Intent(this@MainActivity, PhantomVpnService::class.java)
-                    .setAction(PhantomVpnService.ACTION_TRAFFIC_ON))
-            }
         }
     }
 
@@ -250,11 +247,8 @@ class MainActivity : ComponentActivity() {
         xyz.wraithnet.phantom.service.PhantomUpdateInstallReceiver.setForeground(this, false)
         val prefs = getSharedPreferences("phantom_preferences", MODE_PRIVATE)
         prefs.edit().putBoolean("ui_visible", false).apply()
-        if (PhantomVpnService.isTunnelActive(vpnStatus.value)) {
-            runCatching {
-                startService(Intent(this, PhantomVpnService::class.java)
-                    .setAction(PhantomVpnService.ACTION_TRAFFIC_OFF))
-            }
+        if (PhantomVpnService.isTunnelActive(vpnStatus.value) || vpnStatus.value == PhantomVpnService.STATUS_STARTING) {
+            lifecycleScope.launch(Dispatchers.IO) { VpnRuntimeBridge.syncOptions(applicationContext) }
         }
         super.onPause()
     }

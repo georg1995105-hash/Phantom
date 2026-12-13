@@ -11,6 +11,9 @@ import xyz.wraithnet.phantom.data.AppRouting
 import xyz.wraithnet.phantom.data.LanRouting
 import xyz.wraithnet.phantom.data.FragmentationOptions
 import xyz.wraithnet.phantom.data.VpnDnsSettings
+import xyz.wraithnet.phantom.data.VpnResumeProfile
+import xyz.wraithnet.phantom.data.ProfileSelection
+import xyz.wraithnet.phantom.data.SubscriptionStore
 
 /**
  * One-shot settings snapshot from the default app process.
@@ -43,13 +46,21 @@ internal object VpnSettingsBridge {
         return VpnProfileSnapshotStore.read(context, reference)
     }
 
-    fun persisted(context: Context): Persisted {
+    fun persisted(context: Context, forResume: Boolean = false): Persisted {
         val result = requireNotNull(
-            context.contentResolver.call(uri(context), "persisted", null, null)
+            context.contentResolver.call(uri(context), if (forResume) "resume" else "persisted", null, null)
         ) { "Состояние VPN недоступно" }
         val reference = result.getString("lastProfileRef").orEmpty()
         return Persisted(result.getBoolean("requested", false),
             if (reference.isBlank()) "" else VpnProfileSnapshotStore.read(context, reference))
+    }
+
+    /** Re-check the exact pending profile. Never retry a failed B with the previous A. */
+    fun forRetry(context: Context, raw: String): String? {
+        val reference = VpnProfileSnapshotStore.save(context, raw)
+        val reply = requireNotNull(context.contentResolver.call(uri(context), "retry", reference, null))
+        val current = reply.getString("profileRef") ?: return null
+        return if (current == reference) raw else VpnProfileSnapshotStore.read(context, current)
     }
 
     fun persist(context: Context, requested: Boolean? = null, lastProfile: String? = null,
@@ -104,7 +115,23 @@ class VpnSettingsProvider : ContentProvider() {
                 if (!raw.isNullOrBlank()) putString("profileRef", VpnProfileSnapshotStore.save(context, raw))
             }
         }
-        if (method == "persisted") {
+        if (method == "retry") {
+            val prefs = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
+            val reference = requireNotNull(arg)
+            val raw = VpnProfileSnapshotStore.read(context, reference)
+            val committed = reference == prefs.getString("vpn_last_profile_ref", null)
+            val owner = prefs.getString(VpnResumeProfile.OWNER, null).takeIf { committed }
+            val key = prefs.getString(VpnResumeProfile.KEY, null).takeIf { committed }
+            // Internal standalone sessions (including native peer tests) have no subscription.
+            // They may recover in-process only while their committed reference still exists.
+            val current = if (committed && owner == null && key == null) raw
+                else VpnResumeProfile.resolve(SubscriptionStore(context).read(), raw, owner, key)?.raw
+            return Bundle().apply {
+                if (current != null) putString("profileRef",
+                    if (current == raw) reference else VpnProfileSnapshotStore.save(context, current))
+            }
+        }
+        if (method == "persisted" || method == "resume") {
             val prefs = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
             var reference = prefs.getString("vpn_last_profile_ref", null)
             val legacy = prefs.getString("vpn_last_profile", null)
@@ -115,8 +142,18 @@ class VpnSettingsProvider : ContentProvider() {
                 DurablePreferences.write(prefs, mapOf("vpn_last_profile_ref" to reference,
                     "vpn_last_profile" to null), "Не удалось защитить последний профиль VPN")
             }
+            if (method == "resume" && !reference.isNullOrBlank()) {
+                val raw = VpnProfileSnapshotStore.read(context, reference)
+                val current = VpnResumeProfile.resolve(SubscriptionStore(context).read(), raw,
+                    prefs.getString(VpnResumeProfile.OWNER, null), prefs.getString(VpnResumeProfile.KEY, null))
+                reference = when {
+                    current == null -> null
+                    current.raw == raw -> reference
+                    else -> VpnProfileSnapshotStore.save(context, current.raw)
+                }
+            }
             return Bundle().apply {
-                putBoolean("requested", prefs.getBoolean("vpn_requested", false))
+                putBoolean("requested", !reference.isNullOrBlank() && prefs.getBoolean("vpn_requested", false))
                 putString("lastProfileRef", reference.orEmpty())
             }
         }
@@ -128,7 +165,17 @@ class VpnSettingsProvider : ContentProvider() {
                 values["vpn_requested"] = changes.getBoolean("requested")
             val reference = changes.getString("lastProfileRef")
             if (reference != null) {
-                VpnProfileSnapshotStore.read(context, reference)
+                val raw = VpnProfileSnapshotStore.read(context, reference)
+                val items = SubscriptionStore(context).read()
+                val selected = ProfileSelection.resolve(items, prefs.getString("selected_subscription_id", null),
+                    prefs.getString("selected_server_id", null), prefs.getString("pinned_sub_id", null))
+                val match = VpnResumeProfile.match(items, raw, selected)
+                // A live core may restart with its immutable pre-refresh snapshot.
+                // Keep its owner binding even when the new endpoint has different raw bytes.
+                if (match != null || reference != prefs.getString("vpn_last_profile_ref", null)) {
+                    values[VpnResumeProfile.OWNER] = match?.first?.id
+                    values[VpnResumeProfile.KEY] = match?.let { VpnResumeProfile.key(it.first, it.second) }
+                }
                 values["vpn_last_profile_ref"] = reference
                 values["vpn_last_profile"] = null
             }

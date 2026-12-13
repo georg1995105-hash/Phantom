@@ -71,8 +71,10 @@ object PhantomUpdates {
     // the downloaded APK against the pinned official signing certificate.
     internal const val STABLE_METADATA_URL =
         "https://github.com/georg1995105-hash/Phantom/releases/latest/download/phantom-ota-metadata.json"
-    internal const val LATEST_APK_URL =
-        "https://github.com/georg1995105-hash/Phantom/releases/latest/download/phantom-universal-release.apk"
+    // Manual recovery only. Automatic downloads still verify the exact GitHub
+    // asset, its SHA-256, package, version and pinned signing certificate.
+    internal const val STABLE_MIRROR_URL =
+        "https://phantom.veor.pro/download/phantom-universal-release.apk"
     private val supportedAbis = setOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
 
     fun hasOfficialSigningCertificate(context: Context): Boolean? =
@@ -194,7 +196,11 @@ object PhantomUpdates {
                 val record = JSONObject(installPrefs(context).getString(key, null) ?: return@runCatching)
                 val pending = PhantomRelease(record.getString("version"), "", record.getString("sha256"),
                     record.getLong("size"), "")
-                add(cacheName(pending))
+                // ACTION_VIEW on Android 8–11 has no installation callback.
+                // Keep a cancelled attempt for retry, not an already installed APK.
+                if (isNewer(pending.version, xyz.wraithnet.phantom.BuildConfig.VERSION_NAME)) {
+                    add(cacheName(pending))
+                }
             }
         }
     }
@@ -358,6 +364,34 @@ object PhantomUpdates {
             else JSONArray(raw))
     }
 
+    /** A broken upload is not evidence that the installed app is current.
+     * Only the latest stable object is expected on either stable endpoint.
+     * The beta endpoint also lists historical and unrelated prereleases. */
+    internal fun checkedRelease(
+        releases: JSONArray, installed: String, channel: UpdateChannel, candidates: List<String>
+    ): PhantomRelease? {
+        if (parts(installed) == null) throw IOException("Не удалось определить установленную версию Phantom.")
+        if (candidates.isEmpty()) throw IOException("Для этого устройства нет совместимого APK.")
+        var latest: String? = null
+        for (index in 0 until releases.length()) {
+            val item = releases.getJSONObject(index)
+            val version = item.getString("tag_name").removePrefix("v")
+            if (!eligibleForChannel(item.getBoolean("draft"), item.getBoolean("prerelease"),
+                    version, channel)) continue
+            if (latest == null || isNewer(version, latest)) latest = version
+        }
+        if (latest == null || (channel == UpdateChannel.STABLE && releases.length() != 1)) {
+            throw IOException("Сервис обновлений не вернул сведения о подходящем выпуске.")
+        }
+        if (!isNewer(latest, installed)) return null
+        return findAvailableRelease(releases, installed, channel, candidates)
+            ?.takeIf { it.version == latest }
+            ?: throw IncompleteRelease(latest)
+    }
+
+    private class IncompleteRelease(val version: String) :
+        IOException("Доступна версия $version, но сведения об APK неполные. Повторите проверку позже.")
+
     /** Display a precise reason rather than falsely blaming the user's network. */
     internal fun checkErrorMessage(error: Throwable): String {
         val status = generateSequence(error) { it.cause }
@@ -382,27 +416,27 @@ object PhantomUpdates {
         PhantomRelease? = withContext(Dispatchers.IO) {
         metadataMutex.lock()
         try {
-            val installed = context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0.0.0"
+            val installed = context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
+            val candidates = assetCandidates(Build.SUPPORTED_ABIS.toList())
+            var incomplete: IncompleteRelease? = null
             // Avoid API limits for stable users. Older releases do not contain
             // this asset yet, so a 404 (or transport failure) falls back to
             // the established GitHub API and verified ETag cache below.
             if (channel == UpdateChannel.STABLE) {
-                val manifest = try {
-                    PhantomHttp.get(context, STABLE_METADATA_URL,
+                try {
+                    return@withContext PhantomHttp.get(context, STABLE_METADATA_URL,
                         manual = true, callTimeoutMs = 15_000L) { response ->
                         val raw = response.body?.byteStream()?.use {
                             PhantomHttp.readUtf8Limited(it, 2 * 1024 * 1024)
                         } ?: error("GitHub не вернул сведения о выпуске")
-                        parseMetadata(raw, UpdateChannel.STABLE)
+                        checkedRelease(parseMetadata(raw, channel), installed, channel, candidates)
                     }
                 } catch (cancel: CancellationException) {
                     throw cancel
+                } catch (error: IncompleteRelease) {
+                    incomplete = error
                 } catch (_: Exception) {
-                    null // Fail closed on malformed metadata; do not install it.
-                }
-                if (manifest != null) {
-                    return@withContext findAvailableRelease(manifest, installed, channel,
-                        assetCandidates(Build.SUPPORTED_ABIS.toList()))
+                    // Transport or malformed manifest: retry against the release API.
                 }
             }
             val url = if (channel == UpdateChannel.STABLE) "$RELEASES_API/latest"
@@ -415,7 +449,7 @@ object PhantomUpdates {
                 val stored = JSONObject(storedText)
                 require(stored.getString("url") == url)
                 // Never send an ETag for a body we cannot use after a 304.
-                parseMetadata(stored.getString("body"), channel)
+                checkedRelease(parseMetadata(stored.getString("body"), channel), installed, channel, candidates)
                 stored
             }.getOrNull()
             PhantomHttp.get(context, url, headers = buildMap {
@@ -430,8 +464,11 @@ object PhantomUpdates {
                 else response.body?.byteStream()?.use { PhantomHttp.readUtf8Limited(it, 2 * 1024 * 1024) }
                     ?: error("GitHub не вернул данные обновлений")
                 val releases = parseMetadata(raw, channel)
-                val selected = findAvailableRelease(releases, installed, channel,
-                    assetCandidates(Build.SUPPORTED_ABIS.toList()))
+                val selected = checkedRelease(releases, installed, channel, candidates)
+                incomplete?.let { error ->
+                    // A stale REST response must not hide a newer incomplete upload.
+                    if (selected == null || isNewer(error.version, selected.version)) throw error
+                }
                 if (response.code != 304) {
                     val compact = if (channel == UpdateChannel.STABLE) releases.getJSONObject(0).toString()
                         else releases.toString()

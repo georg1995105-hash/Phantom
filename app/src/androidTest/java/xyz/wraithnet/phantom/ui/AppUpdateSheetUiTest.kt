@@ -2,7 +2,17 @@ package xyz.wraithnet.phantom.ui
 
 import androidx.activity.compose.setContent
 import android.content.res.Configuration
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.pressKey
+import xyz.wraithnet.phantom.BuildConfig
+import xyz.wraithnet.phantom.ui.home.OtaActionSnackbar
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.getValue
@@ -31,6 +41,28 @@ import xyz.wraithnet.phantom.ui.theme.PhantomTheme
 @RunWith(AndroidJUnit4::class)
 class AppUpdateSheetUiTest {
     @get:Rule val compose = createEmptyComposeRule()
+
+    @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class, androidx.compose.ui.ExperimentalComposeUiApi::class)
+    @Test fun rateLimitRecoveryIsReachableWithTheRemote() {
+        val state = SnackbarHostState()
+        var performed by mutableStateOf(false)
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    PhantomTheme {
+                        LaunchedEffect(state) {
+                            performed = state.showSnackbar("HTTP 429", actionLabel = "Скачать APK",
+                                duration = SnackbarDuration.Long) == SnackbarResult.ActionPerformed
+                        }
+                        state.currentSnackbarData?.let { OtaActionSnackbar(it, tv = true) }
+                    }
+                }
+            }
+            compose.awaitVisible(hasText("Скачать APK")).assertIsFocused()
+                .performKeyInput { pressKey(Key.DirectionCenter) }
+            compose.waitUntil(5_000) { performed }
+        }
+    }
 
     @Test fun downloadingCanBeMinimizedAndReopenedWithoutCancellation() {
         val release = PhantomRelease("9.0.0", "", "", 1234, "- Исправление")
@@ -229,6 +261,7 @@ class AppUpdateSheetUiTest {
                     }
                 }
             }
+            compose.awaitVisible(hasText("Сейчас ${BuildConfig.VERSION_NAME}", substring = true))
             compose.awaitVisible(hasText("Версия 9.0.0"))
             val later = hasText("Позже")
             val update = hasText("Обновить")

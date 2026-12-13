@@ -10,6 +10,10 @@ data class TrafficBytes(val download: Long = 0, val upload: Long = 0) {
         upload + other.upload.coerceAtMost(Long.MAX_VALUE - upload)
     )
 
+    fun since(previous: TrafficBytes): TrafficBytes? =
+        if (download < previous.download || upload < previous.upload) null
+        else TrafficBytes(download - previous.download, upload - previous.upload)
+
     fun rate(elapsedMs: Long): TrafficRate? = if (elapsedMs <= 0) null else TrafficRate(
         (download.toDouble() * 1000 / elapsedMs).toLong(),
         (upload.toDouble() * 1000 / elapsedMs).toLong()

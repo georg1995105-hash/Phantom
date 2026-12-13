@@ -113,7 +113,7 @@ class SubscriptionStore(context: Context) {
     // collection that has become readable since the dialog was opened.
     internal fun startFreshAfterFailure() {
         restoreBackup(JSONArray(), null, recoverUnreadableStore = true, onlyIfUnreadable = true) {
-            DurablePreferences.write(settings, mapOf("vpn_last_profile_ref" to null, "vpn_last_profile" to null,
+            DurablePreferences.write(settings, VpnResumeProfile.cleared + mapOf(
                 "selected_server_id" to null, "selected_subscription_id" to null, "pinned_sub_id" to null))
         }
     }
@@ -189,6 +189,24 @@ class SubscriptionStore(context: Context) {
             values[PREVIOUS] = if (SubscriptionCipher.isEncrypted(old)) old else cipher.protectSnapshot(old)
         }
         commitValues(values, "Не удалось сохранить подписки")
+        // A deleted owner is not a valid recovery target. Resume also checks live membership,
+        // so an interrupted cleanup or a racing IPC write cannot authorize a stale snapshot.
+        val keptIds = items.mapTo(HashSet()) { it.id }
+        val removed = previous.filterNot { it.id in keptIds }
+        if (removed.isNotEmpty()) forgetDeletedProfile(removed)
+    }
+
+    private fun forgetDeletedProfile(removed: List<Subscription>) {
+        val owner = settings.getString(VpnResumeProfile.OWNER, null)
+        val ref = settings.getString("vpn_last_profile_ref", null)
+        val legacy = settings.getString("vpn_last_profile", null)
+        val forgotten = if (owner != null) removed.any { it.id == owner }
+        else removed.any { sub -> sub.servers.any {
+            it.raw == legacy || (ref != null && ActiveVpnSubscriptionProxy.digestForProfile(it.raw) == ref)
+        } }
+        if (forgotten) settings.edit().apply {
+            VpnResumeProfile.cleared.keys.forEach { remove(it) }
+        }.apply()
     }
 
     fun write(items: List<Subscription>) = synchronized(lock) {

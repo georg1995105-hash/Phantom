@@ -14,7 +14,7 @@ matching delta in latest, and measures the public full download on Android.
 in Android Files, including the ordinary source permission and installer UI.
 The requested phone/tablet/TV profile is verified from actual display/features;
 TV actions use D-pad focus and Center, including Settings and the installer.
-`candidate-upgrade` exercises a pre-publication in-place ADB upgrade on Google TV
+`candidate-upgrade` exercises a pre-publication in-place ADB upgrade on Android/Google TV
 and compares public exports. It does not exercise OTA delivery or installer UI.
 No HTTPS interception, app test hooks, private-key signing or version bypasses.
 """
@@ -1148,7 +1148,8 @@ def run(args, receipt, ui, folder):
     receipt["device"].update(geometry)
     candidate = args.mode == "candidate-upgrade"
     if candidate:
-        assert args.form_factor == "tv" and receipt["device"]["sdk"] == "36", "Google TV API 36 required"
+        assert args.form_factor == "tv" and receipt["device"]["sdk"] in ("28", "36"), (
+            "Android TV API 28 or Google TV API 36 required")
         assert not (args.reset_fixture or args.kill_before_return or args.verify_geo_assets)
         assert installed() is None, "Use a clean disposable TV AVD for the candidate upgrade"
     ui_only_tv = args.form_factor == "tv" and args.mode in ("published", "fresh-full", "candidate-upgrade")
@@ -1214,8 +1215,10 @@ def run(args, receipt, ui, folder):
         if args.verify_geo_assets:
             assert (previous["version"], previous["version_code"]) == ("0.3.47", 74)
         if candidate:
-            assert (previous["version"], previous["version_code"], previous["sha256"]) == (
-                "0.3.62", 89, "c438fbdbff51efc319f5aa9ca9ac6a3b6b76a3cdb0cddbe636cbf6151e216aa3")
+            assert (previous["version"], previous["version_code"], previous["sha256"]) in {
+                ("0.3.62", 89, "c438fbdbff51efc319f5aa9ca9ac6a3b6b76a3cdb0cddbe636cbf6151e216aa3"),
+                ("0.3.63", 90, "12bfb6ed8f643c3e047f125f9a3780890defbb24d9596f257c9738a9abebf7d6"),
+            }
             receipt["baseline"] = previous
         else:
             receipt["updater_under_test"] = previous
@@ -1381,7 +1384,7 @@ def main():
                "scope": "persisted operation + Android permission/installer; network/delta not exercised"
                if args.mode == "resume-fixture" else "public release + real Android installation UI"}
     if args.mode == "candidate-upgrade":
-        receipt["scope"] = "Google TV signed ADB upgrade + D-pad UI and public backup retention"
+        receipt["scope"] = "Android/Google TV signed ADB upgrade + D-pad UI and public backup retention"
     try:
         with tempfile.TemporaryDirectory(prefix="phantom-ota-ui-") as temporary:
             run(args, receipt, ui, Path(temporary))
