@@ -350,14 +350,26 @@ jobs:
             [[ -n "$tag" ]] || continue
             echo "Generate verified patch from $tag"
             mkdir -p "previous/$tag"
-            # Public APK downloads have hit repeated HTTP/2 stream resets.
-            # Keep the existing independent GitHub digest and signer checks.
-            curl --http1.1 --proto '=https' --proto-redir '=https' --fail --location --silent --show-error \
-              --retry 4 --retry-all-errors --connect-timeout 15 --max-time 180 \
-              --output "previous/$tag/phantom-universal-release.apk" \
-              "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/phantom-universal-release.apk"
-            digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq \
-              '.assets[] | select(.name == "phantom-universal-release.apk") | .digest')
+            # Some release mirrors consistently truncate a full response at 52 MiB.
+            # Accept only exact ranges, then authenticate the entire file below.
+            asset=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq \
+              '.assets[] | select(.name == "phantom-universal-release.apk") | [.size, .digest] | @tsv')
+            read -r size digest <<< "$asset"
+            [[ "$size" =~ ^[1-9][0-9]{0,8}$ ]] && (( size < 262144000 )) || exit 1
+            base="previous/$tag/phantom-universal-release.apk"
+            url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/phantom-universal-release.apk"
+            : > "$base"
+            for (( offset=0; offset<size; offset+=8388608 )); do
+              end=$((offset+8388607))
+              if (( end >= size )); then end=$((size-1)); fi
+              range=$(curl --http1.1 --proto '=https' --proto-redir '=https' --fail --location --silent --show-error \
+                --retry 4 --retry-all-errors --connect-timeout 15 --max-time 120 \
+                --range "$offset-$end" --output "$base.part" --write-out '%{http_code} %header{content-range}' "$url")
+              test "$range" = "206 bytes $offset-$end/$size"
+              test "$(stat -c %s "$base.part")" -eq $((end-offset+1))
+              cat "$base.part" >> "$base"
+            done
+            test "$(stat -c %s "$base")" -eq "$size"
             [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
             printf '%s  previous/%s/phantom-universal-release.apk\n' "${digest#sha256:}" "$tag" | sha256sum -c -
             "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs \
