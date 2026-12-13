@@ -31,4 +31,20 @@ class UpdateRecoveryTest {
         assertFalse(UpdateRecovery.endedAtUpdate(0, 100000, 110000))
         assertFalse(UpdateRecovery.endedAtUpdate(99000, 100000, 1100000))
     }
+
+    @Test fun bootNumberTakesPrecedenceAndAbsentCountersNeedEvidence() {
+        assertFalse(UpdateRecovery.sameBoot(4, 5, 8000, 10000, 2000))
+        assertTrue(UpdateRecovery.sameBoot(5, 5, 0, 10000, 2000))
+        assertTrue(UpdateRecovery.sameBoot(-1, -1, 8000, 10000, 2000))
+        assertFalse(UpdateRecovery.sameBoot(-1, -1, 0, 10000, 2000))
+        assertFalse(UpdateRecovery.sameBoot(-1, -1, 8000, 20000, 2000))
+    }
+
+    @Test fun installerProofExpiresAndCannotBeFromTheFuture() {
+        assertTrue(UpdateRecovery.stagedBeforeInstall(100, 5000, 9000))
+        assertFalse(UpdateRecovery.stagedBeforeInstall(6000, 5000, 9000))
+        assertFalse(UpdateRecovery.stagedBeforeInstall(0, 5000, 9000))
+        assertFalse(UpdateRecovery.stagedBeforeInstall(100, 5000, 910000))
+        assertFalse(UpdateRecovery.stagedBeforeInstall(100, 910000, 920000))
+    }
 }

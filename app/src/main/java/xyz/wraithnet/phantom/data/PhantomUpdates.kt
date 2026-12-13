@@ -928,6 +928,7 @@ object PhantomUpdates {
     }
 
     private fun recordInstallerStart(context: Context, release: PhantomRelease) {
+        xyz.wraithnet.phantom.service.UpdateRecovery.stage(context, release.version)
         val record = JSONObject().put("version", release.version).put("sha256", release.sha256)
             .put("size", release.sizeBytes).toString()
         check(installPrefs(context).edit().putString("installer_record", record)
@@ -1051,6 +1052,7 @@ object PhantomUpdates {
                             // abandon), use the normal Android installer for the
                             // already verified APK. Never return success without UI.
                             if (requireIdleVpn) return@withContext false
+                            recordInstallerStart(context, release)
                             val opened = withContext(Dispatchers.Main) {
                                 runCatching {
                                     val uri = FileProvider.getUriForFile(context,
@@ -1063,7 +1065,6 @@ object PhantomUpdates {
                                 }.getOrDefault(false)
                             }
                             if (opened) {
-                                recordInstallerStart(context, release)
                                 clearPendingInstall(context)
                                 return@withContext true
                             }

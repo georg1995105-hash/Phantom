@@ -188,6 +188,9 @@ class VpnSettingsProvider : ContentProvider() {
             // Preserve a narrow, profile-bound proof if Android tears down the old
             // service just before replacing the package. Any explicit command wins.
             if (changes.containsKey("requested") || reference != null || changes.getBoolean("running")) {
+                values[UpdateRecovery.PROFILE] = null
+                values[UpdateRecovery.STAGED] = null
+                values[UpdateRecovery.TARGET] = null
                 values[UpdateRecovery.ENDED] = null
                 values[UpdateRecovery.REF] = null
             } else if (changes.containsKey("running") && prefs.getBoolean("vpn_requested", false) &&
@@ -201,6 +204,7 @@ class VpnSettingsProvider : ContentProvider() {
                 values["vpn_running"] = changes.getBoolean("running")
                 if (changes.getBoolean("running")) {
                     values[VpnBootPolicy.SESSION_BOOT] = VpnBootPolicy.bootCount(context)
+                    values[UpdateRecovery.ANCHOR] = System.currentTimeMillis() - android.os.SystemClock.elapsedRealtime()
                     values[UpdateRecovery.VERSION] = xyz.wraithnet.phantom.BuildConfig.VERSION_CODE
                 }
             }

@@ -225,16 +225,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
             if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch
+            if (!snapshot.available || (snapshot.status == PhantomVpnService.STATUS_DISCONNECTED && !snapshot.blocking)) {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    xyz.wraithnet.phantom.service.UpdateRecovery.resume(applicationContext, foreground = true)
+                }
+            }
             if (!snapshot.available) {
                 if (statusGeneration == generation) vpnError.value = "Состояние VPN временно недоступно"
                 return@launch
             }
             if (statusGeneration == generation) {
-                if (snapshot.status == PhantomVpnService.STATUS_DISCONNECTED && !snapshot.blocking) {
-                    lifecycleScope.launch(Dispatchers.IO) {
-                        xyz.wraithnet.phantom.service.UpdateRecovery.resume(applicationContext, foreground = true)
-                    }
-                }
                 vpnStatus.value = snapshot.status
                 connectedSinceElapsed.longValue = snapshot.connectedSince
                 vpnError.value = snapshot.error
