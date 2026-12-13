@@ -47,13 +47,39 @@ internal object VpnResumeProfile {
                 if (!server.raw.contains("Автовыбор", ignoreCase = true)) return@singleOrNull false
                 runCatching {
                     var matched = false
-                    XrayConfigBuilder.tuneAutomaticPool(org.json.JSONObject(server.raw)) { matched = true }
-                    matched
+                    val candidate = org.json.JSONObject(server.raw)
+                    XrayConfigBuilder.tuneAutomaticPool(candidate) { matched = true }
+                    matched && sameRoutingPolicy(org.json.JSONObject(raw), candidate)
                 }.getOrDefault(false)
             } ?: return null
         if (target.id == active.id || target.raw == raw ||
             owner.servers.count { it.id == target.id } != 1) return null
         return target.takeIf { match(items, target.raw)?.first?.id == ownerId }
+    }
+
+    /** Allow only a change of balancer. All exceptions must remain in the
+     * same order and the catch-all must actually select the verified pool. */
+    private fun sameRoutingPolicy(active: org.json.JSONObject, backup: org.json.JSONObject): Boolean {
+        val routing = backup.getJSONObject("routing")
+        val tag = routing.getJSONArray("balancers").getJSONObject(0).getString("tag")
+        val rules = routing.getJSONArray("rules")
+        val original = active.getJSONObject("routing").getJSONArray("rules")
+        val last = rules.length() - 1
+        if (tag.isBlank() || last < 0 || original.length() <= last) return false
+        val end = rules.getJSONObject(last)
+        if (end.length() != 3 || end.optString("type") != "field" ||
+            end.optString("network") != "tcp,udp" || end.optString("balancerTag") != tag) return false
+        for (i in 0 until last) {
+            val rule = rules.getJSONObject(i)
+            if (rule.toString() != original.getJSONObject(i).toString()) return false
+            if (rule.optString("outboundTag") !in setOf("block", "direct") ||
+                listOf("ip", "port", "domain", "protocol").none { rule.has(it) }) return false
+        }
+        for (i in last until original.length()) {
+            val rule = original.getJSONObject(i)
+            if (rule.has("outboundTag") || rule.optString("balancerTag").isBlank()) return false
+        }
+        return true
     }
 
     fun shouldStopOnDelete(deleting: String, activeOwner: String?, activeDigest: String?,

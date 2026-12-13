@@ -25,7 +25,7 @@ object PhantomBackup {
     private val booleanKeys = setOf(
         "keep_active", "fragmentation_enabled", "connect_on_boot", PhantomHttp.DNS_FALLBACK_KEY,
         "auto_apk_updates", PhantomUpdates.BETA_UPDATES_PREF, "auto_tuic_ping", "haptic_feedback",
-        LanRouting.PREF_KEY, LatencyProbe.SMOOTH_AUTO
+        LanRouting.PREF_KEY, LatencyProbe.SMOOTH_AUTO, LatencyProbe.STALL_AUTO
     )
     private const val TIMEOUT_KEY = "ping_timeout_seconds"
     private val setKeys = listOf("app_route_packages", "favorite_servers")
@@ -233,6 +233,7 @@ object PhantomBackup {
             }
         }
         for (key in keys) if (snapshot.settings.has(key)) exportedSettings.put(key, snapshot.settings.get(key))
+        if (!snapshot.settings.has(LatencyProbe.STALL_AUTO)) exportedSettings.remove(LatencyProbe.STALL_AUTO)
         verifySettings(exportedSettings)
         fun restorePreviousSettings() {
             val rollback = settings.edit()
@@ -250,6 +251,8 @@ object PhantomBackup {
         val restored = SubscriptionStore(context).restoreBackup(snapshot.subscriptions, snapshot.deviceId,
             recoverUnreadableStore = recoverUnreadableStore, exportSettings = exportedSettings) {
             val edit = settings.edit()
+            // A legacy archive carries no consent to change countries.
+            if (!snapshot.settings.has(LatencyProbe.STALL_AUTO)) edit.remove(LatencyProbe.STALL_AUTO)
             // v2 captures all supported preferences; missing values mean defaults.
             // v1 lacked some keys: preserve current values for backward compatibility.
             if (snapshot.version >= 2) {
