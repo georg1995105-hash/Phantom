@@ -2,6 +2,7 @@
 from pathlib import Path
 import hashlib
 import json
+import os
 import re
 import secrets
 import shlex
@@ -9,14 +10,18 @@ import subprocess
 import time
 from xml.etree import ElementTree
 
-PKG = "xyz.wraithnet.phantom"
+MAIN = "xyz.wraithnet.phantom"
+STANDALONE = os.environ.get("STANDALONE_BETA", "false") == "true"
+PKG = MAIN + ".beta" if STANDALONE else MAIN
+MAIN_ACTIVITY = MAIN + "/.MainActivity"
+ACTIVITY = PKG + "/" + MAIN + ".MainActivity"
 
 
 def adb(*args):
     return subprocess.check_output(["adb", *args], timeout=100, text=True)
 
 
-def ui(label, *, scroll=False, click=False):
+def ui(label, *, scroll=False, click=False, package=PKG):
     for attempt in range(24):
         path = f"/sdcard/private-proof-{time.monotonic_ns()}.xml"
         adb("shell", "uiautomator", "dump", path)
@@ -28,7 +33,7 @@ def ui(label, *, scroll=False, click=False):
             tree = ElementTree.fromstring(result[:result.index("</hierarchy>") + 12])
             for node in tree.iter("node"):
                 values = (node.get("text", "") + "\n" + node.get("content-desc", "")).splitlines()
-                if node.get("package") == PKG and label in values:
+                if node.get("package") == package and label in values:
                     if click:
                         x, y, x1, y1 = map(int, re.findall(r"\d+", node.get("bounds")))
                         adb("shell", "input", "tap", str((x+x1)//2), str((y+y1)//2))
@@ -43,8 +48,8 @@ def install(path, *args):
     print(adb("install", "--no-incremental", *args, path), flush=True)
 
 
-def installed():
-    info = adb("shell", "dumpsys", "package", PKG)
+def installed(package=PKG):
+    info = adb("shell", "dumpsys", "package", package)
     return int(re.search(r"versionCode=(\d+)", info)[1]), re.search(r"versionName=(\S+)", info)[1]
 
 
@@ -110,26 +115,47 @@ if not peers.is_file():
     peers = Path("app/src/androidTest/assets/peers.json")
 fixture = json.loads(peers.read_text())["VLESS-XHTTP"]
 install("previous.apk", "-g")
-old, previous = installed()
+old, previous = installed(MAIN)
+if STANDALONE:
+    # First parallel install. The signer also asserts the Phantom Beta launcher label.
+    adb("shell", "am", "start", "-W", "-n", MAIN_ACTIVITY, "-a", "android.intent.action.VIEW",
+        "-d", "vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443#StableOnly")
+    ui("StableOnly", package=MAIN)
+    adb("shell", "input", "keyevent", "KEYCODE_HOME")
+    install("signed/Phantom.apk", "-g")
+    packages = adb("shell", "pm", "list", "packages", "-U", MAIN)
+    uids = dict(re.findall(r"(?m)^package:(\S+) uid:(\d+)", packages))
+    assert uids[MAIN] != uids[PKG], "The two packages must not share an Android UID"
+    assert installed(MAIN) == (old, previous)
+    adb("shell", "am", "start", "-W", "-n", ACTIVITY)
+    # This hint appears exclusively when the profile collection is empty.
+    ui("Скопируйте ссылку подписки, затем нажмите «Добавить подписку или ключ».")
+    print("Phantom Beta installed separately with an empty profile collection", flush=True)
+
 adb("shell", "appops", "set", PKG, "ACTIVATE_VPN", "allow")
-activity = PKG + "/.MainActivity"
-adb("shell", shlex.join(["am", "start", "-W", "-n", activity, "-a", "android.intent.action.VIEW",
+adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY, "-a", "android.intent.action.VIEW",
                         "-d", fixture + "#PersonalUpgrade"]))
 ui("PersonalUpgrade")
 ui("Подключить VPN", click=True)
 ui("Подключено")
 before = active()
+baseline = installed()
 adb("shell", "input", "keyevent", "KEYCODE_HOME")
 install("signed/Phantom.apk", "-r")
 code, version = installed()
 gradle = Path("selected.gradle").read_text()
-assert code > old and code == int(re.search(r"versionCode = (\d+)", gradle)[1])
+assert code == int(re.search(r"versionCode = (\d+)", gradle)[1])
 assert version == re.search(r'versionName = "([^"]+)"', gradle)[1]
-print("Upgrade", previous, old, "to", version, code, flush=True)
+if STANDALONE:
+    assert baseline == (code, version)
+    print("Active same-version replacement of Phantom Beta", version, code, flush=True)
+else:
+    assert code > old
+    print("Upgrade", previous, old, "to", version, code, flush=True)
 # Neither foreground launch nor an ADB service start may help the updated app.
 active(before)
 print("Same XHTTP profile resumed and transferred data before reopening Phantom", flush=True)
-adb("shell", "am", "start", "-W", "-n", activity)
+adb("shell", "am", "start", "-W", "-n", ACTIVITY)
 ui("PersonalUpgrade")
 ui("Отключить VPN", click=True)
 ui("Отключено")
@@ -147,7 +173,7 @@ assert installed() == (code, version)
 for _ in range(15):
     time.sleep(1)
     assert stopped(), "Package replacement reactivated a manually stopped VPN"
-adb("shell", "am", "start", "-W", "-n", activity)
+adb("shell", "am", "start", "-W", "-n", ACTIVITY)
 ui("Отключено")
 assert stopped(), "Opening the app reactivated a manually stopped VPN"
 print("Explicit disconnect retained through replacement and relaunch", flush=True)
@@ -156,5 +182,12 @@ ui("О приложении", scroll=True, click=True)
 ui("Версия " + version, click=True)
 ui("Личная бета")
 ui("Отмена", click=True)
-ui("Получать бета-обновления")
-print("Signed upgrade, profile retention and owner activation dialog verified", version, flush=True)
+ui("Личная бета" if STANDALONE else "Получать бета-обновления")
+if STANDALONE:
+    adb("shell", "input", "keyevent", "KEYCODE_HOME")
+    adb("shell", "am", "start", "-W", "-n", MAIN_ACTIVITY)
+    ui("StableOnly", package=MAIN)
+    assert installed(MAIN) == (old, previous) and installed() == (code, version)
+    assert stopped(), "Returning to the main app unexpectedly activated VPN"
+    print("Original Phantom", previous, old, "still opens with its own profile", flush=True)
+print("Signed replacement, profile retention and owner activation dialog verified", version, flush=True)
