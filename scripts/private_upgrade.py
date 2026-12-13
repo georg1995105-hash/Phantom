@@ -21,7 +21,7 @@ def adb(*args):
     return subprocess.check_output(["adb", *args], timeout=100, text=True)
 
 
-def ui(label, *, scroll=False, click=False, package=PKG):
+def ui(label, *, scroll=False, click=False, package=PKG, timed=False):
     for attempt in range(24):
         path = f"/sdcard/private-proof-{time.monotonic_ns()}.xml"
         adb("shell", "uiautomator", "dump", path)
@@ -34,8 +34,33 @@ def ui(label, *, scroll=False, click=False, package=PKG):
             for node in tree.iter("node"):
                 values = (node.get("text", "") + "\n" + node.get("content-desc", "")).splitlines()
                 if node.get("package") == package and label in values:
-                    if click:
+                    if click or timed:
                         x, y, x1, y1 = map(int, re.findall(r"\d+", node.get("bounds")))
+                        if timed:
+                            # Same boot clock as Android elapsedRealtime(), sampled before input.
+                            # Read-only emulator observation. Sample the outgoing TUN boundary;
+                            # the tap itself is still injected by the ordinary shell UID.
+                            watch = """for f in /sys/class/net/tun*/ifindex; do
+                                read idx < "$f" || exit 0
+                                for i in $(seq 1 400); do
+                                    if ! read new < "$f" || [ "$idx" != "$new" ]; then
+                                        cat /proc/uptime
+                                        exit 0
+                                    fi
+                                    sleep 0.02
+                                done
+                            done"""
+                            with subprocess.Popen(["adb", "shell", shlex.join(["su", "0", "sh", "-c", watch])],
+                                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as proc:
+                                time.sleep(.15)
+                                out = adb("shell", f"cat /proc/uptime; input tap {(x+x1)//2} {(y+y1)//2}")
+                                try:
+                                    observed = proc.communicate(timeout=10)[0].split()
+                                except subprocess.TimeoutExpired:
+                                    proc.kill()
+                                    observed = []
+                            retired = round(float(observed[0]) * 1000) if observed and re.fullmatch(r"[0-9.]+", observed[0]) else None
+                            return round(float(out.split()[0]) * 1000), retired
                         adb("shell", "input", "tap", str((x+x1)//2), str((y+y1)//2))
                     return
             if scroll and attempt:
@@ -103,6 +128,24 @@ def active(previous=None):
     raise AssertionError("Expected a fresh TUN connection with the selected XHTTP profile")
 
 
+def timed_switches(version, previous):
+    # One local XHTTP peer, two named profiles. Remove country RTT from the comparison.
+    # This measures input dispatch through native startup, separately from HTTPS verification.
+    for name in ("SwitchPeer", "PersonalUpgrade") * 2:
+        expected = hashlib.sha256((fixture + "#" + name).encode()).hexdigest()
+        assert previous[1] != expected
+        began, retired = ui("Выбрать сервер " + name, timed=True, scroll=True)
+        previous = active((previous[0], expected))
+        assert previous[0] >= began
+        if retired is not None and began <= retired <= previous[0]:
+            print(f"TUN retirement to core {version}: {previous[0]-retired} ms", flush=True)
+        print(f"XHTTP switch {version} to {name}: input to core {previous[0]-began} ms, "
+              "new profile and bidirectional TUN transfer confirmed", flush=True)
+    adb("shell", "input", "swipe", "540", "600", "540", "1680", "350")
+    time.sleep(.6)
+    return previous
+
+
 def stopped():
     state, tun = snapshot()
     return (not tun and state.get("vpn_status") == "disconnected"
@@ -134,13 +177,20 @@ if STANDALONE:
     print("Phantom Beta installed separately with an empty profile collection", flush=True)
 
 adb("shell", "appops", "set", PKG, "ACTIVATE_VPN", "allow")
-adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY, "-a", "android.intent.action.VIEW",
-                        "-d", fixture + "#PersonalUpgrade"]))
+if beta_upgrade:
+    profiles = [fixture + "#" + label for label in ("PersonalUpgrade", "SwitchPeer")]
+    adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY, "-a", "android.intent.action.SEND",
+                             "-t", "text/plain", "--es", "android.intent.extra.TEXT", json.dumps(profiles)]))
+else:
+    adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY, "-a", "android.intent.action.VIEW",
+                             "-d", fixture + "#PersonalUpgrade"]))
 ui("PersonalUpgrade")
 ui("Подключить VPN", click=True)
 ui("Подключено")
 before = active()
 baseline = installed()
+if beta_upgrade:
+    before = timed_switches(baseline[1], before)
 adb("shell", "input", "keyevent", "KEYCODE_HOME")
 install("signed/Phantom.apk", "-r")
 code, version = installed()
@@ -157,10 +207,12 @@ else:
     assert code > old
     print("Upgrade", previous, old, "to", version, code, flush=True)
 # Neither foreground launch nor an ADB service start may help the updated app.
-active(before)
+resumed = active(before)
 print("Same XHTTP profile resumed and transferred data before reopening Phantom", flush=True)
 adb("shell", "am", "start", "-W", "-n", ACTIVITY)
 ui("PersonalUpgrade")
+if beta_upgrade:
+    timed_switches(version, resumed)
 ui("Отключить VPN", click=True)
 ui("Отключено")
 for _ in range(20):
