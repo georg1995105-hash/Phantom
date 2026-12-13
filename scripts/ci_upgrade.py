@@ -14,7 +14,7 @@ import xml.etree.ElementTree as ET
 import urllib.request
 from ci_verify_installed_native import verify_native
 from ci_endpoint_proof import processes, tunnels, persisted_state, tcp_probe, udp_dns_probe
-from ci_upgrade_support import fresh_ui_xml, wait_for_verified_main_exit
+from ci_upgrade_support import fresh_ui_xml as dump_fresh_ui, wait_for_verified_main_exit
 
 PACKAGE = "xyz.wraithnet.phantom"
 ACTIVITY = PACKAGE + "/.MainActivity"
@@ -25,6 +25,24 @@ BASELINE_NAME = os.environ.get("PHANTOM_UPGRADE_BASELINE_NAME", "0.3.28")
 
 def adb(*args):
     return subprocess.check_output(["adb", *args], text=True)
+
+
+def fresh_ui_xml(package, allow_missing=False):
+    # Retry only the Android 17 UIAutomator *process* connection timeout.
+    # Require fresh XML after the retry. Never accept an application crash or ANR.
+    try:
+        return dump_fresh_ui(package, allow_missing=allow_missing)
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 137 or error.cmd[:4] != ["adb", "shell", "uiautomator", "dump"]:
+            raise
+        crash = adb("logcat", "-b", "crash", "-d", "-t", "100")
+        if ("Timeout while connecting UiAutomation@" not in crash or
+                "com.android.commands.uiautomator.DumpCommand.run" not in crash or
+                package in crash or package in adb("shell", "dumpsys", "activity", "lastanr")):
+            raise
+        print("Retrying UIAutomator after verified shell connection timeout", flush=True)
+        time.sleep(2)
+        return dump_fresh_ui(package, allow_missing=allow_missing)
 
 
 def report_crash(kind, error, traceback):
@@ -79,7 +97,7 @@ def node(label, attempts=8, allow_legacy_update_prompt=False, *, forbidden=None,
                 adb("shell", "input", "tap", str((left + right) // 2), str((top + bottom) // 2))
                 legacy_prompt_dismissed = True
                 print("Dismissed the observed public " + ".".join(versions[0].groups()) +
-                      f" update offer on baseline {BASELINE_NAME} via Later", flush=True)
+                      f" update offer on baseline {legacy_base[1]} via Later", flush=True)
                 continue
         known_launcher = ("Pixel Launcher isn't responding" in visible_text or
                           "Quickstep isn't responding" in visible_text)
