@@ -496,11 +496,25 @@ def seed_ui_data(ui, baseline_version, inspect_private=True):
         tree = ui.tree()
         row = ui.named(tree, "Выбрать сервер " + chosen, {PACKAGE})
         assert row is not None
-        left, top, right, bottom = ui.bounds(row)
-        favorites = [node for node in tree.iter("node")
-                     if node.get("package") == PACKAGE and node.get("content-desc") == "В избранное"
-                     and (box := ui.visible_bounds(node)) is not None
-                     and left <= box[0] < box[2] <= right and top <= box[1] < box[3] <= bottom]
+        # Some Compose/TV builds expose the selection and star as siblings,
+        # not as nested accessibility bounds. Find their smallest common
+        # row container, without ever selecting the star of another profile.
+        parents = {child: parent for parent in tree.iter() for child in parent}
+        container = row
+        favorites = []
+        while container is not None:
+            selectors = [node for node in container.iter("node")
+                         if node.get("package") == PACKAGE and
+                         node.get("content-desc", "").startswith("Выбрать сервер ")]
+            if selectors != [row]:
+                break
+            favorites = [node for node in container.iter("node")
+                         if node.get("package") == PACKAGE and
+                         node.get("content-desc") == "В избранное" and
+                         ui.visible_bounds(node) is not None]
+            if favorites:
+                break
+            container = parents.get(container)
         assert len(favorites) == 1, "The chosen TV server must expose its own favorite action"
         ui.tap_node(favorites[0])
     ui.tap("Настройки")
