@@ -496,6 +496,29 @@ object PhantomUpdates {
         downloadVerified(context, release, onProgress, onSpeed, onStatus)
     }
 
+    /** Only proven corruption permits discarding a cached update and falling back to the network. */
+    internal suspend fun verifiedCacheHit(
+        context: Context, cached: File, release: PhantomRelease,
+        onProgress: (Int) -> Unit, onStatus: ((String) -> Unit)?
+    ): File? {
+        if (cached.isFile) {
+            try {
+                val started = SystemClock.elapsedRealtime()
+                onStatus?.invoke("Проверяем ранее скачанный APK")
+                verifyReleaseFile(context, cached, release)
+                VpnEventLog.record(context, "update", "APK из кэша: получено 0 байт; " +
+                    "проверка ${SystemClock.elapsedRealtime() - started} мс")
+                onProgress(100)
+                return cached
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (_: InvalidUpdateArtifact) {
+                if (cached.exists() && !cached.delete())
+                    throw FileSystemException(cached, reason = "Не удалось убрать повреждённый APK")
+            }
+        }
+        return null
+    }
+
     private suspend fun downloadVerified(
         context: Context, release: PhantomRelease, onProgress: (Int) -> Unit,
         onSpeed: ((Long) -> Unit)?, onStatus: ((String) -> Unit)?
@@ -510,21 +533,7 @@ object PhantomUpdates {
             synchronized(cacheOwnershipLock) {
                 OtaStorageBudget.prune(directory, protectedCacheNames(context, release))
             }
-            if (cached.isFile) {
-                try {
-                    val started = SystemClock.elapsedRealtime()
-                    onStatus?.invoke("Проверяем ранее скачанный APK")
-                    verifyReleaseFile(context, cached, release)
-                    VpnEventLog.record(context, "update", "APK из кэша: получено 0 байт; " +
-                        "проверка ${SystemClock.elapsedRealtime() - started} мс")
-                    onProgress(100)
-                    return cached
-                } catch (cancel: CancellationException) { throw cancel }
-                catch (_: InvalidUpdateArtifact) {
-                    if (cached.exists() && !cached.delete())
-                        throw FileSystemException(cached, reason = "Не удалось убрать повреждённый APK")
-                }
-            }
+            verifiedCacheHit(context, cached, release, onProgress, onStatus)?.let { return it }
             // Retry complete bytes before any network request, even if a newer
             // metadata response no longer advertises a delta for this base.
             val patch = release.delta

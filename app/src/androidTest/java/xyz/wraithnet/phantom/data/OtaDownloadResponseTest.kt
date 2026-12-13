@@ -120,8 +120,20 @@ class OtaDownloadResponseTest {
         file.writeBytes(bytes)
         try {
             android.system.Os.chmod(file.absolutePath, 0)
-            try { PhantomUpdates.download(isolated, release, {}); fail("Unreadable APK must report the I/O error") }
-            catch (_: IOException) { }
+            // Debug builds must fail the signer gate before touching even an unreadable cache.
+            assertEquals(false, PhantomUpdates.hasOfficialSigningCertificate(isolated))
+            try {
+                PhantomUpdates.download(isolated, release, {})
+                fail("Debug signature must not authorize an OTA")
+            } catch (error: IllegalStateException) {
+                assertTrue(error.message.orEmpty().contains("подпись установленного приложения"))
+            }
+            assertTrue(file.exists())
+            // Exercise the same post-gate cache path independently. A miss would permit a redownload.
+            try {
+                PhantomUpdates.verifiedCacheHit(isolated, file, release, {}, null)
+                fail("Unreadable APK must report the I/O error")
+            } catch (_: IOException) { }
             assertTrue("An operational read error must preserve the cache", file.exists())
         } finally {
             if (file.exists()) android.system.Os.chmod(file.absolutePath, 384)
