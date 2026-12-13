@@ -1030,7 +1030,7 @@ internal fun AppUpdateSheet(
             } else error?.let {
                 Text(it, color = c.error, style = MaterialTheme.typography.bodySmall)
             }
-            if (!downloading && !blocked && error != null) TextButton(
+            if (!release.isPersonal && !downloading && !blocked && error != null) TextButton(
                 onClick = onDownloadInBrowser,
                 modifier = Modifier.align(Alignment.Start).tvFocusRing()
             ) {

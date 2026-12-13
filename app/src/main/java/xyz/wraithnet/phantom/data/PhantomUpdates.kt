@@ -20,6 +20,8 @@ import java.io.IOException
 import android.os.SystemClock
 import android.util.AtomicFile
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CancellationException
@@ -36,6 +38,8 @@ data class PhantomRelease(
     val notes: String,
     val isBeta: Boolean = false,
     val delta: PhantomDeltaAsset? = null,
+    val isPersonal: Boolean = false,
+    val personalCode: Long? = null,
 )
 
 data class PhantomDeltaAsset(
@@ -63,7 +67,7 @@ object PhantomUpdates {
 
     /** A channel change never changes the installed package or its data. */
     internal fun channelAllows(release: PhantomRelease, channel: UpdateChannel): Boolean =
-        !release.isBeta || channel == UpdateChannel.BETA
+        (!release.isBeta && !release.isPersonal) || channel == UpdateChannel.BETA
 
     private const val RELEASES_API = "https://api.github.com/repos/georg1995105-hash/Phantom/releases"
     // Published with every stable GitHub Release. This is a tiny, public CDN
@@ -259,7 +263,7 @@ object PhantomUpdates {
         requireArtifact(digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) } == release.sha256) {
             "Контрольная сумма APK не совпадает"
         }
-        verifyApk(context, file, release.version)
+        verifyApk(context, file, release)
     }
 
     private class DeltaNetworkFailure(cause: Exception) : IOException("Загрузка изменений прервана. Нажмите «Обновить», чтобы продолжить.", cause)
@@ -414,6 +418,30 @@ object PhantomUpdates {
 
     suspend fun check(context: Context, channel: UpdateChannel = selectedChannel(context)):
         PhantomRelease? = withContext(Dispatchers.IO) {
+        if (channel == UpdateChannel.BETA && PersonalOta.enrolled(context)) {
+            val installed = context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
+            val stable = async {
+                try {
+                    Result.success(check(context, UpdateChannel.STABLE))
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (error: Exception) {
+                    Result.failure<PhantomRelease?>(error)
+                }
+            }
+            val personal = try {
+                PersonalOta.checkForUpdate(context, installed)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: IOException) {
+                return@withContext stable.await().getOrNull() ?: throw failure
+            }
+            if (personal == null) return@withContext stable.await().getOrThrow()
+            // An unreachable public API must not hold up the private channel.
+            val publicRelease = withTimeoutOrNull(3000L) { stable.await() }?.getOrNull()
+            stable.cancel()
+            return@withContext PersonalOta.prefer(personal, publicRelease)
+        }
         metadataMutex.lock()
         try {
             val installed = context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
@@ -584,7 +612,9 @@ object PhantomUpdates {
                     onProgress(0)
                 }
             }
-            require(release.downloadUrl.startsWith(PREFIX) &&
+            val personalHeaders = if (release.isPersonal)
+                PersonalOta.downloadHeaders(context, release) else emptyMap()
+            require((release.isPersonal || release.downloadUrl.startsWith(PREFIX)) &&
                 release.sha256.matches(Regex("[a-f0-9]{64}"))) {
                 "Источник обновления не прошёл проверку"
             }
@@ -614,7 +644,8 @@ object PhantomUpdates {
                         PhantomHttp.get(
                             context = context,
                             url = release.downloadUrl,
-                            headers = OtaDownloadResponse.headers(offset),
+                            headers = OtaDownloadResponse.headers(offset) + personalHeaders,
+                            allowRedirects = !release.isPersonal,
                             callTimeoutMs = 0L,
                         ) { response ->
                             OtaDownloadResponse.write(response, temp, offset, size,
@@ -675,7 +706,7 @@ object PhantomUpdates {
                 // Some Android package parsers require an .apk suffix for signing info.
                 // Keep unverified bytes separate from the installable cache entry.
                 if (!temp.renameTo(checking)) throw FileSystemException(temp, checking, "Не удалось подготовить APK")
-                verifyApk(context, checking, release.version)
+                verifyApk(context, checking, release)
                 PhantomDelta.publishVerifiedFile(checking, target)
                 onProgress(100)
                 VpnEventLog.record(context, "update",
@@ -819,7 +850,7 @@ object PhantomUpdates {
                 reconstructedAt = SystemClock.elapsedRealtime()
                 verifiedReconstruction = true // PhantomDelta checked the complete SHA and synced the file.
                 onStatus?.invoke("Проверяем APK и официальную подпись")
-                verifyApk(context, reconstructed, release.version)
+                verifyApk(context, reconstructed, release)
                 PhantomDelta.publishVerifiedFile(reconstructed, target)
             }
             onProgress(100)
@@ -839,7 +870,7 @@ object PhantomUpdates {
     }
 
     @Suppress("DEPRECATION")
-    private fun verifyApk(context: Context, file: File, expectedVersion: String) {
+    private fun verifyApk(context: Context, file: File, release: PhantomRelease) {
         val pm = context.packageManager
         val candidate = OtaSignatures.archive(pm, file)
             ?: error("Android не смог прочитать APK. Повторите проверку, файл сохранён.")
@@ -850,13 +881,16 @@ object PhantomUpdates {
         requireArtifact(archive.packageName == context.packageName) {
             "Идентификатор приложения в APK не совпадает"
         }
-        requireArtifact(archive.versionName == expectedVersion) {
+        requireArtifact(archive.versionName == release.version) {
             "Версия APK не совпадает с опубликованным обновлением"
         }
         val archiveCode = if (Build.VERSION.SDK_INT >= 28) archive.longVersionCode
             else archive.versionCode.toLong()
         val installedCode = if (Build.VERSION.SDK_INT >= 28) current.longVersionCode
             else current.versionCode.toLong()
+        requireArtifact(!release.isPersonal || archiveCode == release.personalCode) {
+            "Код версии APK не совпадает с личным обновлением"
+        }
         requireArtifact(archiveCode > installedCode) {
             "Скачанная версия не новее установленной"
         }
@@ -881,7 +915,8 @@ object PhantomUpdates {
     private fun savePendingInstall(context: Context, release: PhantomRelease) {
         val record = JSONObject().put("version", release.version)
             .put("sha256", release.sha256).put("size", release.sizeBytes)
-            .put("beta", release.isBeta).toString()
+            .put("beta", release.isBeta).put("personal", release.isPersonal)
+            .put("personalCode", release.personalCode).toString()
         check(installPrefs(context).edit().putString("permission_request", record).commit()) {
             "Не удалось сохранить состояние установки"
         }
@@ -903,8 +938,11 @@ object PhantomUpdates {
         val release = try {
             val record = JSONObject(raw)
             val version = record.getString("version")
-            PhantomRelease(version, "$PREFIX" + "v$version/$UNIVERSAL_APK",
-                record.getString("sha256"), record.getLong("size"), "", record.getBoolean("beta"))
+            val hash = record.getString("sha256")
+            val personal = record.optBoolean("personal")
+            val url = if (personal) PersonalOta.apk(hash) else "$PREFIX" + "v$version/$UNIVERSAL_APK"
+            PhantomRelease(version, url, hash, record.getLong("size"), "", record.getBoolean("beta"),
+                isPersonal = personal, personalCode = if (personal) record.getLong("personalCode") else null)
                 .also { cacheName(it) }
         } catch (_: Exception) {
             clearPendingInstall(context)
