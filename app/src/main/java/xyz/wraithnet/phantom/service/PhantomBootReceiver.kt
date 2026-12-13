@@ -9,6 +9,14 @@ import android.net.NetworkCapabilities
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import xyz.wraithnet.phantom.BuildConfig
+import xyz.wraithnet.phantom.data.VpnEventLog
 
 /** Opt-in boot resume. Never requests VPN permission or steals an active VPN. */
 class PhantomBootReceiver : BroadcastReceiver() {
@@ -18,31 +26,100 @@ class PhantomBootReceiver : BroadcastReceiver() {
             Intent.ACTION_BOOT_COMPLETED -> false
             else -> return
         }
+        if (replaced) {
+            val result = goAsync()
+            CoroutineScope(Dispatchers.IO).launch {
+                try {
+                    UpdateRecovery.resume(context.applicationContext, foreground = false)
+                } finally {
+                    result.finish()
+                }
+            }
+            return
+        }
         val prefs = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
         val profile = prefs.getString("vpn_last_profile_ref", null) ?: prefs.getString("vpn_last_profile", null)
-        // Android kills the old process when replacing the package. Only a
-        // previously established session may resume, independently of boot opt-in.
-        val enabled = if (replaced) VpnBootPolicy.resumeUpdate(
-            requested = prefs.getBoolean("vpn_requested", false),
-            running = prefs.getBoolean("vpn_running", false),
-            status = prefs.getString("vpn_status", null),
-            since = prefs.getLong("vpn_connected_since_elapsed", 0L),
-            now = SystemClock.elapsedRealtime(),
-            savedBoot = prefs.getInt(VpnBootPolicy.SESSION_BOOT, -2),
-            boot = VpnBootPolicy.bootCount(context)
-        ) else prefs.getBoolean(VpnBootPolicy.PREF_KEY, false)
-        if (!VpnBootPolicy.mayStart(enabled, !profile.isNullOrBlank(),
-                enabled && !profile.isNullOrBlank() && VpnBootPolicy.authorized(context))) return
+        if (!VpnBootPolicy.mayStart(prefs.getBoolean(VpnBootPolicy.PREF_KEY, false),
+                !profile.isNullOrBlank(), VpnBootPolicy.authorized(context))) return
         runCatching {
-            ContextCompat.startForegroundService(
-                context,
-                Intent(context, PhantomVpnService::class.java)
-                    .setAction(if (replaced) PhantomVpnService.ACTION_UPDATE_RESUME
-                        else PhantomVpnService.ACTION_BOOT_START)
-            )
+            ContextCompat.startForegroundService(context, Intent(context, PhantomVpnService::class.java)
+                .setAction(PhantomVpnService.ACTION_BOOT_START))
         }
-        // Vendor power restrictions can refuse background starts. Android's
-        // separate Always-on VPN setting is the reliable system-managed option.
+    }
+}
+
+/** Main process only. Package replacement and the first visible activity can race. */
+internal object UpdateRecovery {
+    const val VERSION = "vpn_established_version"
+    const val ENDED = "vpn_upgrade_end_time"
+    const val REF = "vpn_upgrade_profile"
+
+    internal fun endedAtUpdate(ended: Long, installed: Long, now: Long): Boolean =
+        ended > 0L && installed > 0L && now - installed in 0L..900_000L &&
+            ended - installed in -30_000L..30_000L
+
+    private val gate = Mutex()
+    private var dispatchedAt: Long? = null
+
+    internal fun eligible(version: Int, current: Int, foreground: Boolean, since: Long,
+                          elapsed: Long, updateAge: Long, knownBoot: Boolean): Boolean {
+        if (version > 0) return version < current && knownBoot
+        // Legacy sessions have no version marker. Outside the actual package broadcast
+        // require evidence that the tunnel predates this recent installation.
+        return !foreground || (knownBoot && updateAge in 0L..900_000L && elapsed - since > updateAge)
+    }
+
+    suspend fun resume(context: Context, foreground: Boolean) = gate.withLock {
+        val prefs = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
+        val ref = prefs.getString("vpn_last_profile_ref", null) ?: prefs.getString("vpn_last_profile", null)
+        if (ref.isNullOrBlank() || !prefs.getBoolean("vpn_requested", false)) return@withLock
+        val version = prefs.getInt(VERSION, 0)
+        if (version >= BuildConfig.VERSION_CODE) return@withLock
+        val since = prefs.getLong("vpn_connected_since_elapsed", 0L)
+        val boot = VpnBootPolicy.bootCount(context)
+        val saved = prefs.getInt(VpnBootPolicy.SESSION_BOOT, -2)
+        val installed = runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
+        }.getOrDefault(0L)
+        val wall = System.currentTimeMillis()
+        if (!eligible(version, BuildConfig.VERSION_CODE, foreground, since, SystemClock.elapsedRealtime(),
+                wall - installed, saved >= 0 && saved == boot)) return@withLock
+        // An accepted foreground-service request is not proof of a running tunnel.
+        // On devices that suppress it, keep the first visible retry alive.
+        if (foreground) {
+            dispatchedAt?.let { delay((4000L - (SystemClock.elapsedRealtime() - it)).coerceAtLeast(0L)) }
+        }
+        for (pause in longArrayOf(0L, 350L, 900L, 1800L)) {
+            if (pause > 0) delay(pause)
+            val now = SystemClock.elapsedRealtime()
+            if (!foreground && dispatchedAt?.let { now - it < 4000L } == true) return@withLock
+            val reference = prefs.getString("vpn_last_profile_ref", null) ?: prefs.getString("vpn_last_profile", null)
+            if (ref != reference || since != prefs.getLong("vpn_connected_since_elapsed", 0L) ||
+                !prefs.getBoolean("vpn_requested", false)) return@withLock
+            val state = prefs.getString("vpn_status", null)
+            val teardown = since == 0L && saved >= 0 && boot == saved &&
+                state == PhantomVpnService.STATUS_DISCONNECTED && prefs.getString(REF, null) == ref &&
+                endedAtUpdate(prefs.getLong(ENDED, 0L), installed, System.currentTimeMillis())
+            if (!teardown && !VpnBootPolicy.resumeUpdate(true, prefs.getBoolean("vpn_running", false),
+                    state, since, now, saved, boot)) return@withLock
+            if (!VpnBootPolicy.authorized(context)) continue
+            if (foreground) {
+                val live = VpnRuntimeBridge.snapshot(context)
+                if (!live.available || live.blocking || live.status != PhantomVpnService.STATUS_DISCONNECTED)
+                    return@withLock
+            }
+            val started = runCatching {
+                ContextCompat.startForegroundService(context, Intent(context, PhantomVpnService::class.java)
+                    .setAction(PhantomVpnService.ACTION_UPDATE_RESUME)) != null
+            }.getOrDefault(false)
+            if (started) {
+                dispatchedAt = now
+                VpnEventLog.record(context, "update", if (foreground)
+                    "Восстановление VPN при открытии после обновления" else "Восстановление VPN после обновления")
+                return@withLock
+            }
+        }
+        VpnEventLog.record(context, "error", "После обновления не удалось запустить VPN. Проверьте разрешение и другие VPN.")
     }
 }
 

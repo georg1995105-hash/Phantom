@@ -145,6 +145,7 @@ class PhantomVpnService : VpnService() {
     @Volatile private var state = STATUS_DISCONNECTED
     @Volatile private var lastStatusError = ""
     @Volatile private var revokedByAndroid = false
+    @Volatile private var updateStartDeferred = false
 
     override fun onCreate() {
         super.onCreate()
@@ -430,8 +431,15 @@ class PhantomVpnService : VpnService() {
                         }
                         if (commandEpoch.get() != 0L) return@withLock
                         if (lastProfile.isBlank() || !VpnBootPolicy.authorized(this@PhantomVpnService)) {
+                            // Stop callbacks now. A lingering Android network while consent
+                            // is still valid must not look like the user's disconnect.
+                            updateStartDeferred = lastProfile.isNotBlank() && runCatching {
+                                VpnService.prepare(this@PhantomVpnService) == null
+                            }.getOrDefault(false)
                             requested = false
-                            persist(requested = false)
+                            if (!updateStartDeferred) persist(requested = false)
+                            VpnEventLog.record(this@PhantomVpnService, "error",
+                                "Не удалось восстановить профиль или разрешение VPN после обновления")
                             stopSelfResult(startId)
                             return@withLock
                         }
@@ -1545,7 +1553,8 @@ class PhantomVpnService : VpnService() {
             mutex.withLock {
                 stopLocked(report = false)
                 if (liveService === this@PhantomVpnService) {
-                    persist(requested = if (revokedByAndroid || !requested) false else null,
+                    val deferred = updateStartDeferred && commandEpoch.get() == 1L
+                    persist(requested = if (revokedByAndroid || (!requested && !deferred)) false else null,
                         running = false, status = STATUS_DISCONNECTED, since = 0L)
                 }
             }
