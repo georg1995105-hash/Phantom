@@ -21,7 +21,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * therefore provides a bounded cancellation even when native start/close is stuck.
  * All package processes share the UID excluded by AppRouting from the VPN.
  */
-class XrayWorkerService : Service() {
+/** Never shares a Go runtime with the outgoing connection. */
+class HandoverXrayWorkerService : XrayWorkerService()
+
+open class XrayWorkerService : Service() {
     private val executor = Executors.newSingleThreadExecutor()
     private val statsInFlight = AtomicBoolean(false)
     private val leases = ConcurrentHashMap<String, Int>()
@@ -84,6 +87,15 @@ class XrayWorkerService : Service() {
             val session = message.data.getString(SESSION).orEmpty()
             val recipient = message.replyTo
             when (message.what) {
+                PREPARE -> {
+                    // Load JNI and validate assets while the previous TUN is still serving.
+                    // No profile, sockets or TUN descriptor are supplied in this phase.
+                    if (session.isBlank() || !leases.containsKey(session) || owner != null || destroyed ||
+                        !submit {
+                            val initialized = runCatching { XrayEnvironment.initialize(this@XrayWorkerService) }
+                            reply(recipient, if (initialized.isSuccess) PREPARED else ERROR)
+                        }) reply(recipient, ERROR)
+                }
                 START -> {
                     val config = message.data.getParcelable<ParcelFileDescriptor>(CONFIG)
                     val tunnel = message.data.getParcelable<ParcelFileDescriptor>(TUN)
@@ -202,6 +214,8 @@ class XrayWorkerService : Service() {
     companion object {
         const val LEASE = "xyz.wraithnet.phantom.XRAY_LEASE"
         const val RELEASE = "xyz.wraithnet.phantom.XRAY_RELEASE"
+        const val PREPARE = 9
+        const val PREPARED = 10
         const val START = 1
         const val STARTING = 2
         const val STARTED = 3

@@ -41,10 +41,10 @@ class SingBoxOrphanAndroidTest {
         val idleDeadline = SystemClock.elapsedRealtime() + 8_000L
         while (SystemClock.elapsedRealtime() < idleDeadline &&
             activity.runningAppProcesses.orEmpty().any {
-                it.processName in setOf(processName, "${context.packageName}:xray")
+                it.processName in setOf(processName, "${context.packageName}:xray", "${context.packageName}:xray_handover")
             }) Thread.sleep(80)
         assertTrue("Previous test retained native ownership", activity.runningAppProcesses.orEmpty().none {
-            it.processName in setOf(processName, "${context.packageName}:xray")
+            it.processName in setOf(processName, "${context.packageName}:xray", "${context.packageName}:xray_handover")
         })
         // A foreground coordinator permits the started native-service lease,
         // but this test deliberately owns only its private Binder connection.

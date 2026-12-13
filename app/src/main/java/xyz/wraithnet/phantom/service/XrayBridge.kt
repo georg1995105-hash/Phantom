@@ -19,7 +19,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /** Session-owned, bounded IPC. No Xray native method is called from the TUN owner. */
-internal class XrayBridge(private val context: Context, private val onUnexpectedExit: () -> Unit = {}) {
+internal class XrayBridge(private val context: Context, val alternate: Boolean = false,
+                          private val onUnexpectedExit: () -> Unit = {}) {
+    private val worker = if (alternate) HandoverXrayWorkerService::class.java else XrayWorkerService::class.java
+    private val workerName = context.packageName + if (alternate) ":xray_handover" else ":xray"
     private val session = UUID.randomUUID().toString()
     @Volatile private var peer: Messenger? = null
     @Volatile private var cancelled = false
@@ -43,14 +46,11 @@ internal class XrayBridge(private val context: Context, private val onUnexpected
 
     private fun current() { check(!cancelled && !stopping) { "Запуск Xray отменён" } }
 
-    fun start(config: String, tun: ParcelFileDescriptor, testDelayMs: Long = 0,
-              autoTags: Set<String> = emptySet()) {
+    private fun connect(cold: Boolean) {
         check(Looper.myLooper() != Looper.getMainLooper())
         check(connection == null)
         val connected = CountDownLatch(1)
-        val answered = CountDownLatch(1)
-        val ready = AtomicBoolean(false)
-        waiting = listOf(connected, answered)
+        waiting = listOf(connected)
         val binding = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName, binder: IBinder) {
                 if (!stopping && !cancelled) peer = Messenger(binder)
@@ -59,7 +59,7 @@ internal class XrayBridge(private val context: Context, private val onUnexpected
             private fun died() {
                 peer = null
                 connected.countDown()
-                answered.countDown()
+                waiting.forEach(CountDownLatch::countDown)
                 if (!stopping && !cancelled) onUnexpectedExit()
             }
             override fun onServiceDisconnected(name: ComponentName) = died()
@@ -69,19 +69,57 @@ internal class XrayBridge(private val context: Context, private val onUnexpected
         connection = binding
         try {
             current()
-            val processName = "${context.packageName}:xray"
+            // A fresh coordinator may inherit an orphan from either slot. During
+            // preparation the other slot still carries the user's connection.
+            val processNames = if (cold) setOf("${context.packageName}:xray", "${context.packageName}:xray_handover")
+                else setOf(workerName)
             for (old in context.getSystemService(ActivityManager::class.java).runningAppProcesses.orEmpty()
-                .filter { it.processName == processName && it.pid != Process.myPid() }) {
+                .filter { it.processName in processNames && it.pid != Process.myPid() }) {
                 Process.killProcess(old.pid)
                 check(awaitExit(old.pid, 1800L)) { "Предыдущий процесс Xray ещё работает" }
             }
             current()
-            check(context.startService(Intent(context, XrayWorkerService::class.java)
+            check(context.startService(Intent(context, worker)
                 .setAction(XrayWorkerService.LEASE).putExtra(XrayWorkerService.SESSION, session)) != null)
             leased = true
-            bound = context.bindService(Intent(context, XrayWorkerService::class.java), binding,
+            bound = context.bindService(Intent(context, worker), binding,
                 Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT)
             check(bound && connected.await(8, TimeUnit.SECONDS)) { "Таймаут запуска процесса Xray" }
+            current()
+        } catch (error: Exception) {
+            runCatching { stop() }
+            throw error
+        } finally { waiting = emptyList() }
+    }
+
+    fun prepare() {
+        connect(cold = false)
+        val answered = CountDownLatch(1)
+        val ready = AtomicBoolean(false)
+        waiting = listOf(answered)
+        try {
+            current()
+            val response = Messenger(object : Handler(Looper.getMainLooper()) {
+                override fun handleMessage(message: Message) {
+                    if (stopping) return
+                    if (message.arg1 > 0 && message.arg1 != Process.myPid()) workerPid = message.arg1
+                    ready.set(message.what == XrayWorkerService.PREPARED)
+                    answered.countDown()
+                }
+            })
+            requireNotNull(peer).send(command(XrayWorkerService.PREPARE).apply { replyTo = response })
+            check(answered.await(5, TimeUnit.SECONDS) && ready.get() && workerPid > 0)
+            current()
+        } finally { waiting = emptyList() }
+    }
+
+    fun start(config: String, tun: ParcelFileDescriptor, testDelayMs: Long = 0,
+              autoTags: Set<String> = emptySet()) {
+        if (connection == null) connect(cold = true)
+        val answered = CountDownLatch(1)
+        val ready = AtomicBoolean(false)
+        waiting = listOf(answered)
+        try {
             current()
             val remote = requireNotNull(peer) { "Процесс Xray недоступен" }
             val response = Messenger(object : Handler(Looper.getMainLooper()) {
@@ -159,7 +197,7 @@ internal class XrayBridge(private val context: Context, private val onUnexpected
         peer = null
         val sent = runCatching { remote?.send(command(XrayWorkerService.STOP)); remote != null }.getOrDefault(false)
         if (leased && (!sent || previousPid <= 0)) runCatching {
-            context.startService(Intent(context, XrayWorkerService::class.java)
+            context.startService(Intent(context, worker)
                 .setAction(XrayWorkerService.RELEASE).putExtra(XrayWorkerService.SESSION, session))
         }
         leased = false
@@ -168,7 +206,7 @@ internal class XrayBridge(private val context: Context, private val onUnexpected
         connection = null
         if (previousPid > 0 && !awaitExit(previousPid, 1200L)) {
             val owned = context.getSystemService(ActivityManager::class.java).runningAppProcesses.orEmpty()
-                .any { it.pid == previousPid && it.processName == "${context.packageName}:xray" }
+                .any { it.pid == previousPid && it.processName == workerName }
             if (owned) Process.killProcess(previousPid)
             check(awaitExit(previousPid, 1200L)) { "Не удалось завершить старый процесс Xray" }
         }

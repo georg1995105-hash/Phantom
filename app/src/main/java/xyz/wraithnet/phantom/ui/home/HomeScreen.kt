@@ -1143,15 +1143,9 @@ fun HomeScreen(
                     selectionWrites.withLock {
                         if (generation != selectionGeneration) return@withLock
                         // Confirm encrypted storage before changing selection or reconnecting.
-                        persist { current ->
-                            require(current.any { it.id == owner.id && it.source == owner.source &&
-                                it.servers.any { profile -> profile.id == server.id && profile.raw == server.raw } }) {
-                                "Список серверов изменился. Выберите сервер ещё раз."
-                            }
-                            current.map {
-                                if (it.id == owner.id && it.selectedServerId != server.id) it.copy(selectedServerId = server.id)
-                                else it
-                            }
+                        subscriptionChanges.withLock {
+                            val updated = withContext(Dispatchers.IO) { store.select(owner, server) }
+                            applySubscriptions(updated)
                         }
                         if (generation != selectionGeneration) return@withLock
                         val profileDigest = withContext(Dispatchers.IO) {

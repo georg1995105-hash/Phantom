@@ -573,12 +573,32 @@ class PhantomVpnService : VpnService() {
         // STOP/revoke/new START can arrive during settings IPC or preflight.
         // Do not tear down the existing TUN for a superseded command.
         if (!commandCurrent()) return
+        val xrayOwner = Any()
+        val previous = controller
+        val warmSwitch = command != null && previous != null && vpnInterface != null &&
+            !prepared.usesSingBox && singBoxBridge == null && running
+        val active = XrayBridge(this, alternate = warmSwitch && previous?.alternate == false) {
+            onXrayUnexpectedExit(xrayOwner)
+        }
+        if (warmSwitch) {
+            startupXray = active
+            try {
+                if (!commandCurrent()) { active.stop(); return }
+                active.prepare()
+            } catch (_: Exception) {
+                runCatching { active.stop() }
+                if (commandCurrent()) rejectLiveReplacement("Не удалось подготовить новый процесс VPN")
+                return
+            } finally { if (startupXray === active) startupXray = null }
+            if (!commandCurrent()) { runCatching { active.stop() }; return }
+        }
         // Android establishes the replacement route atomically. Install an
         // unserved catch-all TUN while the old VPN is still alive; only then
         // retire the old native core. No intermediate physical-network window.
         if (vpnInterface != null) {
             val blocker = runCatching { establishBlockingTun(settings) }.getOrNull()
             if (blocker == null) {
+                if (warmSwitch) runCatching { active.stop() }
                 rejectLiveReplacement("Не удалось защитить трафик при смене сервера")
                 return
             }
@@ -593,6 +613,9 @@ class PhantomVpnService : VpnService() {
         handoverRetryRoute = null
         lastPhysicalRoute = runCatching { physicalRoute() }.getOrNull()
         val previousClosed = stopLocked(false, preserveBlocking = true)
+        // From here the common failure/stop path owns the prepared worker too.
+        xraySession = xrayOwner
+        controller = active
         sessionServerName = VpnServerLabel.fromRaw(raw)
         sessionShortName = VpnServerLabel.short(sessionServerName)
         // A protected handover is pending, not a connection failure.
@@ -637,10 +660,6 @@ class PhantomVpnService : VpnService() {
             vpnInterface = tun
 
             check(commandCurrent()) { "Подключение отменено" }
-            val xrayOwner = Any()
-            val active = XrayBridge(this) { onXrayUnexpectedExit(xrayOwner) }
-            xraySession = xrayOwner
-            controller = active
             // Provide an authenticated loopback HTTP inbound on every transport,
             // including TUIC/AnyTLS. Phantom's UID remains outside Android's TUN;
             // only explicit manual subscription requests use this proxy.

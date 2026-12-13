@@ -28,8 +28,8 @@ android {
         applicationId = if (standaloneBeta) "xyz.wraithnet.phantom.beta" else "xyz.wraithnet.phantom"
         minSdk = 26
         targetSdk = 35
-        versionCode = 96
-        versionName = "0.3.69"
+        versionCode = 97
+        versionName = "0.3.70"
         // Must track the pinned AndroidLibXrayLite release in build.yml.
         buildConfigField("String", "XRAY_CORE_VERSION", "\"26.11.9\"")
 
