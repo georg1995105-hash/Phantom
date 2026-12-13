@@ -3,7 +3,7 @@ package xyz.wraithnet.phantom.service
 /**
  * Armed only by sustained one-way XHTTP traffic in a verified session.
  * The first unsuccessful round requests normal reconciliation. A second
- * failure can reload that exact profile once, under the service mutex.
+ * failure can request a single protected restart under the service mutex.
  */
 internal class StallRecovery {
     private var armedAt: Long? = null

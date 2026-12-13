@@ -57,9 +57,9 @@ internal object VpnSettingsBridge {
     }
 
     /** Re-check the exact pending profile. Never retry a failed B with the previous A. */
-    fun forRetry(context: Context, raw: String): String? {
+    fun forRetry(context: Context, raw: String, stalled: Boolean = false): String? {
         val reference = VpnProfileSnapshotStore.save(context, raw)
-        val reply = requireNotNull(context.contentResolver.call(uri(context), "retry", reference, null))
+        val reply = requireNotNull(context.contentResolver.call(uri(context), if (stalled) "stallRetry" else "retry", reference, null))
         val current = reply.getString("profileRef") ?: return null
         return if (current == reference) raw else VpnProfileSnapshotStore.read(context, current)
     }
@@ -116,7 +116,7 @@ class VpnSettingsProvider : ContentProvider() {
                 if (!raw.isNullOrBlank()) putString("profileRef", VpnProfileSnapshotStore.save(context, raw))
             }
         }
-        if (method == "retry") {
+        if (method == "retry" || method == "stallRetry") {
             val prefs = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
             val reference = requireNotNull(arg)
             val raw = VpnProfileSnapshotStore.read(context, reference)
@@ -125,8 +125,13 @@ class VpnSettingsProvider : ContentProvider() {
             val key = prefs.getString(VpnResumeProfile.KEY, null).takeIf { committed }
             // Internal standalone sessions (including native peer tests) have no subscription.
             // They may recover in-process only while their committed reference still exists.
-            val current = if (committed && owner == null && key == null) raw
-                else VpnResumeProfile.resolve(SubscriptionStore(context).read(), raw, owner, key)?.raw
+            val current = if (committed && owner == null && key == null) raw else {
+                val items = SubscriptionStore(context).read()
+                val backup = if (method == "stallRetry" && committed &&
+                    xyz.wraithnet.phantom.data.LatencyProbe.stallAutoEnabled(context))
+                    VpnResumeProfile.stallBackup(items, raw, owner, key) else null
+                (backup ?: VpnResumeProfile.resolve(items, raw, owner, key))?.raw
+            }
             return Bundle().apply {
                 if (current != null) putString("profileRef",
                     if (current == raw) reference else VpnProfileSnapshotStore.save(context, current))

@@ -44,12 +44,19 @@ object LatencyProbe {
         context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
             .getBoolean(SMOOTH_AUTO, false)
 
-    fun configure(context: Context, seconds: Int, autoTuic: Boolean? = null, smoothAuto: Boolean? = null) {
+    internal const val STALL_AUTO = "stall_xhttp_auto"
+    fun stallAutoEnabled(context: Context): Boolean =
+        context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
+            .getBoolean(STALL_AUTO, false)
+
+    fun configure(context: Context, seconds: Int, autoTuic: Boolean? = null,
+        smoothAuto: Boolean? = null, stallAuto: Boolean? = null) {
         require(seconds in 2..12)
         val preferences = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
         val changes = mutableMapOf<String, Any>("ping_timeout_seconds" to seconds)
         autoTuic?.let { changes[AUTO_TUIC_PING] = it }
         smoothAuto?.let { changes[SMOOTH_AUTO] = it }
+        stallAuto?.let { changes[STALL_AUTO] = it }
         DurablePreferences.write(preferences, changes, "Не удалось сохранить параметры пинга")
     }
 
