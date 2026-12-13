@@ -21,7 +21,17 @@ on:
       publish_release:
         description: 'Publish an official universal APK and OTA only after baseline checks and signing'
         required: true
-        default: true
+        default: false
+        type: boolean
+      private_candidate:
+        description: 'Owner only. Encrypt both artifacts for personal testing. Requires exact source_sha, stable, no publication.'
+        required: false
+        default: false
+        type: boolean
+      promote_private:
+        description: 'Owner only. Publish the exact private APK. Also set publish_release, source_sha, candidate_run_id and candidate_apk_sha256.'
+        required: false
+        default: false
         type: boolean
       release_channel:
         description: 'Release channel; beta is a GitHub prerelease and never replaces stable/latest'
@@ -69,6 +79,26 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
         run: |
           [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]] || { echo "::error::Provide an exact 40-char commit SHA"; exit 1; }
+      - name: Refuse accidental open artifacts from candidate branches
+        if: inputs.source_sha != '' && inputs.source_sha != github.sha && !inputs.private_candidate
+        run: exit 1
+      - name: Require an explicit private build without publication
+        if: inputs.private_candidate || inputs.promote_private
+        env:
+          ALLOWED: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && inputs.private_candidate && !inputs.promote_private && !inputs.publish_release && inputs.release_channel == 'stable' && inputs.source_sha != '' && inputs.candidate_apk_sha256 == '' }}
+        run: test "$ALLOWED" = true
+      # Read from the trusted workflow revision, never the selected source or artifact.
+      - name: Prepare private artifact helper
+        if: inputs.private_candidate
+        env: &read_api
+          GH_TOKEN: ${{ github.token }}
+        run: &private_helper |
+          set -euo pipefail
+          /usr/bin/python3 -I -c 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM' ||
+            sudo apt-get install -y --no-install-recommends python3-cryptography
+          gh api "repos/$GITHUB_REPOSITORY/contents/scripts/private_apk.py?ref=$GITHUB_SHA" \
+            --jq .content | base64 -d > "$RUNNER_TEMP/private_apk.py"
+          test -s "$RUNNER_TEMP/private_apk.py"
       - name: Checkout selected source without credentials
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -79,7 +109,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-          cache: gradle
+          cache: ${{ !inputs.private_candidate && 'gradle' || '' }}
       - name: Ensure Android SDK
         shell: bash
         run: |
@@ -111,7 +141,7 @@ jobs:
         run: bash scripts/build_libbox_minimal.sh
 
       - name: Save completed native build
-        if: steps.libbox-cache.outputs.cache-hit != 'true'
+        if: ${{ !inputs.private_candidate && steps.libbox-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
@@ -154,11 +184,21 @@ jobs:
           print(f'JVM unit tests: {count}')
           PYTEST
           python3 scripts/audit_universal_apk.py app/build/outputs/apk/release/app-release-unsigned.apk
+      - name: Encrypt unsigned APK with public key only
+        if: inputs.private_candidate
+        env:
+          PHANTOM_OTA_PUBLIC_KEY: ${{ vars.PHANTOM_OTA_PUBLIC_KEY }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          apk=app/build/outputs/apk/release/app-release-unsigned.apk
+          /usr/bin/python3 -I "$RUNNER_TEMP/private_apk.py" encrypt unsigned "$SOURCE_SHA" "$apk" "$apk.enc"
+          test -s "$apk.enc"
       - name: Upload unsigned APK to isolated signing job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: phantom-quick-unsigned
-          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          path: app/build/outputs/apk/release/app-release-unsigned.apk${{ inputs.private_candidate && '.enc' || '' }}
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
@@ -168,11 +208,24 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
+      - name: Prepare trusted decryption helper
+        if: inputs.private_candidate
+        env: *read_api
+        run: *private_helper
       - name: Fetch unsigned APK (never execute source code in signer)
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: phantom-quick-unsigned
           path: unsigned
+      - name: Decrypt unsigned APK in isolated signer
+        if: inputs.private_candidate
+        env:
+          PHANTOM_OTA_PRIVATE_KEY: ${{ secrets.PHANTOM_OTA_PRIVATE_KEY }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          apk=unsigned/app-release-unsigned.apk
+          /usr/bin/python3 -I "$RUNNER_TEMP/private_apk.py" decrypt unsigned "$SOURCE_SHA" "$apk.enc" "$apk"
       - name: Ensure Android signing tools
         shell: bash
         run: |
@@ -215,16 +268,85 @@ jobs:
           [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
           printf '%s\n' "$SOURCE_SHA" > signed/source-commit.txt
           rm -f "$RUNNER_TEMP/phantom-keystore.jks" "$RUNNER_TEMP/aligned.apk"
+      - name: Encrypt official APK for private installation
+        if: inputs.private_candidate
+        env:
+          PHANTOM_OTA_PUBLIC_KEY: ${{ vars.PHANTOM_OTA_PUBLIC_KEY }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          apk=signed/Phantom.apk
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk" |
+            grep -E "^package: name='xyz\.wraithnet\.phantom' versionCode='[0-9]+' versionName='[0-9]+\.[0-9]+\.[0-9]+'"
+          /usr/bin/python3 -I "$RUNNER_TEMP/private_apk.py" encrypt signed "$SOURCE_SHA" "$apk" "$apk.enc"
+          test -s "$apk.enc"
       - name: Upload official-signature APK for manual testing
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: phantom-quick-official-signed
           path: |
-            signed/Phantom.apk
+            signed/Phantom.apk${{ inputs.private_candidate && '.enc' || '' }}
             signed/source-commit.txt
           if-no-files-found: error
-          retention-days: 7
+          retention-days: ${{ inputs.private_candidate && 90 || 7 }}
           compression-level: 0
+
+  private-upgrade:
+    name: Verify private in-place upgrade on Android
+    if: inputs.private_candidate
+    needs: sign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - name: Load trusted verifier from main
+        env: *read_api
+        run: *private_helper
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: phantom-quick-official-signed
+          path: signed
+      - name: Authenticate candidate
+        env:
+          PHANTOM_OTA_PRIVATE_KEY: ${{ secrets.PHANTOM_OTA_PRIVATE_KEY }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          test "$(cat signed/source-commit.txt)" = "$SOURCE_SHA"
+          /usr/bin/python3 -I "$RUNNER_TEMP/private_apk.py" decrypt signed "$SOURCE_SHA" signed/Phantom.apk.enc signed/Phantom.apk
+      - name: Verify current stable baseline
+        env: *read_api
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/contents/scripts/private_upgrade.py?ref=$GITHUB_SHA" --jq .content | base64 -d > proof.py
+          test -s proof.py
+          gh api "repos/$GITHUB_REPOSITORY/contents/app/build.gradle.kts?ref=$(cat signed/source-commit.txt)" --jq .content | base64 -d >selected.gradle
+          asset=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.assets[] | select(.name=="phantom-universal-release.apk")')
+          sha=$(jq -er .digest <<<"$asset")
+          [[ "$sha" =~ ^sha256:[a-f0-9]{64}$ ]]
+          url=$(jq -er .browser_download_url <<<"$asset")
+          size=$(jq -er .size <<<"$asset")
+          [[ "$size" =~ ^[0-9]{6,9}$ ]]
+          : > previous.apk
+          for (( start=0; start<size; start+=4194304 )); do
+            end=$((start+4194303))
+            if (( end>=size )); then end=$((size-1)); fi
+            curl --http1.1 --proto '=https' --proto-redir '=https' --retry 4 --retry-all-errors --max-time 120 \
+              -fsSL --range "$start-$end" "$url" -o part
+            test "$(stat -c %s part)" -eq "$((end-start+1))"
+            cat part >>previous.apk
+          done
+          printf '%s  previous.apk\n' "${sha#sha256:}" | sha256sum -c -
+          sudo chmod 666 /dev/kvm
+      - name: Test upgrade, profile retention and activation entry
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          disable-animations: true
+          disk-size: 6144M
+          script: python3 proof.py
 
   reuse:
     name: Reuse exact officially signed and accepted candidate
@@ -234,6 +356,11 @@ jobs:
       contents: read
       actions: read
     steps:
+      - name: Require explicit owner approval for private promotion
+        if: inputs.private_candidate || inputs.promote_private
+        env:
+          ALLOWED: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && inputs.promote_private && !inputs.private_candidate && inputs.publish_release && inputs.release_channel == 'stable' && inputs.source_sha != '' }}
+        run: test "$ALLOWED" = true
       - name: Validate original signing run
         env:
           GH_TOKEN: ${{ github.token }}
@@ -253,6 +380,10 @@ jobs:
             any(.jobs[]; .name == "Build unsigned universal APK" and .conclusion == "success" and
               any(.steps[]; .name == "Verify release notes and OTA metadata" and .conclusion == "success") and
               any(.steps[]; .name == "Build and test single universal APK" and .conclusion == "success"))' >/dev/null
+      - name: Prepare trusted helper for approved private promotion
+        if: inputs.promote_private
+        env: *read_api
+        run: *private_helper
       - name: Fetch candidate without executing its source
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -261,6 +392,17 @@ jobs:
           github-token: ${{ github.token }}
           name: phantom-quick-official-signed
           path: signed
+      - name: Decrypt the approved private candidate without rebuilding
+        if: inputs.promote_private
+        env:
+          PHANTOM_OTA_PRIVATE_KEY: ${{ secrets.PHANTOM_OTA_PRIVATE_KEY }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          EXPECTED_APK_SHA256: ${{ inputs.candidate_apk_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(cat signed/source-commit.txt)" = "$SOURCE_SHA"
+          /usr/bin/python3 -I "$RUNNER_TEMP/private_apk.py" decrypt signed "$SOURCE_SHA" signed/Phantom.apk.enc signed/Phantom.apk
+          printf '%s  signed/Phantom.apk\n' "$EXPECTED_APK_SHA256" | sha256sum -c -
       - name: Recheck exact source, official certificate, package and version
         env:
           GH_TOKEN: ${{ github.token }}
@@ -305,7 +447,7 @@ jobs:
   delta:
     name: Create verified differential APK assets
     needs: [sign, reuse]
-    if: ${{ !cancelled() && inputs.publish_release == true && github.ref == 'refs/heads/main' && (needs.sign.result == 'success' || needs.reuse.result == 'success') }}
+    if: ${{ !cancelled() && !inputs.private_candidate && inputs.publish_release == true && github.ref == 'refs/heads/main' && (needs.sign.result == 'success' || needs.reuse.result == 'success') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -416,7 +558,7 @@ jobs:
   publish:
     name: Publish one official stable APK and OTA
     needs: [sign, reuse, delta]
-    if: ${{ !cancelled() && inputs.publish_release == true && github.ref == 'refs/heads/main' && needs.delta.result == 'success' && (needs.sign.result == 'success' || needs.reuse.result == 'success') }}
+    if: ${{ !cancelled() && !inputs.private_candidate && inputs.publish_release == true && github.ref == 'refs/heads/main' && needs.delta.result == 'success' && (needs.sign.result == 'success' || needs.reuse.result == 'success') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
