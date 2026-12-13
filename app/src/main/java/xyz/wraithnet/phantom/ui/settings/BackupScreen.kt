@@ -68,19 +68,19 @@ private class BackupActions(private val context: Context, private val scope: Cor
         }
     }
 
-    fun open(uri: Uri? = null, password: CharArray? = null) {
+    fun open(uri: Uri? = null, password: CharArray? = null, after: String? = null) {
         busy = true
         feedback = null
         scope.launch {
             try {
                 preview = withContext(Dispatchers.IO) {
-                    if (uri == null) TvBackupFiles.findNewest(context, password)
+                    if (uri == null) TvBackupFiles.findNewest(context, password, after)
                     else TvBackupFiles.importDocument(context, uri, password)
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (required: BackupPasswordRequired) {
-                prompt = BackupPrompt(create = false, retry = required.retry) { open(uri, it) }
+                prompt = BackupPrompt(create = false, retry = required.retry) { open(uri, it, after) }
             } catch (_: Exception) {
                 feedback = if (uri == null) "Копия недоступна. Нажмите «Выбрать файл» и откройте ZIP в Загрузки/Phantom или на USB."
                     else "Архив повреждён или недоступен. Выберите другой ZIP или прежнюю копию JSON."
@@ -396,6 +396,14 @@ private fun TvBackupScreen(onBack: () -> Unit, onRestored: () -> Unit, allowUnre
                 ) { Text("Восстановить") }
             },
             dismissButton = {
+                if (preview.hasOlder) TextButton(
+                    modifier = Modifier.tvFocusRing(),
+                    enabled = !busy,
+                    onClick = {
+                        pending = null
+                        actions.open(after = preview.source)
+                    }
+                ) { Text("Более ранняя копия") }
                 TextButton(
                     modifier = Modifier.tvFocusRing(),
                     onClick = { pending = null }

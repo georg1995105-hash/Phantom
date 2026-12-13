@@ -316,7 +316,7 @@ object XrayConfigBuilder {
     }
 
     /** Preserve complete Xray JSON from any provider, replacing local inbounds with TUN. */
-    internal fun buildJson(raw: String): String {
+    internal fun buildJson(raw: String, smoothAuto: Boolean = false): String {
         val input = JSONObject(raw)
         val root = if (input.has("outbounds")) input else JSONObject()
             .put("outbounds", JSONArray().put(input))
@@ -385,7 +385,7 @@ object XrayConfigBuilder {
         // Removed local listeners are not opened on Android; their tags must
         // never be aliased onto the chosen TUN.
         root.put("inbounds", JSONArray().put(tun))
-        tuneAutomaticPool(root)
+        if (smoothAuto) tuneAutomaticPool(root)
         // Fail clearly on profiles created for removed transport networks.
         // Do not rewrite third-party profiles: that could alter their security semantics.
         for (i in 0 until outbounds.length()) {

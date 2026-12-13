@@ -517,7 +517,7 @@ class PhantomVpnService : VpnService() {
         // A malformed replacement profile must NEVER tear down a healthy tunnel.
         // Validate the entire Java-side adapter before stopping the old Xray/TUN.
         val (prepared, tunBuilder) = try {
-            val profile = VpnProfilePreflight.prepare(raw, settings.dns, settings.fragmentation)
+            val profile = VpnProfilePreflight.prepare(raw, settings.dns, settings.fragmentation, settings.smoothAuto)
             // Builder configuration does not establish an interface. Resolve
             // per-app policy now, including removed/empty allowlists, before
             // stopping the old VPN. Never turn an invalid setting into an outage.

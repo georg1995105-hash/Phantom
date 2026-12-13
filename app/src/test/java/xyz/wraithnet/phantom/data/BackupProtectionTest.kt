@@ -48,6 +48,11 @@ class BackupProtectionTest {
         assertTrue(assertThrows(BackupPasswordRequired::class.java) {
             TvBackupFiles.newest(candidates, "wrong passphrase".toCharArray())
         }.retry)
-        assertEquals(1, TvBackupFiles.newest(candidates, password).snapshot.count)
+        val newest = TvBackupFiles.newest(candidates, password)
+        assertEquals(1, newest.snapshot.count)
+        assertTrue(newest.hasOlder)
+        val older = TvBackupFiles.newest(candidates, after = newest.source)
+        assertEquals("older.json", older.source)
+        assertFalse(older.hasOlder)
     }
 }

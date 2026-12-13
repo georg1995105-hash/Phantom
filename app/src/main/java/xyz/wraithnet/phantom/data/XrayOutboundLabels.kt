@@ -33,24 +33,26 @@ internal object XrayOutboundLabels {
     }
 
     /** Configured entry before runtime traffic exists, including an inactive automatic row. */
-    fun configured(root: JSONObject): String? = configuredEntry(root)?.let(::describe)
+    fun configured(root: JSONObject): String? = configuredEntries(root).firstOrNull()?.let(::describe)
 
     /** The entry represented by the row, before any runtime fallback. */
-    fun configuredEntry(root: JSONObject): JSONObject? {
-        val array = root.optJSONArray("outbounds") ?: return root.takeIf { describe(it) != null }
+    fun configuredEntries(root: JSONObject): List<JSONObject> {
+        val array = root.optJSONArray("outbounds") ?: return listOfNotNull(root.takeIf { describe(it) != null })
         val outbounds = (0 until array.length()).mapNotNull(array::optJSONObject)
         val routing = root.optJSONObject("routing")
         val rules = routing?.optJSONArray("rules")
         val balancers = routing?.optJSONArray("balancers")
+        var selectedMembers = emptyList<JSONObject>()
         fun balancer(tag: String): JSONObject? {
             val entry = (0 until (balancers?.length() ?: 0)).mapNotNull { balancers?.optJSONObject(it) }
                 .firstOrNull { it.optString("tag") == tag } ?: return null
             val selectors = entry.optJSONArray("selector")
             val prefixes = (0 until (selectors?.length() ?: 0)).map { selectors!!.optString(it) }
                 .filter(String::isNotBlank)
-            return outbounds.firstOrNull { outbound ->
+            selectedMembers = outbounds.filter { outbound ->
                 describe(outbound) != null && prefixes.any(outbound.optString("tag")::startsWith)
-            } ?: outbounds.firstOrNull { it.optString("tag") == entry.optString("fallbackTag") }
+            }
+            return selectedMembers.firstOrNull() ?: outbounds.firstOrNull { it.optString("tag") == entry.optString("fallbackTag") }
         }
         fun route(inbound: String?): JSONObject? {
             for (i in 0 until (rules?.length() ?: 0)) {
@@ -76,10 +78,11 @@ internal object XrayOutboundLabels {
         var entry = route(inbound?.optString("tag")) ?: outbounds.firstOrNull()
         val visited = mutableSetOf<JSONObject>()
         while (entry != null && visited.add(entry)) {
-            if (describe(entry) != null) return entry
+            if (describe(entry) != null)
+                return if (entry === selectedMembers.firstOrNull()) selectedMembers else listOf(entry)
             if (entry.optString("protocol") != "loopback") break
             entry = route(entry.optJSONObject("settings")?.optString("inboundTag"))
         }
-        return outbounds.firstOrNull { describe(it) != null }
+        return listOfNotNull(outbounds.firstOrNull { describe(it) != null })
     }
 }

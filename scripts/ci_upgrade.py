@@ -102,7 +102,7 @@ def node(label, attempts=8, allow_legacy_update_prompt=False, *, forbidden=None)
     raise AssertionError(f"Missing UI element {label!r}, visible: {list(filter(None, visible))}")
 
 
-def wait_compact_latencies(min_count=2, attempts=30):
+def wait_compact_latencies(min_count=2, attempts=30, required=()):
     """Verify numerical RTTs without old TCP/QUIC/VPN source prefixes."""
     last = []
     for _ in range(attempts):
@@ -116,7 +116,9 @@ def wait_compact_latencies(min_count=2, attempts=30):
         assert not any(re.match(r"^(?:VPN|TCP|QUIC) · ", v) for v in last), (
             "Legacy transport labels leaked into server UI"
         )
-        if len(readings) >= min_count:
+        measured = {item.get("content-desc", "") for item in root.iter("node")
+                    if any(child.get("text") in readings for child in item.iter("node"))}
+        if len(readings) >= min_count and all("Выбрать сервер " + name in measured for name in required):
             return readings
         time.sleep(0.5)
     raise AssertionError(f"Expected {min_count} measured server pings, found {last[:40]}")
@@ -923,7 +925,7 @@ def entry_counts():
 
 
 visible_after_scroll("XhttpProbe")
-wait_compact_latencies(min_count=4, attempts=50)
+wait_compact_latencies(min_count=4, attempts=50, required=("QuicProbe",))
 before, payloads = entry_counts()
 subprocess.run(["adb", "shell", "-T", "toybox", "nc", "-w", "2", "-W", "2", "10.0.2.2", "34304"],
                input=b"via-tun", capture_output=True, timeout=8)
@@ -933,7 +935,7 @@ visible_after_scroll("Проверить пинг Germany-TUIC-v5", max_swipes=1
 tap("Проверить пинг Germany-TUIC-v5")
 # Three TCP peers plus HY2 are measured automatically. The fifth
 # reading requires the explicitly requested TUIC HTTPS probe.
-wait_compact_latencies(min_count=5, attempts=65)
+wait_compact_latencies(min_count=5, attempts=65, required=("QuicProbe", "Germany-TUIC-v5"))
 print("Native TUIC ping and original TCP server pings are both visible", flush=True)
 for _ in range(30):
     count, sent = entry_counts()

@@ -10,13 +10,13 @@ class HysteriaListPingTest {
     @Test fun linksUseXrayWithTheirOriginalCredentialsAndTransportOptions() {
         for (scheme in listOf("hy2", "Hysteria2", "hysteria")) {
             val row = profile("$scheme://secret@edge.test:443?sni=server.test&obfs=salamander&obfs-password=test")
-            assertEquals(row, LatencyProbe.hysteriaEntry(row))
+            assertEquals(row, LatencyProbe.hysteriaEntries(row).single())
             assertTrue(ProtocolSupport.shouldAutoProbe(row.scheme, false))
             assertTrue(TcpEndpoint.listEntries(row).isEmpty())
         }
     }
 
-    @Test fun aMixedLoopbackPoolChecksOnlyTheConfiguredHysteriaMember() {
+    @Test fun aMixedLoopbackPoolChecksOnlyTheConfiguredHysteriaMembers() {
         val raw = """{"inbounds":[{"protocol":"socks","tag":"client"}],"outbounds":[
             {"protocol":"vless","tag":"fallback","streamSettings":{"network":"xhttp"}},
             {"protocol":"loopback","tag":"pool","settings":{"inboundTag":"route"}},
@@ -32,7 +32,11 @@ class HysteriaListPingTest {
         "burstObservatory":{"subjectSelector":["quic-"]}}"""
         val row = profile(raw)
         val source = row.raw
-        val entry = requireNotNull(LatencyProbe.hysteriaEntry(row))
+        val members = LatencyProbe.hysteriaEntries(row)
+        assertEquals(listOf("quic-1", "quic-2"), members.map {
+            JSONObject(it.raw).getJSONArray("outbounds").getJSONObject(0).getString("tag")
+        })
+        val entry = members.first()
         val ping = JSONObject(XrayConfigBuilder.build(entry))
         assertEquals(1, ping.getJSONArray("outbounds").length())
         val isolated = ping.getJSONArray("outbounds").getJSONObject(0)
@@ -44,17 +48,17 @@ class HysteriaListPingTest {
         assertEquals(source, row.raw)
         assertTrue(JSONObject(XrayConfigBuilder.build(row)).has("burstObservatory"))
         val tcpFirst = raw.replace("""["quic-"]""", """["fallback"]""")
-        assertNull(LatencyProbe.hysteriaEntry(profile(tcpFirst)))
+        assertNull(LatencyProbe.hysteriaEntries(profile(tcpFirst)).firstOrNull())
     }
 
     @Test fun aBackupHysteriaDoesNotChangeTheTcpPrimary() {
         val raw = """{"outbounds":[{"protocol":"vless","tag":"main"},
             {"protocol":"hysteria","tag":"fallback"}]}"""
-        assertNull(LatencyProbe.hysteriaEntry(profile(raw)))
+        assertNull(LatencyProbe.hysteriaEntries(profile(raw)).firstOrNull())
     }
 
     @Test fun aSingleHysteriaOutboundWithoutAWrapperAlsoUsesTheTunnel() {
         val raw = """{"protocol":"hysteria","streamSettings":{"network":"hysteria"}}"""
-        assertNotNull(LatencyProbe.hysteriaEntry(profile(raw)))
+        assertNotNull(LatencyProbe.hysteriaEntries(profile(raw)).firstOrNull())
     }
 }

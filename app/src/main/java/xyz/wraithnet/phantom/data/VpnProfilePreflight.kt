@@ -21,6 +21,7 @@ internal object VpnProfilePreflight {
         raw: String,
         dns: VpnDnsSettings,
         fragmentation: FragmentationOptions,
+        smoothAuto: Boolean = false,
     ): Prepared {
         val value = raw.trim()
         require(value.isNotEmpty()) { "Профиль сервера пуст" }
@@ -34,6 +35,8 @@ internal object VpnProfilePreflight {
             // a native worker or resolving a remote server address.
             SingBoxBridgeConfig.fromShareLink(raw, VALIDATION_PORT, bridgePassword = "preflight-only")
             XrayConfigBuilder.buildEncryptedBridge(VALIDATION_PORT, "preflight-only")
+        } else if (smoothAuto && scheme == "xray") {
+            XrayConfigBuilder.buildJson(value, smoothAuto = true)
         } else {
             XrayConfigBuilder.build(profile)
         }

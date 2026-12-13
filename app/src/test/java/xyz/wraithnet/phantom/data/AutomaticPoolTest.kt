@@ -14,7 +14,9 @@ class AutomaticPoolTest {
             "interval":"10s","timeout":"3s","sampling":1,"httpMethod":"HEAD"}}}"""
 
     @Test fun automaticPoolMeasuresJitterWithoutChangingRoutes() {
-        val config = JSONObject(XrayConfigBuilder.buildJson(pool))
+        val original = JSONObject(XrayConfigBuilder.buildJson(pool))
+        assertEquals(1, original.getJSONObject("burstObservatory").getJSONObject("pingConfig").getInt("sampling"))
+        val config = JSONObject(XrayConfigBuilder.buildJson(pool, smoothAuto = true))
         assertEquals(3, config.getJSONObject("burstObservatory").getJSONObject("pingConfig").getInt("sampling"))
         val balancer = config.getJSONObject("routing").getJSONArray("balancers").getJSONObject(0)
         assertEquals(0.34, balancer.getJSONObject("strategy").getJSONObject("settings").getDouble("tolerance"), 0.001)

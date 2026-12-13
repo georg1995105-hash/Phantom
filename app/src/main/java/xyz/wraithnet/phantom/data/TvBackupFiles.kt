@@ -26,7 +26,8 @@ object TvBackupFiles {
     private const val VERIFY_ERROR = "Не удалось проверить сохранённый ZIP. Не удаляйте приложение. Сохраните новую копию в другом месте."
     private val pattern = Regex("""phantom-backup(?:[- (].*)?\.(zip|json)""", RegexOption.IGNORE_CASE)
 
-    internal data class Preview(val source: String, val snapshot: PhantomBackup.Snapshot, val skipped: Boolean = false)
+    internal data class Preview(val source: String, val snapshot: PhantomBackup.Snapshot,
+        val skipped: Boolean = false, val hasOlder: Boolean = false)
     internal data class Candidate(val source: String, val modified: Long, val open: () -> InputStream?)
 
     @Suppress("DEPRECATION")
@@ -145,9 +146,14 @@ object TvBackupFiles {
     }
 
     /** A broken, inaccessible or settings-only export must not hide a usable older backup. */
-    internal fun newest(candidates: List<Candidate>, password: CharArray? = null): Preview {
+    internal fun newest(candidates: List<Candidate>, password: CharArray? = null, after: String? = null): Preview {
         var empty: Preview? = null
-        for ((index, item) in candidates.sortedByDescending { it.modified }.withIndex()) {
+        val files = candidates.sortedByDescending { it.modified }.distinctBy { it.source }
+        val start = if (after == null) 0 else files.indexOfFirst { it.source == after }.also {
+            require(it >= 0) { "Список архивов изменился" }
+        } + 1
+        for (index in start until files.size) {
+            val item = files[index]
             val snapshot = try {
                 item.open()?.use { PhantomBackup.read(it, password) } ?: continue
             } catch (cancel: CancellationException) {
@@ -158,7 +164,7 @@ object TvBackupFiles {
             } catch (_: Exception) {
                 continue
             }
-            val preview = Preview(item.source, snapshot, skipped = index > 0)
+            val preview = Preview(item.source, snapshot, skipped = index > start, hasOlder = index < files.lastIndex)
             // The supplied password is for this archive alone. Never try it against
             // other archives with different passwords, even for an empty export.
             if (snapshot.count > 0 || password != null) return preview
@@ -167,7 +173,7 @@ object TvBackupFiles {
         return empty ?: error("Доступных копий не найдено. Нажмите «Выбрать файл» и откройте ZIP в Загрузки/Phantom или на USB.")
     }
 
-    internal fun findNewest(context: Context, password: CharArray? = null): Preview {
+    internal fun findNewest(context: Context, password: CharArray? = null, after: String? = null): Preview {
         val candidates = mutableListOf<Candidate>()
         if (Build.VERSION.SDK_INT >= 29) {
             val resolver = context.contentResolver
@@ -204,7 +210,7 @@ object TvBackupFiles {
         }
         // Old app-private archives can be migrated before uninstall, but never written here.
         collect(File(context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: context.filesDir, DIR))
-        return newest(candidates, password)
+        return newest(candidates, password, after)
     }
 
     fun importNewest(context: Context): PhantomBackup.Snapshot = findNewest(context).snapshot

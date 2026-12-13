@@ -31,6 +31,7 @@ internal object VpnSettingsBridge {
         val keepActive: Boolean,
         val uiVisible: Boolean,
         val allowLan: Boolean = false,
+        val smoothAuto: Boolean = false,
     )
 
     private fun uri(context: Context) = Uri.parse("content://${context.packageName}.vpn-settings")
@@ -98,7 +99,7 @@ internal object VpnSettingsBridge {
         return Snapshot(dns, fragment, routingMode,
             b.getStringArrayList("applications").orEmpty().toSet(),
             b.getBoolean("keepActive", false), b.getBoolean("uiVisible", false),
-            b.getBoolean("allowLan", false))
+            b.getBoolean("allowLan", false), b.getBoolean("smoothAuto", false))
     }
 }
 
@@ -208,6 +209,7 @@ class VpnSettingsProvider : ContentProvider() {
             putBoolean("keepActive", prefs.getBoolean("keep_active", false))
             putBoolean("uiVisible", prefs.getBoolean("ui_visible", false))
             putBoolean("allowLan", prefs.getBoolean(LanRouting.PREF_KEY, false))
+            putBoolean("smoothAuto", prefs.getBoolean(xyz.wraithnet.phantom.data.LatencyProbe.SMOOTH_AUTO, false))
         }
     }
 

@@ -39,53 +39,61 @@ object LatencyProbe {
         context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
             .getInt("ping_timeout_seconds", 4).coerceIn(2, 12) * 1000
 
-    fun configure(context: Context, seconds: Int, autoTuic: Boolean? = null) {
+    internal const val SMOOTH_AUTO = "smooth_xhttp_auto"
+    fun smoothAutoEnabled(context: Context): Boolean =
+        context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
+            .getBoolean(SMOOTH_AUTO, false)
+
+    fun configure(context: Context, seconds: Int, autoTuic: Boolean? = null, smoothAuto: Boolean? = null) {
         require(seconds in 2..12)
         val preferences = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
-        val oldSeconds = preferences.getInt("ping_timeout_seconds", 4)
-        val oldAuto = preferences.getBoolean(AUTO_TUIC_PING, false)
-        val editor = preferences.edit().putInt("ping_timeout_seconds", seconds)
-        autoTuic?.let { editor.putBoolean(AUTO_TUIC_PING, it) }
-        if (!editor.commit()) {
-            preferences.edit().putInt("ping_timeout_seconds", oldSeconds).putBoolean(AUTO_TUIC_PING, oldAuto).commit()
-            error("Не удалось сохранить параметры пинга")
-        }
+        val changes = mutableMapOf<String, Any>("ping_timeout_seconds" to seconds)
+        autoTuic?.let { changes[AUTO_TUIC_PING] = it }
+        smoothAuto?.let { changes[SMOOTH_AUTO] = it }
+        DurablePreferences.write(preferences, changes, "Не удалось сохранить параметры пинга")
     }
 
     internal suspend fun measureServer(
         context: Context, server: ServerProfile, target: String = "https://www.gstatic.com/generate_204",
     ): ServerPing {
-        val hysteria = withContext(Dispatchers.Default) { hysteriaEntry(server) }
+        val hysteria = withContext(Dispatchers.Default) { hysteriaEntries(server) }
         val elapsed = when {
-            hysteria != null -> xraySlots.withPermit {
-                checkTraffic(context, hysteria, target, timeoutMs(context).coerceAtLeast(6_000))
+            hysteria.isNotEmpty() -> firstReply(hysteria) { member ->
+                xraySlots.withPermit {
+                    checkTraffic(context, member, target, timeoutMs(context).coerceAtLeast(6_000))
+                }
             }
             ProtocolSupport.usesNativeLatency(server.scheme) ->
                 checkTraffic(context, server, target, timeoutMs(context).coerceAtLeast(6_000))
             else -> measureTcp(context, server)
         }
-        return ServerPing(elapsed, hysteria != null)
+        return ServerPing(elapsed, hysteria.isNotEmpty())
     }
 
-    /** Test only the advertised primary entry, never its XHTTP fallback, observers or direct routes.
-     * The app's live TUN and normal connectivity checks still use the full provider configuration.
-     */
-    internal fun hysteriaEntry(server: ServerProfile): ServerProfile? {
+    /** Only the primary HY2 pool, without fallback transports or direct routes. */
+    internal fun hysteriaEntries(server: ServerProfile): List<ServerProfile> {
         if (!server.raw.trimStart().startsWith("{")) {
-            return server.takeIf { ProtocolSupport.isHysteria(it.scheme) }
+            return listOfNotNull(server.takeIf { ProtocolSupport.isHysteria(it.scheme) })
         }
         val root = JSONObject(server.raw)
-        val entry = XrayOutboundLabels.configuredEntry(root) ?: return null
-        if (!ProtocolSupport.isHysteria(entry.optString("protocol")) &&
-            !ProtocolSupport.isHysteria(entry.optJSONObject("streamSettings")?.optString("network").orEmpty())) return null
-        // Never bypass an upstream chain by silently removing a required dialer.
-        require(!entry.has("proxySettings") &&
-            entry.optJSONObject("streamSettings")?.optJSONObject("sockopt")?.optString("dialerProxy").isNullOrBlank())
-        val isolated = JSONObject().put("outbounds", JSONArray().put(entry))
-        root.optJSONObject("dns")?.optJSONObject("hosts")?.let {
-            isolated.put("dns", JSONObject().put("hosts", it))
-        }
-        return server.copy(raw = isolated.toString())
+        val entries = XrayOutboundLabels.configuredEntries(root)
+        fun isHy2(entry: JSONObject) = ProtocolSupport.isHysteria(entry.optString("protocol")) ||
+            ProtocolSupport.isHysteria(entry.optJSONObject("streamSettings")?.optString("network").orEmpty())
+        if (entries.isEmpty() || !isHy2(entries.first())) return emptyList()
+        // Bound native starts even for an untrusted, very large selector. Never
+        // detach a required upstream proxy or accept TCP as a QUIC measurement.
+        val members = entries.asSequence().filter(::isHy2).filter { entry ->
+            !entry.has("proxySettings") &&
+                entry.optJSONObject("streamSettings")?.optJSONObject("sockopt")?.optString("dialerProxy").isNullOrBlank()
+        }.take(4).map { entry ->
+            val isolated = JSONObject().put("outbounds", JSONArray().put(entry))
+            root.optJSONObject("dns")?.optJSONObject("hosts")?.let {
+                isolated.put("dns", JSONObject().put("hosts", it))
+            }
+            server.copy(raw = isolated.toString())
+        }.toList()
+        require(members.isNotEmpty())
+        return members
     }
 
     private suspend fun measureTcp(context: Context, server: ServerProfile): Long? {
@@ -93,9 +101,11 @@ object LatencyProbe {
             runCatching { TcpEndpoint.listEntries(server) }.getOrDefault(emptyList())
         }
         val timeout = timeoutMs(context)
-        suspend fun connect(peer: TcpEndpoint) = tcpSlots.withPermit { TcpPing.measure(context, peer, timeout) }
+        return firstReply(peers) { peer -> tcpSlots.withPermit { TcpPing.measure(context, peer, timeout) } }
+    }
+
+    private suspend fun <T> firstReply(peers: List<T>, connect: suspend (T) -> Long?): Long? {
         if (peers.size <= 1) return peers.firstOrNull()?.let { connect(it) }
-        // Race the provider's actual balancer members. Report the responding socket's RTT.
         return coroutineScope {
             val results = Channel<Long?>(Channel.UNLIMITED)
             val next = AtomicInteger()
