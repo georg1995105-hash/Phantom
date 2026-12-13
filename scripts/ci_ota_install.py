@@ -1304,6 +1304,16 @@ def run(args, receipt, ui, folder):
                     (ui.evidence / "update-network-log.txt").write_text(
                         adb("logcat", "-d", "-t", "400", "-s", "ConnectivityService", "NetworkMonitor", timeout=8))
                     raise
+            elif args.form_factor == "tv" and receipt["device"]["sdk"] == "28":
+                # Android TV 9's old Settings focus can remain on the back button.
+                # Exercise the normal cold-start update offer on the public network;
+                # no tapping by coordinates, staging APKs, or editing app data.
+                if ui.named(ui.tree(), "Обновление Phantom", {PACKAGE}) is None:
+                    assert installed() == (previous["version"], previous["version_code"])
+                    adb("shell", "am", "force-stop", PACKAGE)
+                    adb("shell", "am", "start", "-W", "-n", ACTIVITY)
+                    receipt["update_discovery"] = "cold online foreground launch"
+                    wait_for_update_offer(ui)
             elif ui.named(ui.tree(), "Обновление Phantom", {PACKAGE}) is None:
                 ui.tap_node(ui.scroll_to("Проверить обновление приложения"))
                 wait_for_update_offer(ui)
