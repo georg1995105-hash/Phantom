@@ -36,7 +36,8 @@ def report_crash(kind, error, traceback):
 sys.excepthook = report_crash
 
 
-def node(label, attempts=8, allow_legacy_update_prompt=False, *, forbidden=None):
+def node(label, attempts=8, allow_legacy_update_prompt=False, *, forbidden=None,
+         legacy_base=(BASELINE_CODE, BASELINE_NAME)):
     launcher_recovered = False
     legacy_prompt_dismissed = False
     root = None
@@ -66,8 +67,8 @@ def node(label, attempts=8, allow_legacy_update_prompt=False, *, forbidden=None)
             versions = [match for text in texts if
                         (match := re.fullmatch(r"Версия (\d{1,3})\.(\d{1,3})\.(\d{1,3})", text))]
             if (required <= texts and len(versions) == 1 and
-                    tuple(map(int, versions[0].groups())) > tuple(map(int, BASELINE_NAME.split(".")))):
-                assert installed_version() == (BASELINE_CODE, BASELINE_NAME), "Historical OTA prompt is only expected on the baseline"
+                    tuple(map(int, versions[0].groups())) > tuple(map(int, legacy_base[1].split(".")))):
+                assert installed_version() == legacy_base, "Historical OTA prompt is only expected on the baseline"
                 path = Path("upgrade-screens")
                 path.mkdir(exist_ok=True)
                 (path / "baseline-public-update-prompt.xml").write_text(ET.tostring(root, encoding="unicode"))
@@ -766,9 +767,14 @@ if os.environ.get("PHANTOM_ACTIVE_UPGRADE"):
     fixture = json.loads(Path("app/src/androidTest/assets/peers.json").read_text())["VLESS-XHTTP"]
     adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY,
                             "-a", "android.intent.action.VIEW", "-d", fixture + "#LiveUpgrade"]))
-    node("LiveUpgrade", attempts=25)
-    tap("Подключить VPN")
-    node("Подключено", attempts=30)
+    # The live 0.3.64 baseline can offer public 0.3.65 during the first UI tap.
+    # Handle only that authenticated historical package, before its replacement.
+    def live_base_node(label, attempts=10):
+        return node(label, attempts=attempts, allow_legacy_update_prompt=True, legacy_base=(91, "0.3.64"))
+    live_base_node("LiveUpgrade", attempts=25)
+    left, top, right, bottom = tile_bounds(live_base_node("Подключить VPN"))
+    adb("shell", "input", "tap", str((left + right) // 2), str((top + bottom) // 2))
+    live_base_node("Подключено", attempts=30)
     verify_tun_transfer()
     before = persisted_state()
     assert before["profile_sha256"] and before["since"] > 0
