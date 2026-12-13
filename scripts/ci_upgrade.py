@@ -102,6 +102,22 @@ def node(label, attempts=8, allow_legacy_update_prompt=False, *, forbidden=None)
     raise AssertionError(f"Missing UI element {label!r}, visible: {list(filter(None, visible))}")
 
 
+def measured_rows(root):
+    prefix = "Выбрать сервер "
+    nodes = [n for n in root.iter("node") if n.get("package") == PACKAGE]
+    rows = [(n.get("content-desc")[len(prefix):], tile_bounds(n)) for n in nodes
+            if n.get("content-desc", "").startswith(prefix)]
+    matched = set()
+    for item in nodes:
+        if not re.fullmatch(r"[1-9][0-9]* мс", item.get("text", "")):
+            continue
+        x, y, right, bottom = tile_bounds(item)
+        owners = [name for name, (l, t, r, b) in rows if l <= x and t <= y and right <= r and bottom <= b]
+        if len(owners) == 1:
+            matched.add(owners[0])
+    return matched
+
+
 def wait_compact_latencies(min_count=2, attempts=30, required=()):
     """Verify numerical RTTs without old TCP/QUIC/VPN source prefixes."""
     last = []
@@ -116,9 +132,11 @@ def wait_compact_latencies(min_count=2, attempts=30, required=()):
         assert not any(re.match(r"^(?:VPN|TCP|QUIC) · ", v) for v in last), (
             "Legacy transport labels leaked into server UI"
         )
-        measured = {item.get("content-desc", "") for item in root.iter("node")
-                    if any(child.get("text") in readings for child in item.iter("node"))}
-        if len(readings) >= min_count and all("Выбрать сервер " + name in measured for name in required):
+        # Compose exports the hit target and its contents as siblings.
+        # Require a positive reading inside every named, non-overlapping hit target.
+        measured = measured_rows(root)
+        if len(measured) >= min_count and set(required) <= measured:
+            print("Measured fixture rows:", sorted(measured), flush=True)
             return readings
         time.sleep(0.5)
     raise AssertionError(f"Expected {min_count} measured server pings, found {last[:40]}")
@@ -754,9 +772,21 @@ if os.environ.get("PHANTOM_ACTIVE_UPGRADE"):
     verify_tun_transfer()
     before = persisted_state()
     assert before["profile_sha256"] and before["since"] > 0
+    def update_diagnostics(stage):
+        prefs = ET.fromstring(adb("shell", "su", "0", "cat",
+            f"/data/user/0/{PACKAGE}/shared_prefs/phantom_preferences.xml"))
+        flags = {n.get("name"): n.get("value") for n in prefs if n.get("name") in
+                 {"vpn_requested", "vpn_running", "vpn_session_boot", "vpn_connected_since_elapsed"}}
+        snap = persisted_state()
+        print("Update snapshot", stage, flags, snap["status"], "same profile",
+              snap["profile_sha256"] == before["profile_sha256"], "tunnels", tunnels(),
+              "appop", adb("shell", "appops", "get", PACKAGE, "ACTIVATE_VPN").strip(),
+              "processes", processes(), flush=True)
+    update_diagnostics("before")
     adb("shell", "input", "keyevent", "KEYCODE_HOME")
     measured_full_install(new, "-r")
     verify_native(new, PACKAGE)
+    update_diagnostics("after")
     deadline = time.monotonic() + 65
     while time.monotonic() < deadline:
         after = persisted_state()
@@ -765,6 +795,14 @@ if os.environ.get("PHANTOM_ACTIVE_UPGRADE"):
             break
         time.sleep(1)
     else:
+        update_diagnostics("timeout")
+        for entry in adb("logcat", "-d", "-b", "system", "-s", "ActivityManager", "Vpn",
+                         "VpnManagerService", "BroadcastQueue", "ActivityTaskManager").splitlines():
+            if PACKAGE in entry and not any(k in entry for k in ("://", "dat=", "extras")):
+                print(entry[:450], flush=True)
+        for entry in adb("shell", "dumpsys", "activity", "broadcasts").splitlines():
+            if "PhantomBootReceiver" in entry or "MY_PACKAGE_REPLACED" in entry:
+                print(entry[:220], flush=True)
         raise AssertionError("Previous active profile did not resume after package replacement")
     verify_tun_transfer()
     print("Real XHTTP egress resumed without opening the updated app", flush=True)
@@ -925,7 +963,7 @@ def entry_counts():
 
 
 visible_after_scroll("XhttpProbe")
-wait_compact_latencies(min_count=4, attempts=50, required=("QuicProbe",))
+wait_compact_latencies(min_count=4, attempts=50, required=("QuicProbe", "BareTcp", "Sweden-AnyTLS", "XhttpProbe"))
 before, payloads = entry_counts()
 subprocess.run(["adb", "shell", "-T", "toybox", "nc", "-w", "2", "-W", "2", "10.0.2.2", "34304"],
                input=b"via-tun", capture_output=True, timeout=8)
@@ -935,7 +973,7 @@ visible_after_scroll("Проверить пинг Germany-TUIC-v5", max_swipes=1
 tap("Проверить пинг Germany-TUIC-v5")
 # Three TCP peers plus HY2 are measured automatically. The fifth
 # reading requires the explicitly requested TUIC HTTPS probe.
-wait_compact_latencies(min_count=5, attempts=65, required=("QuicProbe", "Germany-TUIC-v5"))
+wait_compact_latencies(min_count=5, attempts=65, required=("QuicProbe", "BareTcp", "Sweden-AnyTLS", "XhttpProbe", "Germany-TUIC-v5"))
 print("Native TUIC ping and original TCP server pings are both visible", flush=True)
 for _ in range(30):
     count, sent = entry_counts()
