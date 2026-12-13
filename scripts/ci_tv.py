@@ -629,8 +629,10 @@ if not page_size_16k:
     wait_label("Журнал VPN")
     key("BACK")
     assert is_focused("Журнал VPN"), "Diagnostics BACK lost focus"
+    # Restoring focus to the last row scrolls the top button out of view.
+    remote_to("К настройкам")
     wait_label("К настройкам")
-    tap("К настройкам")
+    key("DPAD_CENTER")
     wait_label("Резервная копия")
     remote_to("Резервная копия")
     key("DPAD_CENTER")
