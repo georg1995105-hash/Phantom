@@ -28,6 +28,11 @@ on:
         required: false
         default: false
         type: boolean
+      standalone_beta:
+        description: 'Owner only. Install Phantom Beta alongside Phantom. Requires private_candidate and cannot be promoted.'
+        required: false
+        default: false
+        type: boolean
       private_base_run:
         description: 'Optional successful private Quick run to upgrade from. Empty uses the latest stable APK.'
         required: false
@@ -70,7 +75,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: phantom-official-release-build
+  group: ${{ inputs.standalone_beta && inputs.private_candidate && !inputs.publish_release && 'phantom-private-beta-build' || 'phantom-official-release-build' }}
   cancel-in-progress: false
 
 jobs:
@@ -88,7 +93,7 @@ jobs:
         if: inputs.source_sha != '' && inputs.source_sha != github.sha && !inputs.private_candidate
         run: exit 1
       - name: Require an explicit private build without publication
-        if: inputs.private_candidate || inputs.promote_private
+        if: inputs.private_candidate || inputs.promote_private || inputs.standalone_beta
         env:
           ALLOWED: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && inputs.private_candidate && !inputs.promote_private && !inputs.publish_release && inputs.release_channel == 'stable' && inputs.source_sha != '' && inputs.candidate_apk_sha256 == '' }}
         run: test "$ALLOWED" = true
@@ -173,10 +178,14 @@ jobs:
           PYTEST
       - name: Build and test single universal APK
         shell: bash
+        env:
+          STANDALONE_BETA: ${{ inputs.standalone_beta && 'true' || 'false' }}
         run: |
           set -euo pipefail
           chmod +x gradlew
-          ./gradlew --no-daemon --max-workers=1 --stacktrace \
+          options=()
+          if [[ "$STANDALONE_BETA" == true ]]; then options+=(-PstandaloneBeta=true); fi
+          ./gradlew "${options[@]}" --no-daemon --max-workers=1 --stacktrace \
             :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin :app:lintRelease :app:assembleRelease
           test -s app/build/outputs/apk/release/app-release-unsigned.apk
           python3 - <<'PYTEST'
@@ -212,6 +221,8 @@ jobs:
     name: Sign APK with official Phantom key
     needs: build
     runs-on: ubuntu-24.04
+    env:
+      EXPECTED_PACKAGE: ${{ inputs.standalone_beta && 'xyz.wraithnet.phantom.beta' || 'xyz.wraithnet.phantom' }}
     steps:
       - name: Prepare trusted decryption helper
         if: inputs.private_candidate
@@ -255,7 +266,8 @@ jobs:
           aapt="$ANDROID_HOME/build-tools/35.0.0/aapt"
           zipalign="$ANDROID_HOME/build-tools/35.0.0/zipalign"
           apksigner="$ANDROID_HOME/build-tools/35.0.0/apksigner"
-          "$aapt" dump badging "$apk" | grep -F "package: name='xyz.wraithnet.phantom'"
+          badging=$("$aapt" dump badging "$apk")
+          [[ "$badging" == "package: name='$EXPECTED_PACKAGE' "* ]]
           printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/phantom-keystore.jks"
           mkdir -p signed
           "$zipalign" -P 16 4 "$apk" "$RUNNER_TEMP/aligned.apk"
@@ -267,7 +279,11 @@ jobs:
           "$apksigner" verify --print-certs signed/Phantom.apk | grep -Fx \
             'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
           "$zipalign" -c -P 16 4 signed/Phantom.apk
-          "$aapt" dump badging signed/Phantom.apk | grep -F "package: name='xyz.wraithnet.phantom'"
+          badging=$("$aapt" dump badging signed/Phantom.apk)
+          [[ "$badging" == "package: name='$EXPECTED_PACKAGE' "* ]]
+          if [[ "$EXPECTED_PACKAGE" == xyz.wraithnet.phantom.beta ]]; then
+            grep -E "^application-label:'Phantom Beta'$|^application: label='Phantom Beta'([[:space:]]|$)" <<< "$badging"
+          fi
           sha256sum signed/Phantom.apk
           # Bind the signed binary to its reviewed source commit for releases.
           [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
@@ -281,8 +297,9 @@ jobs:
         run: |
           set -euo pipefail
           apk=signed/Phantom.apk
-          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk" |
-            grep -E "^package: name='xyz\.wraithnet\.phantom' versionCode='[0-9]+' versionName='[0-9]+\.[0-9]+\.[0-9]+'"
+          badging=$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk")
+          [[ "$badging" == "package: name='$EXPECTED_PACKAGE' "* ]]
+          grep -E "^package: name='[^']+' versionCode='[0-9]+' versionName='[0-9]+\.[0-9]+\.[0-9]+'" <<< "$badging"
           /usr/bin/python3 -I "$RUNNER_TEMP/private_apk.py" encrypt signed "$SOURCE_SHA" "$apk" "$apk.enc"
           test -s "$apk.enc"
       - name: Upload official-signature APK for manual testing
@@ -306,6 +323,7 @@ jobs:
       contents: read
       actions: read
     env:
+      STANDALONE_BETA: ${{ inputs.standalone_beta && 'true' || 'false' }}
       PROOF_AVD_NAME: phantom-private-upgrade
       PROOF_API_LEVEL: '37.0'
     steps:
@@ -414,7 +432,10 @@ jobs:
           for apk in signed/Phantom.apk previous.apk; do
             "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk" |
               grep -Fx 'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
-            "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk" | grep -F "package: name='xyz.wraithnet.phantom'"
+            expected=xyz.wraithnet.phantom
+            if [[ "$apk" == signed/Phantom.apk && "$STANDALONE_BETA" == true ]]; then expected+=.beta; fi
+            badging=$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk")
+            [[ "$badging" == "package: name='$expected' "* ]]
             sha256sum "$apk"
           done
           test -c /dev/kvm
@@ -471,9 +492,9 @@ jobs:
       actions: read
     steps:
       - name: Require explicit owner approval for private promotion
-        if: inputs.private_candidate || inputs.promote_private
+        if: inputs.private_candidate || inputs.promote_private || inputs.standalone_beta
         env:
-          ALLOWED: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && inputs.promote_private && !inputs.private_candidate && inputs.publish_release && inputs.release_channel == 'stable' && inputs.source_sha != '' }}
+          ALLOWED: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && inputs.promote_private && !inputs.private_candidate && !inputs.standalone_beta && inputs.publish_release && inputs.release_channel == 'stable' && inputs.source_sha != '' }}
         run: test "$ALLOWED" = true
       - name: Validate original signing run
         env:
@@ -537,7 +558,8 @@ jobs:
           version=$(awk -F '"' '/^[[:space:]]*versionName =/ {print $2; exit}' "$RUNNER_TEMP/candidate-gradle.kts")
           code=$(awk '/^[[:space:]]*versionCode =/ {print $3; exit}' "$RUNNER_TEMP/candidate-gradle.kts")
           badging=$("$tools/aapt" dump badging signed/Phantom.apk)
-          grep -F "package: name='xyz.wraithnet.phantom' versionCode='$code' versionName='$version'" <<< "$badging"
+          # Never publish a separate Phantom Beta binary, even with its correct key and hash.
+          [[ "$badging" == "package: name='xyz.wraithnet.phantom' versionCode='$code' versionName='$version'"* ]]
           for abi in arm64-v8a armeabi-v7a x86 x86_64; do
             for lib in libgojni.so libbox.so; do unzip -Z1 signed/Phantom.apk "lib/$abi/$lib" >/dev/null; done
           done
@@ -561,7 +583,7 @@ jobs:
   delta:
     name: Create verified differential APK assets
     needs: [sign, reuse]
-    if: ${{ !cancelled() && !inputs.private_candidate && inputs.publish_release == true && github.ref == 'refs/heads/main' && (needs.sign.result == 'success' || needs.reuse.result == 'success') }}
+    if: ${{ !cancelled() && !inputs.private_candidate && !inputs.standalone_beta && inputs.publish_release == true && github.ref == 'refs/heads/main' && (needs.sign.result == 'success' || needs.reuse.result == 'success') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -672,7 +694,7 @@ jobs:
   publish:
     name: Publish one official stable APK and OTA
     needs: [sign, reuse, delta]
-    if: ${{ !cancelled() && !inputs.private_candidate && inputs.publish_release == true && github.ref == 'refs/heads/main' && needs.delta.result == 'success' && (needs.sign.result == 'success' || needs.reuse.result == 'success') }}
+    if: ${{ !cancelled() && !inputs.private_candidate && !inputs.standalone_beta && inputs.publish_release == true && github.ref == 'refs/heads/main' && needs.delta.result == 'success' && (needs.sign.result == 'success' || needs.reuse.result == 'success') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
