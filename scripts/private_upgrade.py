@@ -114,6 +114,7 @@ peers = Path("peers.json")
 if not peers.is_file():
     peers = Path("app/src/androidTest/assets/peers.json")
 fixture = json.loads(peers.read_text())["VLESS-XHTTP"]
+beta_upgrade = STANDALONE and Path("previous-beta.apk").is_file()
 install("previous.apk", "-g")
 old, previous = installed(MAIN)
 if STANDALONE:
@@ -122,7 +123,7 @@ if STANDALONE:
         "-d", "vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443#StableOnly")
     ui("StableOnly", package=MAIN)
     adb("shell", "input", "keyevent", "KEYCODE_HOME")
-    install("signed/Phantom.apk", "-g")
+    install("previous-beta.apk" if beta_upgrade else "signed/Phantom.apk", "-g")
     packages = adb("shell", "pm", "list", "packages", "-U", MAIN)
     uids = dict(re.findall(r"(?m)^package:(\S+) uid:(\d+)", packages))
     assert uids[MAIN] != uids[PKG], "The two packages must not share an Android UID"
@@ -146,7 +147,10 @@ code, version = installed()
 gradle = Path("selected.gradle").read_text()
 assert code == int(re.search(r"versionCode = (\d+)", gradle)[1])
 assert version == re.search(r'versionName = "([^"]+)"', gradle)[1]
-if STANDALONE:
+if beta_upgrade:
+    assert code > baseline[0]
+    print("Active Phantom Beta upgrade", baseline, "to", version, code, flush=True)
+elif STANDALONE:
     assert baseline == (code, version)
     print("Active same-version replacement of Phantom Beta", version, code, flush=True)
 else:

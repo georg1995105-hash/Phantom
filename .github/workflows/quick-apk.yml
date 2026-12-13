@@ -33,6 +33,11 @@ on:
         required: false
         default: false
         type: boolean
+      beta_base_run:
+        description: 'Optional previous standalone Beta for an actual Beta upgrade alongside the ordinary APK'
+        required: false
+        default: ''
+        type: string
       private_base_run:
         description: 'Optional successful private Quick run to upgrade from. Empty uses the latest stable APK.'
         required: false
@@ -351,8 +356,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_RUN: ${{ inputs.private_base_run }}
+          BETA_BASE: ${{ inputs.beta_base_run }}
         run: |
           set -euo pipefail
+          if [[ -n "$BETA_BASE" ]]; then
+            [[ "$STANDALONE_BETA" == true && "$BETA_BASE" =~ ^[1-9][0-9]{0,18}$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BETA_BASE" | jq -e '
+              .path == ".github/workflows/quick-apk.yml" and .event == "workflow_dispatch" and
+              .head_branch == "main" and .status == "completed" and .conclusion == "success"' >/dev/null
+          fi
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -s scripts/private_upgrade.py
           gh api "repos/$GITHUB_REPOSITORY/contents/app/build.gradle.kts?ref=$(cat signed/source-commit.txt)" --jq .content | base64 -d >selected.gradle
@@ -386,6 +398,24 @@ jobs:
             test "$base_sha" = 0becc83ea24ef10135877ef5b340575213051871
             echo '4109e824c03347ccca50bd569a6725b12bcdafceae2af55dbdd22fe5c15417ba  previous.apk' | sha256sum -c -
           fi
+      - name: Download encrypted previous standalone Beta
+        if: inputs.beta_base_run != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.beta_base_run }}
+          github-token: ${{ github.token }}
+          name: phantom-quick-official-signed
+          path: beta-base
+      - name: Authenticate previous standalone Beta
+        if: inputs.beta_base_run != ''
+        env:
+          PHANTOM_OTA_PRIVATE_KEY: ${{ secrets.PHANTOM_OTA_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          base_sha=$(cat beta-base/source-commit.txt)
+          [[ "$base_sha" =~ ^[a-f0-9]{40}$ ]]
+          /usr/bin/python3 -I "$RUNNER_TEMP/private_apk.py" decrypt signed "$base_sha" beta-base/Phantom.apk.enc previous-beta.apk
       - name: Verify current stable baseline
         if: inputs.private_base_run == ''
         env: *read_api
@@ -429,11 +459,13 @@ jobs:
         run: |
           set -euo pipefail
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;35.0.0"
-          for apk in signed/Phantom.apk previous.apk; do
+          packages=(signed/Phantom.apk previous.apk)
+          if [[ -f previous-beta.apk ]]; then packages+=(previous-beta.apk); fi
+          for apk in "${packages[@]}"; do
             "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk" |
               grep -Fx 'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
             expected=xyz.wraithnet.phantom
-            if [[ "$apk" == signed/Phantom.apk && "$STANDALONE_BETA" == true ]]; then expected+=.beta; fi
+            if [[ "$apk" != previous.apk && "$STANDALONE_BETA" == true ]]; then expected+=.beta; fi
             badging=$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk")
             [[ "$badging" == "package: name='$expected' "* ]]
             sha256sum "$apk"
