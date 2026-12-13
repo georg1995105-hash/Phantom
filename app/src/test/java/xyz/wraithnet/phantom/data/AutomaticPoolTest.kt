@@ -38,13 +38,20 @@ class AutomaticPoolTest {
     private val exactPool = pool.replace("""["x"]""", """["x1","x2","x3","x4"]""")
 
     @Test fun reserveRequiresTheExactCommittedOwnerAndOneDistinctAutomaticProfile() {
-        val active = ServerProfile("a", "Manual", "xray", raw = pool.replace("Автовыбор", "Manual"))
-        val auto = ServerProfile("b", "Automatic", "xray", raw = exactPool)
+        val routed = exactPool.replace(""""balancers":[{""",
+            """"rules":[{"type":"field","network":"tcp,udp","balancerTag":"auto"}],"balancers":[{"tag":"auto",""")
+        val active = ServerProfile("a", "Manual", "xray", raw = routed.replace("Автовыбор", "Manual"))
+        val auto = ServerProfile("b", "Automatic", "xray", raw = routed)
         val owner = Subscription("sub", "Example", "source", listOf(active, auto))
         fun backup(item: Subscription = owner, others: List<Subscription> = emptyList(),
                    raw: String = active.raw, key: String? = VpnResumeProfile.key(owner, active)) =
             VpnResumeProfile.stallBackup(listOf(item) + others, raw, owner.id, key)
         assertEquals(auto, backup())
+        val direct = routed.replace(""""rules":[""", """"rules":[{"type":"field","network":"tcp,udp","outboundTag":"direct"},""")
+        for (invalid in listOf(exactPool, direct, routed.replace("tcp,udp", "udp"),
+            routed.replace(""""balancerTag":"auto"""", """"balancerTag":"foreign""""))) {
+            assertNull(backup(owner.copy(servers = listOf(active, auto.copy(raw = invalid)))))
+        }
         assertNull(backup(key = null))
         assertNull(backup(owner.copy(source = "changed")))
         assertNull(backup(owner.copy(servers = listOf(auto))))
