@@ -9,7 +9,11 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
-internal class BackupPasswordRequired(val retry: Boolean = false) :
+internal class BackupPasswordRequired(
+    val retry: Boolean = false,
+    val candidate: TvBackupFiles.Candidate? = null,
+    val hasOlder: Boolean = false,
+) :
     IllegalArgumentException(if (retry) "Неверный пароль или копия повреждена" else "Введите пароль резервной копии")
 
 /**

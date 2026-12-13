@@ -68,19 +68,27 @@ private class BackupActions(private val context: Context, private val scope: Cor
         }
     }
 
-    fun open(uri: Uri? = null, password: CharArray? = null, after: String? = null) {
+    fun open(uri: Uri? = null, password: CharArray? = null, after: String? = null,
+        selected: TvBackupFiles.Candidate? = null, hasOlder: Boolean = false) {
         busy = true
         feedback = null
         scope.launch {
             try {
                 preview = withContext(Dispatchers.IO) {
-                    if (uri == null) TvBackupFiles.findNewest(context, password, after)
-                    else TvBackupFiles.importDocument(context, uri, password)
+                    when {
+                        uri != null -> TvBackupFiles.importDocument(context, uri, password)
+                        selected != null -> TvBackupFiles.newest(listOf(selected), password).copy(hasOlder = hasOlder)
+                        else -> TvBackupFiles.findNewest(context, after = after)
+                    }
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (required: BackupPasswordRequired) {
-                prompt = BackupPrompt(create = false, retry = required.retry) { open(uri, it, after) }
+                val candidate = selected ?: required.candidate
+                val older = hasOlder || required.hasOlder
+                prompt = BackupPrompt(create = false, retry = required.retry, source = candidate?.source,
+                    earlier = if (older && candidate != null) ({ open(after = candidate.source) }) else null
+                ) { open(uri, it, selected = candidate, hasOlder = older) }
             } catch (_: Exception) {
                 feedback = if (uri == null) "Копия недоступна. Нажмите «Выбрать файл» и откройте ZIP в Загрузки/Phantom или на USB."
                     else "Архив повреждён или недоступен. Выберите другой ZIP или прежнюю копию JSON."

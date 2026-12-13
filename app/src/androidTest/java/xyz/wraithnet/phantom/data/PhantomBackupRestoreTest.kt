@@ -48,6 +48,8 @@ class PhantomBackupRestoreTest {
                 .putBoolean("subscription_server_expanded_v1:backup-a", false)
                 .putBoolean("auto_tuic_ping", true).putInt("ping_timeout_seconds", 9)
                 .putString("theme", "FOREST").putBoolean("auto_apk_updates", false).commit())
+            LatencyProbe.configure(context, 9, autoTuic = true, smoothAuto = true)
+            assertTrue(xyz.wraithnet.phantom.service.VpnSettingsBridge.read(context).smoothAuto)
             val archive = PhantomBackup.parse(PhantomBackup.capture(context))
             assertEquals(2, archive.serverCount)
             assertTrue(data.edit().clear().commit())
@@ -60,6 +62,7 @@ class PhantomBackupRestoreTest {
             assertEquals(setOf(favorite), prefs.getStringSet("favorite_servers", emptySet()))
             assertFalse(prefs.getBoolean("subscription_server_expanded_v1:backup-a", true))
             assertTrue(prefs.getBoolean("auto_tuic_ping", false))
+            assertTrue(xyz.wraithnet.phantom.service.VpnSettingsBridge.read(context).smoothAuto)
             assertEquals(9, prefs.getInt("ping_timeout_seconds", 0))
             assertFalse(prefs.getBoolean("auto_apk_updates", true))
         } finally {

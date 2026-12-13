@@ -155,13 +155,16 @@ object TvBackupFiles {
         for (index in start until files.size) {
             val item = files[index]
             val snapshot = try {
-                item.open()?.use { PhantomBackup.read(it, password) } ?: continue
+                val input = item.open()
+                if (input == null && password == null) continue
+                requireNotNull(input).use { PhantomBackup.read(it, password) }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (required: BackupPasswordRequired) {
                 // A password failure must never silently select an older archive.
-                throw required
-            } catch (_: Exception) {
+                throw BackupPasswordRequired(required.retry, item, index < files.lastIndex)
+            } catch (failure: Exception) {
+                if (password != null) throw failure
                 continue
             }
             val preview = Preview(item.source, snapshot, skipped = index > start, hasOlder = index < files.lastIndex)
@@ -201,7 +204,9 @@ object TvBackupFiles {
         fun collect(directory: File) {
             val files = try { directory.listFiles() } catch (_: SecurityException) { null }
             files?.filter { pattern.matches(it.name) && it.isFile && !Files.isSymbolicLink(it.toPath()) }?.forEach { file ->
-                candidates += Candidate(file.absolutePath, file.lastModified()) { file.inputStream() }
+                val source = if (directory == publicDirectory()) path("Download/$DIR", file.name)
+                    else file.absolutePath
+                candidates += Candidate(source, file.lastModified()) { file.inputStream() }
             }
         }
         if (Build.VERSION.SDK_INT >= 29 ||

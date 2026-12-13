@@ -23,6 +23,8 @@ import xyz.wraithnet.phantom.ui.home.tvFocusRing
 internal class BackupPrompt(
     val create: Boolean,
     val retry: Boolean = false,
+    val source: String? = null,
+    val earlier: (() -> Unit)? = null,
     val submit: (CharArray) -> Unit,
 )
 
@@ -49,6 +51,7 @@ internal fun BackupPasswordDialog(prompt: BackupPrompt, dismiss: () -> Unit) {
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 if (prompt.create) Text("От 10 символов. Сохраните пароль отдельно. Без него восстановление невозможно.")
+                prompt.source?.let { Text(it) }
                 if (prompt.retry) Text("Неверный пароль или копия повреждена")
                 @Composable
                 fun field(value: String, onChange: (String) -> Unit, label: String, focus: FocusRequester, next: Boolean) {
@@ -65,6 +68,11 @@ internal fun BackupPasswordDialog(prompt: BackupPrompt, dismiss: () -> Unit) {
                 field(password, { password = it }, "Пароль", start, prompt.create)
                 if (prompt.create) field(confirmation, { confirmation = it }, "Повторите пароль", repeat, false)
                 if (confirmation.isNotEmpty() && password != confirmation) Text("Пароли не совпадают")
+                prompt.earlier?.let { earlier ->
+                    TextButton(onClick = { dismiss(); earlier() }, modifier = Modifier.tvFocusRing()) {
+                        Text("Более ранняя копия")
+                    }
+                }
                 LaunchedEffect(prompt) { start.requestFocus() }
             }
         },

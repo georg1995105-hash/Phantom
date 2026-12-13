@@ -44,7 +44,15 @@ class BackupProtectionTest {
                 """{"format":"phantom-backup","version":1,"settings":{},"subscriptions":[]}""".byteInputStream()
             },
         )
-        assertFalse(assertThrows(BackupPasswordRequired::class.java) { TvBackupFiles.newest(candidates) }.retry)
+        val prompt = assertThrows(BackupPasswordRequired::class.java) { TvBackupFiles.newest(candidates) }
+        assertFalse(prompt.retry)
+        assertTrue(prompt.hasOlder)
+        assertEquals(candidates.first(), prompt.candidate)
+        val broken = TvBackupFiles.Candidate("truncated.zip", 3) { zip.copyOf(48).inputStream() }
+        var triedAnother = false
+        val untouched = TvBackupFiles.Candidate("other.zip", 1) { triedAnother = true; zip.inputStream() }
+        assertThrows(Exception::class.java) { TvBackupFiles.newest(listOf(broken, untouched), password) }
+        assertFalse(triedAnother)
         assertTrue(assertThrows(BackupPasswordRequired::class.java) {
             TvBackupFiles.newest(candidates, "wrong passphrase".toCharArray())
         }.retry)
