@@ -110,7 +110,7 @@ fun PingSettingsScreen(onBack: () -> Unit) {
             ) {
                 Column(Modifier.weight(1f)) {
                     Text("Автовыбор XHTTP по трём замерам", fontWeight = FontWeight.SemiBold)
-                    Text("Учитывает разброс задержки. Смена сервера при сбое может занять больше времени. Работает в профиле автовыбора с четырьмя входами со следующего подключения.",
+                    Text("Для профиля с четырьмя входами. Учитывает разброс задержки и при переподключении в той же сети — скорость недавних загрузок. Переключение может занять больше времени.",
                         fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Switch(checked = smoothAuto, onCheckedChange = null)

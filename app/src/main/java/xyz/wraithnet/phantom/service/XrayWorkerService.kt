@@ -34,6 +34,8 @@ class XrayWorkerService : Service() {
     // This disposable worker owns one session. Accumulate BEFORE Binder delivery:
     // a late/lost reply must not lose a delta already drained from Xray.
     private var trafficTotal = TrafficBytes()
+    private var autoTags = emptySet<String>()
+    private var lastStatsAt: Long? = null
     private var tun: ParcelFileDescriptor? = null
     private val orphan = Runnable {
         if (!bound && !destroyed) retire()
@@ -92,6 +94,7 @@ class XrayWorkerService : Service() {
                         return
                     }
                     owner = session
+                    autoTags = message.data.getStringArray(AUTO_TAGS)?.toSet().orEmpty()
                     tun = tunnel
                     reply(recipient, STARTING)
                     val testDelay = if (BuildConfig.DEBUG) message.data.getLong(TEST_DELAY).coerceIn(0, 60_000) else 0L
@@ -142,13 +145,27 @@ class XrayWorkerService : Service() {
                     } else if (!submit {
                         try {
                             val report = runCatching { core?.queryAllOutboundTrafficStats() }.getOrNull()
-                            val bytes = report?.let(TrafficRates::bytesFromReport)?.let { delta ->
-                                (trafficTotal + delta).also { trafficTotal = it }
+                            val delta = report?.let(TrafficRates::bytesFromReport)
+                            val now = SystemClock.elapsedRealtime()
+                            val previous = lastStatsAt
+                            lastStatsAt = if (delta == null) null else now
+                            val rate = if (previous != null && report != null && delta != null)
+                                AutomaticRates.measure(report, autoTags, delta.download, now - previous) else null
+                            val bytes = delta?.let {
+                                (trafficTotal + it).also { trafficTotal = it }
                             }
                             reply(recipient, STATS_RESULT, Bundle().apply {
+                                if (rate != null) {
+                                    putString(RATE_TAG, rate.tag)
+                                    putLong(RATE_BYTES, rate.bytesPerSecond)
+                                }
                                 putLong(DOWNLOAD, bytes?.download ?: -1L)
                                 putLong(UPLOAD, bytes?.upload ?: -1L)
-                                if (bytes != null && report != null) putString(TRANSPORT, transports.stableLabel(report))
+                                if (bytes != null && report != null) {
+                                    putString(TRANSPORT, transports.stableLabel(report))
+                                    if (delta != null && delta.download == 0L && delta.upload > 0L)
+                                        putBoolean(XHTTP_TX, transports.onlyXhttpUpload(report))
+                                }
                             })
                         } finally { statsInFlight.set(false) }
                     }) {
@@ -200,5 +217,9 @@ class XrayWorkerService : Service() {
         const val DOWNLOAD = "download"
         const val UPLOAD = "upload"
         const val TRANSPORT = "transport"
+        const val XHTTP_TX = "xhttpTx"
+        const val AUTO_TAGS = "autoTags"
+        const val RATE_TAG = "rateTag"
+        const val RATE_BYTES = "rateBytes"
     }
 }

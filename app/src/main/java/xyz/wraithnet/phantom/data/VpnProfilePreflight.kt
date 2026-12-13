@@ -13,6 +13,7 @@ internal object VpnProfilePreflight {
         // fragmentation a second time after the healthy tunnel is stopped.
         val xrayConfig: String?,
         val systemDns: List<String>,
+        val autoTags: Set<String> = emptySet(),
     )
 
     private const val VALIDATION_PORT = 10800
@@ -22,6 +23,7 @@ internal object VpnProfilePreflight {
         dns: VpnDnsSettings,
         fragmentation: FragmentationOptions,
         smoothAuto: Boolean = false,
+        autoRates: Map<String, Long> = emptyMap(),
     ): Prepared {
         val value = raw.trim()
         require(value.isNotEmpty()) { "Профиль сервера пуст" }
@@ -30,13 +32,14 @@ internal object VpnProfilePreflight {
             else value.substringBefore(':').lowercase()
         val profile = ServerProfile("preflight", "preflight", scheme, raw = raw)
         val usesSingBox = SingBoxBridgeConfig.requiresSingBox(profile)
+        var autoTags = emptySet<String>()
         val base = if (usesSingBox) {
             // Check credentials, UDP/TLS options and scheme without starting
             // a native worker or resolving a remote server address.
             SingBoxBridgeConfig.fromShareLink(raw, VALIDATION_PORT, bridgePassword = "preflight-only")
             XrayConfigBuilder.buildEncryptedBridge(VALIDATION_PORT, "preflight-only")
         } else if (smoothAuto && scheme == "xray") {
-            XrayConfigBuilder.buildJson(value, smoothAuto = true)
+            XrayConfigBuilder.buildJson(value, smoothAuto = true, autoRates = autoRates) { autoTags = it }
         } else {
             XrayConfigBuilder.build(profile)
         }
@@ -48,6 +51,6 @@ internal object VpnProfilePreflight {
         XrayConfigBuilder.withProxyEgressCheck(
             XrayConfigBuilder.withConnectivityCheck(withDns, 18123, "preflight"), 18124, "preflight")
         return Prepared(scheme, usesSingBox, if (usesSingBox) null else withDns,
-            if (providerDns == null) dns.addresses() else listOf(XrayConfigBuilder.TUN_RESOLVER))
+            if (providerDns == null) dns.addresses() else listOf(XrayConfigBuilder.TUN_RESOLVER), autoTags)
     }
 }

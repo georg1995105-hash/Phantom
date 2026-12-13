@@ -43,7 +43,8 @@ internal class XrayBridge(private val context: Context, private val onUnexpected
 
     private fun current() { check(!cancelled && !stopping) { "Запуск Xray отменён" } }
 
-    fun start(config: String, tun: ParcelFileDescriptor, testDelayMs: Long = 0) {
+    fun start(config: String, tun: ParcelFileDescriptor, testDelayMs: Long = 0,
+              autoTags: Set<String> = emptySet()) {
         check(Looper.myLooper() != Looper.getMainLooper())
         check(connection == null)
         val connected = CountDownLatch(1)
@@ -105,6 +106,8 @@ internal class XrayBridge(private val context: Context, private val onUnexpected
                         data.putParcelable(XrayWorkerService.CONFIG, source)
                         data.putParcelable(XrayWorkerService.TUN, duplicate)
                         data.putLong(XrayWorkerService.TEST_DELAY, testDelayMs)
+                        if (autoTags.isNotEmpty())
+                            data.putStringArray(XrayWorkerService.AUTO_TAGS, autoTags.toTypedArray())
                         replyTo = response
                     })
                 }
@@ -118,7 +121,10 @@ internal class XrayBridge(private val context: Context, private val onUnexpected
         } finally { waiting = emptyList() }
     }
 
-    data class TrafficSample(val bytes: TrafficBytes, val transport: String?)
+    data class TrafficSample(
+        val bytes: TrafficBytes, val transport: String?, val rate: AutomaticRates.Sample? = null,
+        val xhttpTx: Boolean = false,
+    )
 
     fun traffic(): TrafficSample? {
         val remote = peer ?: return null
@@ -130,7 +136,10 @@ internal class XrayBridge(private val context: Context, private val onUnexpected
                     val down = message.data.getLong(XrayWorkerService.DOWNLOAD, -1)
                     val up = message.data.getLong(XrayWorkerService.UPLOAD, -1)
                     if (down >= 0 && up >= 0) result.set(TrafficSample(
-                        TrafficBytes(down, up), message.data.getString(XrayWorkerService.TRANSPORT)))
+                        TrafficBytes(down, up), message.data.getString(XrayWorkerService.TRANSPORT),
+                        message.data.getString(XrayWorkerService.RATE_TAG)?.let {
+                            AutomaticRates.Sample(it, message.data.getLong(XrayWorkerService.RATE_BYTES))
+                        }, message.data.getBoolean(XrayWorkerService.XHTTP_TX)))
                 }
                 done.countDown()
             }

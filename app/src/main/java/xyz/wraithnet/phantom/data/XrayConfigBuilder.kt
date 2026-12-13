@@ -316,7 +316,10 @@ object XrayConfigBuilder {
     }
 
     /** Preserve complete Xray JSON from any provider, replacing local inbounds with TUN. */
-    internal fun buildJson(raw: String, smoothAuto: Boolean = false): String {
+    internal fun buildJson(
+        raw: String, smoothAuto: Boolean = false, autoRates: Map<String, Long> = emptyMap(),
+        onAutoPool: ((Set<String>) -> Unit)? = null,
+    ): String {
         val input = JSONObject(raw)
         val root = if (input.has("outbounds")) input else JSONObject()
             .put("outbounds", JSONArray().put(input))
@@ -385,7 +388,7 @@ object XrayConfigBuilder {
         // Removed local listeners are not opened on Android; their tags must
         // never be aliased onto the chosen TUN.
         root.put("inbounds", JSONArray().put(tun))
-        if (smoothAuto) tuneAutomaticPool(root)
+        if (smoothAuto) tuneAutomaticPool(root, autoRates, onAutoPool)
         // Fail clearly on profiles created for removed transport networks.
         // Do not rewrite third-party profiles: that could alter their security semantics.
         for (i in 0 until outbounds.length()) {
@@ -407,7 +410,10 @@ object XrayConfigBuilder {
     // Xray leastLoad ranks jitter, then response time. One sample cannot
     // measure jitter. Three samples retain the average probe frequency and
     // tolerate a single miss, excluding a persistently failing route.
-    internal fun tuneAutomaticPool(root: JSONObject) {
+    internal fun tuneAutomaticPool(
+        root: JSONObject, autoRates: Map<String, Long> = emptyMap(),
+        onAutoPool: ((Set<String>) -> Unit)? = null,
+    ) {
         if (!root.optString("remarks").contains("Автовыбор", ignoreCase = true)) return
         val pool = root.optJSONObject("routing")?.optJSONArray("balancers")
             ?.takeIf { it.length() == 1 }?.optJSONObject(0) ?: return
@@ -424,7 +430,7 @@ object XrayConfigBuilder {
         if (selectors.toString() != observed.toString() || ping.optString("httpMethod") != "HEAD") return
         val fallback = pool.optString("fallbackTag").takeIf { it.isNotBlank() } ?: return
         var blockedFallback = false
-        var members = 0
+        val members = linkedSetOf<String>()
         for (index in 0 until outbounds.length()) {
             val item = outbounds.optJSONObject(index) ?: return
             val tag = item.optString("tag")
@@ -432,11 +438,26 @@ object XrayConfigBuilder {
             if ((0 until selectors.length()).none { tag.startsWith(selectors.optString(it)) }) continue
             if (item.optString("protocol") != "vless" ||
                 item.optJSONObject("streamSettings")?.optString("network") != "xhttp") return
-            members++
+            if (!members.add(tag)) return
         }
-        if (!blockedFallback || members != 4) return
+        if (!blockedFallback || members.size != 4) return
         ping.put("sampling", 3)
         settings.put("tolerance", 0.34)
+        // Speed hints are opt-in only for an unambiguous four-selector pool.
+        // Match tags exactly and keep arbitrary provider data out of Binder and regexes.
+        if (selectors.length() != 4) return
+        val safe = Regex("[A-Za-z0-9_-]{1,64}")
+        if (members.any { !safe.matches(it) } ||
+            (0 until selectors.length()).map { selectors.optString(it) }.toSet() != members) return
+        onAutoPool?.invoke(members)
+        val ranked = autoRates.filter { (tag, speed) -> tag in members && speed > 0 }
+            .entries.sortedByDescending { it.value }
+        if (ranked.size < 2 || ranked[0].value < 1.35 * ranked[1].value) return
+        // leastLoad multiplies jitter by sqrt(cost). Limit the bonus to 10% and
+        // preserve loss checks, fallback and the provider's original selectors.
+        val cost = JSONObject().put("regexp", true).put("match", "^${ranked[0].key}$")
+            .put("value", 0.81)
+        settings.put("costs", JSONArray().put(cost))
     }
 
     /** Preserve provider routing and policies while enabling outbound byte counters. */

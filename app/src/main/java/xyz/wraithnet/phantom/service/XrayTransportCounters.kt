@@ -25,6 +25,20 @@ internal class XrayTransportCounters(
     fun observed(report: String): String? = trafficByTransport(report).maxByOrNull { it.value }?.key
         ?.let { transportNames[it] ?: it }
 
+    /** Unknown and direct uploads prevent attributing a mixed stall to XHTTP. */
+    fun onlyXhttpUpload(report: String): Boolean {
+        var seen = false
+        for (entry in report.split(';')) {
+            val fields = entry.split(',')
+            if (fields.size != 3 || fields[0] == "block" || fields[1] != "uplink") continue
+            if ((fields[2].toLongOrNull() ?: return false) <= 0L) continue
+            val label = byTag[fields[0]] ?: return false
+            if ((transportNames[label] ?: label) != "XHTTP") return false
+            seen = true
+        }
+        return seen
+    }
+
     fun stableLabel(report: String): String? {
         val totals = trafficByTransport(report)
         val strongest = totals.maxByOrNull { it.value }

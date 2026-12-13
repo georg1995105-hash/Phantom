@@ -34,4 +34,58 @@ class AutomaticPoolTest {
             assertEquals(before, root.toString())
         }
     }
+
+    private val exactPool = pool.replace("""["x"]""", """["x1","x2","x3","x4"]""")
+
+    @Test fun onlyComparableDownloadsCanNudgeTheExistingAutoBalancer() {
+        fun prepare(enabled: Boolean, rates: Map<String, Long>) =
+            VpnProfilePreflight.prepare(exactPool, VpnDnsSettings(), FragmentationOptions(), enabled, rates)
+        val speeds = mapOf("x1" to 500_000L, "x2" to 1_000_000L, "direct" to 3_000_000L)
+        val off = prepare(false, speeds)
+        assertTrue(off.autoTags.isEmpty())
+        assertFalse(requireNotNull(off.xrayConfig).contains("costs"))
+        val selected = prepare(true, speeds)
+        assertEquals(setOf("x1", "x2", "x3", "x4"), selected.autoTags)
+        val root = JSONObject(requireNotNull(selected.xrayConfig))
+        val balancer = root.getJSONObject("routing").getJSONArray("balancers").getJSONObject(0)
+        val settings = balancer.getJSONObject("strategy").getJSONObject("settings")
+        val cost = settings.getJSONArray("costs").getJSONObject(0)
+        assertTrue(cost.getBoolean("regexp"))
+        assertTrue(Regex(cost.getString("match")).matches("x2"))
+        assertFalse(Regex(cost.getString("match")).containsMatchIn("x2-1"))
+        assertEquals(0.81, cost.getDouble("value"), 0.0001)
+        assertEquals(0.34, settings.getDouble("tolerance"), 0.0001)
+        assertEquals("block", balancer.getString("fallbackTag"))
+        assertEquals(1, settings.getInt("expected"))
+        for (weak in listOf(mapOf("x1" to 500_000L), mapOf("x1" to 500_000L, "x2" to 525_000L),
+            mapOf("x1" to 500_000L, "foreign" to 2_000_000L))) {
+            assertFalse(requireNotNull(prepare(true, weak).xrayConfig).contains("costs"))
+        }
+    }
+
+    @Test fun doesNotUseForeignCustomOrAmbiguousPoolNames() {
+        for (custom in listOf(pool, exactPool.replace("Автовыбор", "Страна"), exactPool.replace("x1", "x2"),
+            exactPool.replace("x1", "x1.*"), exactPool.replace("x1", "x1,broken"),
+            exactPool.replace("10s", "30s"), exactPool.replace("blackhole", "freedom"))) {
+            val result = XrayConfigBuilder.buildJson(custom, true, mapOf("x2" to 3L, "x3" to 1L)) {
+                fail("Should not send tags to the worker")
+            }
+            assertFalse(result.contains("costs"))
+        }
+    }
+
+    @Test fun measuredRatesApplyOnlyOnSamePoolReconfigurationAndClearOnHandover() {
+        val rates = xyz.wraithnet.phantom.service.AutomaticRates()
+        fun sample(tag: String, speed: Long, time: Long) =
+            rates.record(xyz.wraithnet.phantom.service.AutomaticRates.Sample(tag, speed), time)
+        fun reload() = requireNotNull(VpnProfilePreflight.prepare(exactPool,
+            VpnDnsSettings(), FragmentationOptions(), true, rates.estimates(15_000L)).xrayConfig)
+        sample("x1", 500_000L, 0)
+        repeat(3) { sample("x1", 500_000L, 1500L * (it + 1)) }
+        assertFalse(reload().contains("costs"))
+        repeat(3) { sample("x2", 900_000L, 1500L * (it + 4)) }
+        assertTrue(reload().contains("costs"))
+        rates.clear()
+        assertFalse(reload().contains("costs"))
+    }
 }

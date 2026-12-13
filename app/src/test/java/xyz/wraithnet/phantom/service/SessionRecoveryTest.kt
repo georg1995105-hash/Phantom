@@ -5,6 +5,20 @@ import org.junit.Test
 import xyz.wraithnet.phantom.data.TrafficBytes
 
 class SessionRecoveryTest {
+    @Test fun mixedUploadStillChecksConnectivityButCannotArmXhttpRecovery() {
+        val stall = TrafficStall()
+        val counters = XrayTransportCounters(mapOf("x" to "XHTTP", "h" to "HY2"))
+        assertFalse(counters.onlyXhttpUpload("direct,uplink,4;x,uplink,1"))
+        assertFalse(counters.onlyXhttpUpload("x,uplink,64;h,uplink,1"))
+        assertTrue(counters.onlyXhttpUpload("x,uplink,1;h,uplink,0"))
+        assertFalse(stall.needsCheck(TrafficBytes(upload = 20), 0, false))
+        assertTrue(stall.needsCheck(TrafficBytes(upload = 1), 12000, true))
+        assertFalse(stall.xhttpOnly)
+        assertFalse(stall.needsCheck(TrafficBytes(upload = 10), 100000, true))
+        assertTrue(stall.needsCheck(TrafficBytes(upload = 10), 115000, true))
+        assertTrue(stall.xhttpOnly)
+    }
+
     @Test fun replacementRequiresAnEstablishedRequestedTunnelOnThisBoot() {
         fun resume(requested: Boolean = true, running: Boolean = true, status: String? = "connected",
             since: Long = 50L, saved: Int = 3) =

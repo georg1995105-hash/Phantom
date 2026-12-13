@@ -9,9 +9,15 @@ internal class TrafficStall {
     private var lastUpload = 0L
     private var lastCheck: Long? = null
 
-    fun needsCheck(delta: TrafficBytes?, now: Long): Boolean {
+    var xhttpOnly = false
+        private set
+
+    fun needsCheck(delta: TrafficBytes?, now: Long, xhttpTx: Boolean = false): Boolean {
+        if (firstUpload == null || now - lastUpload > 30_000L) xhttpOnly = true
+        xhttpOnly = xhttpOnly && xhttpTx
         if (delta == null || delta.download > 0 || delta.upload == 0L) {
             firstUpload = null
+            xhttpOnly = false
             return false
         }
         if (now - lastUpload > 30_000L) firstUpload = null

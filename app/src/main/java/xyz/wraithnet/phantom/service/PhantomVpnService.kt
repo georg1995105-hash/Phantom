@@ -119,6 +119,8 @@ class PhantomVpnService : VpnService() {
     private var trafficJob: Job? = null
     private var reportingToUi = false
     private var stall = TrafficStall()
+    private val stallRecovery = StallRecovery()
+    private val automaticRates = AutomaticRates()
     private var verificationJob: Job? = null
     private var verificationSession: Any? = null
     // Store only in memory while this native session is alive; never persist credentials.
@@ -202,6 +204,11 @@ class PhantomVpnService : VpnService() {
                     if (revokedByAndroid || destroyed ||
                         (pendingExplicitStartEpoch != 0L && pendingExplicitStartEpoch == commandEpoch.get())) return@withLock
                     val route = runCatching { physicalRoute() }.getOrNull()
+                    if (route != lastPhysicalRoute) {
+                        automaticRates.clear()
+                        stallRecovery.cancel()
+                        stall = TrafficStall()
+                    }
                     when (PhysicalHandoverPolicy.decide(
                         requested = requested,
                         running = running,
@@ -517,7 +524,10 @@ class PhantomVpnService : VpnService() {
         // A malformed replacement profile must NEVER tear down a healthy tunnel.
         // Validate the entire Java-side adapter before stopping the old Xray/TUN.
         val (prepared, tunBuilder) = try {
-            val profile = VpnProfilePreflight.prepare(raw, settings.dns, settings.fragmentation, settings.smoothAuto)
+            val rates = if (settings.smoothAuto && raw == lastProfile && pendingExplicitStartEpoch == 0L &&
+                lastPhysicalRoute != null && runCatching { physicalRoute() }.getOrNull() == lastPhysicalRoute)
+                automaticRates.estimates(SystemClock.elapsedRealtime()) else emptyMap()
+            val profile = VpnProfilePreflight.prepare(raw, settings.dns, settings.fragmentation, settings.smoothAuto, rates)
             // Builder configuration does not establish an interface. Resolve
             // per-app policy now, including removed/empty allowlists, before
             // stopping the old VPN. Never turn an invalid setting into an outage.
@@ -637,7 +647,7 @@ class PhantomVpnService : VpnService() {
             startupXray = active
             try {
                 if (!commandCurrent()) active.cancelStartup()
-                active.start(runningConfig, tun, testDelayMs)
+                active.start(runningConfig, tun, testDelayMs, prepared.autoTags)
             } finally { if (startupXray === active) startupXray = null }
 
             // HTTPS verification must not hold the VPN lifecycle mutex. The
@@ -1074,11 +1084,21 @@ class PhantomVpnService : VpnService() {
                 )) return@withLock
                 val currentRoute = runCatching { physicalRoute() }.getOrNull()
                 if (verificationRoute != currentRoute) {
+                    stallRecovery.cancel()
                     scheduleNetworkCheck()
                     return@withLock
                 }
                 if (quietEndpointCheck) android.util.Log.i("PhantomTransport",
                     if (verified) "egress_verified" else "egress_unconfirmed")
+                val recoverStall = stallRecovery.afterRound(
+                    now = SystemClock.elapsedRealtime(),
+                    allFailed = !verified && checked >= 2 && checked == checks.size,
+                    eligible = requested && currentRoute != null && currentRoute == lastPhysicalRoute &&
+                        handoverRetryRoute == null && pendingExplicitStartEpoch == 0L &&
+                        singBoxPort == null && controller != null && vpnInterface != null &&
+                        lastProfile.isNotBlank() && !destroyed,
+                    quiet = quietEndpointCheck,
+                )
                 if (!verified) interruptHealthyPeriod(verificationBeganAt)
                 setState(VpnTunnelHealth.afterHttpsProbes(verified), diagnosis)
                 if (verified) {
@@ -1094,7 +1114,7 @@ class PhantomVpnService : VpnService() {
                 if (!verified) {
                     val retry = PhysicalHandoverPolicy.shouldRetry(
                         requested, currentRoute, handoverRetryRoute, epoch == commandEpoch.get())
-                    if (retry) {
+                    if (retry || recoverStall) {
                         handoverRetryRoute = null
                         val raw = lastProfile
                         if (raw.isNotBlank()) {
@@ -1264,6 +1284,8 @@ class PhantomVpnService : VpnService() {
      * The next profile must not begin until the former Go worker has exited.
      */
     private fun stopLocked(report: Boolean = true, preserveBlocking: Boolean = false): Boolean {
+        automaticRates.clear()
+        stallRecovery.cancel()
         handoverRetryRoute = null
         reconcileJob?.cancel()
         reconcileJob = null
@@ -1315,6 +1337,8 @@ class PhantomVpnService : VpnService() {
 
     /** Only the running Xray core is queried; no root access, server API or device-wide counters. */
     private fun startTrafficReports(visible: Boolean) {
+        // Avoid comparing short foreground samples with long background intervals.
+        if (visible != reportingToUi) automaticRates.clear()
         reportingToUi = visible
         trafficJob?.cancel()
         trafficJob = ioScope.launch {
@@ -1332,10 +1356,17 @@ class PhantomVpnService : VpnService() {
                     val now = SystemClock.elapsedRealtime()
                     val delta = previous?.let { total?.since(it) }
                     previous = total
-                    if (stall.needsCheck(delta, now) && requested && !destroyed && !revokedByAndroid &&
+                    if (requested && state == STATUS_CONNECTED && pendingExplicitStartEpoch == 0L)
+                        automaticRates.record(sample?.rate, now)
+                    val xhttpTx = sample?.xhttpTx == true
+                    if (delta == null || delta.download > 0 || (delta.upload > 0 && !xhttpTx))
+                        stallRecovery.cancel()
+                    if (stall.needsCheck(delta, now, xhttpTx) && requested && !destroyed && !revokedByAndroid &&
                         state == STATUS_CONNECTED && pendingExplicitStartEpoch == 0L &&
                         verificationJob?.isActive != true && endpointFallbackJob?.isActive != true &&
                         lastPhysicalRoute != null && runCatching { physicalRoute() }.getOrNull() == lastPhysicalRoute) {
+                        if (stall.xhttpOnly && singBoxPinnedPort == null)
+                            stallRecovery.arm(now)
                         verifyCurrentTunnel(quietEndpointCheck = true)
                     }
                     sample?.transport?.takeIf(String::isNotBlank)?.let { lastTransport = it }
