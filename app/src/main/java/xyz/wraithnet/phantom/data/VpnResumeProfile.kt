@@ -61,7 +61,23 @@ internal object VpnResumeProfile {
      * same order and the catch-all must actually select the verified pool. */
     private fun sameRoutingPolicy(active: org.json.JSONObject, backup: org.json.JSONObject): Boolean {
         val routing = backup.getJSONObject("routing")
-        val tag = routing.getJSONArray("balancers").getJSONObject(0).getString("tag")
+        val pool = routing.getJSONArray("balancers").getJSONObject(0)
+        if (pool.optString("fallbackTag") != "block") return false
+        val tag = pool.getString("tag")
+        fun policyOutbounds(config: org.json.JSONObject): Map<String, String> {
+            val result = mutableMapOf<String, String>()
+            val outbounds = config.getJSONArray("outbounds")
+            for (i in 0 until outbounds.length()) {
+                val entry = outbounds.getJSONObject(i)
+                val name = entry.optString("tag")
+                if (name != "block" && name != "direct") continue
+                require(entry.getString("protocol") == (if (name == "block") "blackhole" else "freedom"))
+                require(result.put(name, entry.toString()) == null)
+            }
+            return result
+        }
+        val routes = policyOutbounds(backup)
+        if ("block" !in routes || routes != policyOutbounds(active)) return false
         val rules = routing.getJSONArray("rules")
         val original = active.getJSONObject("routing").getJSONArray("rules")
         val last = rules.length() - 1
@@ -72,7 +88,7 @@ internal object VpnResumeProfile {
         for (i in 0 until last) {
             val rule = rules.getJSONObject(i)
             if (rule.toString() != original.getJSONObject(i).toString()) return false
-            if (rule.optString("outboundTag") !in setOf("block", "direct") ||
+            if (rule.optString("outboundTag") !in routes ||
                 listOf("ip", "port", "domain", "protocol").none { rule.has(it) }) return false
         }
         for (i in last until original.length()) {

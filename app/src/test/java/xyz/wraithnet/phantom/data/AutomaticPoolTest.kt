@@ -48,7 +48,12 @@ class AutomaticPoolTest {
             VpnResumeProfile.stallBackup(listOf(item) + others, raw, owner.id, key)
         assertEquals(auto, backup())
         val direct = routed.replace(""""rules":[""", """"rules":[{"type":"field","network":"tcp,udp","outboundTag":"direct"},""")
-        for (invalid in listOf(exactPool, direct, routed.replace("tcp,udp", "udp"),
+        val wrongBlock = routed.replace(""""tag":"block"""",
+            """"tag":"block","protocol":"freedom"},{"tag":"other"""")
+            .replace(""""fallbackTag":"block"""", """"fallbackTag":"other"""")
+        val duplicate = routed.replace(""""tag":"block"""",
+            """"tag":"block","protocol":"freedom"},{"tag":"block"""")
+        for (invalid in listOf(exactPool, direct, wrongBlock, duplicate, routed.replace("tcp,udp", "udp"),
             routed.replace(""""balancerTag":"auto"""", """"balancerTag":"foreign""""))) {
             assertNull(backup(owner.copy(servers = listOf(active, auto.copy(raw = invalid)))))
         }
