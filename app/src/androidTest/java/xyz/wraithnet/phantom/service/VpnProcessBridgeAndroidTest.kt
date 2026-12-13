@@ -53,7 +53,8 @@ class VpnProcessBridgeAndroidTest {
         val store = SubscriptionStore(context)
         val original = store.read()
         val prefs = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
-        val keys = listOf("selected_subscription_id", "selected_server_id", "pinned_sub_id")
+        val keys = listOf("selected_subscription_id", "selected_server_id", "pinned_sub_id") +
+            xyz.wraithnet.phantom.data.VpnResumeProfile.cleared.keys
         val previous = keys.associateWith { prefs.getString(it, null) }
         val one = ServerProfile(id = "tile-a", name = "A", scheme = "vless", raw = "vless://fixture-a@invalid.test:443")
         val two = one.copy(id = "tile-b", name = "B", raw = "vless://fixture-b@invalid.test:443")

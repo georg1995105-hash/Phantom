@@ -930,7 +930,7 @@ private fun SubscriptionMetadataPanel(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun AppUpdateSheet(
     release: PhantomRelease,
@@ -971,8 +971,10 @@ internal fun AppUpdateSheet(
                     Text("Обновление Phantom",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold)
-                    Caption((if (release.isBeta) "Бета-версия " else "Версия ") +
-                        release.version)
+                    FlowRow {
+                        Caption("Сейчас ${xyz.wraithnet.phantom.BuildConfig.VERSION_NAME} → ")
+                        Caption((if (release.isBeta) "Бета-версия " else "Версия ") + release.version)
+                    }
                 }
                 if (downloading && onMinimize != null) TextButton(onClick = onMinimize,
                     modifier = Modifier.tvFocusRing()) { Text("Свернуть") }

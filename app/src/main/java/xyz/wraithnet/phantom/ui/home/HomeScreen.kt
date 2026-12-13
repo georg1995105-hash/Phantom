@@ -82,6 +82,7 @@ import android.net.ConnectivityManager
 import xyz.wraithnet.phantom.service.PhantomAutoUpdateWorker
 import xyz.wraithnet.phantom.data.ProtocolSupport
 import xyz.wraithnet.phantom.data.ProfileSelection
+import xyz.wraithnet.phantom.data.VpnResumeProfile
 import xyz.wraithnet.phantom.data.UpdatePromptPolicy
 import xyz.wraithnet.phantom.data.PhantomUpdates
 import xyz.wraithnet.phantom.data.PhantomRelease
@@ -276,9 +277,10 @@ fun HomeScreen(
     val haptic = LocalHapticFeedback.current
     fun softTap() = haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
     LaunchedEffect(snackbar.currentSnackbarData) {
-        if (snackbar.currentSnackbarData != null) {
+        val notice = snackbar.currentSnackbarData ?: return@LaunchedEffect
+        if (notice.visuals.actionLabel == null) {
             delay(1650L)
-            snackbar.currentSnackbarData?.dismiss()
+            notice.dismiss()
         }
     }
     val scope = rememberCoroutineScope()
@@ -955,20 +957,29 @@ fun HomeScreen(
         }
     }
 
-    fun openUrl(url: String) {
-        try {
+    fun openExternalUrl(url: String, fromUpdateDialog: Boolean) {
+        val message = try {
             context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))
                 .addCategory(Intent.CATEGORY_BROWSABLE))
+            return
         } catch (_: android.content.ActivityNotFoundException) {
-            scope.launch { snackbar.showSnackbar("Установите браузер для открытия ссылки") }
+            "На устройстве нет браузера для открытия ссылки."
+        } catch (_: SecurityException) {
+            "Android не разрешил открыть ссылку в браузере."
         }
+        if (fromUpdateDialog) otaError = message
+        else scope.launch { snackbar.showSnackbar(message) }
     }
+
+    fun openUrl(url: String) = openExternalUrl(url, fromUpdateDialog = false)
 
     fun checkAppUpdateNow() {
         if (otaChecking || otaDownload) return
+        snackbar.currentSnackbarData?.takeIf { it.visuals.actionLabel != null }?.dismiss()
         otaChecking = true
         val requestEpoch = otaChannelEpoch
         scope.launch {
+            val failureMessage: String
             try {
                 val result = PhantomUpdates.check(context)
                 if (requestEpoch != otaChannelEpoch) return@launch
@@ -986,21 +997,23 @@ fun HomeScreen(
                     showOtaSheet = false
                     snackbar.showSnackbar("Установлена актуальная версия")
                 }
+                return@launch
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (failure: Exception) {
-                val rateLimited = PhantomUpdates.isRateLimited(failure)
-                otaChecking = false
-                val action = snackbar.showSnackbar(
-                    PhantomUpdates.checkErrorMessage(failure),
-                    actionLabel = if (rateLimited) "Скачать APK" else null,
-                    duration = SnackbarDuration.Long,
-                )
-                if (action == SnackbarResult.ActionPerformed) {
-                    openUrl(PhantomUpdates.LATEST_APK_URL)
-                }
+                if (requestEpoch != otaChannelEpoch) return@launch
+                failureMessage = PhantomUpdates.checkErrorMessage(failure)
             } finally {
+                // A manual retry must not wait for the recovery notice to time out.
                 otaChecking = false
+            }
+            val action = snackbar.showSnackbar(
+                failureMessage,
+                actionLabel = "Скачать APK",
+                duration = SnackbarDuration.Long,
+            )
+            if (action == SnackbarResult.ActionPerformed && requestEpoch == otaChannelEpoch) {
+                openUrl(PhantomUpdates.STABLE_MIRROR_URL)
             }
         }
     }
@@ -1413,7 +1426,9 @@ fun HomeScreen(
                 modifier = Modifier.align(Alignment.BottomCenter)
                     .fillMaxWidth().padding(horizontal = 30.dp, vertical = 14.dp),
                 snackbar = { data ->
-                    Surface(
+                    if (data.visuals.actionLabel != null) {
+                        OtaActionSnackbar(data, tv)
+                    } else Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant,
                         contentColor = MaterialTheme.colorScheme.onSurface,
                         shape = RoundedCornerShape(13.dp),
@@ -1453,7 +1468,12 @@ fun HomeScreen(
             onLater = { showOtaSheet = false; otaMinimized = false; otaDismissed = true },
             onMinimize = { showOtaSheet = false; otaMinimized = true; otaDismissed = true },
             onUpdate = { softTap(); startOtaInstall() },
-            onDownloadInBrowser = { availableUpdate?.downloadUrl?.let(::openUrl) },
+            onDownloadInBrowser = {
+                availableUpdate?.let {
+                    openExternalUrl(if (it.isBeta) it.downloadUrl else PhantomUpdates.STABLE_MIRROR_URL,
+                        fromUpdateDialog = true)
+                }
+            },
             signingMismatch = signingMismatch,
             onOpenBackup = {
                 showOtaSheet = false
@@ -1861,7 +1881,13 @@ fun HomeScreen(
                     else "Удалить подписку?") },
             text = { Text("Конфигурация будет удалена с устройства.") },
             confirmButton = { TextButton(onClick = {
-                if (selectedMatch?.first?.id == id && PhantomVpnService.isTunnelActive(vpnStatus)) stopFromHome()
+                val pending = vpnStatus == PhantomVpnService.STATUS_STARTING ||
+                    vpnStatus == PhantomVpnService.STATUS_ERROR ||
+                    (vpnStatus == PhantomVpnService.STATUS_DEGRADED && connectedSinceElapsed == 0L)
+                if ((pending || PhantomVpnService.isTunnelActive(vpnStatus)) &&
+                    VpnResumeProfile.shouldStopOnDelete(id, activeMatch?.first?.id, activeProfileDigest,
+                        prefs.getString(VpnResumeProfile.OWNER, null), prefs.getString("vpn_last_profile_ref", null),
+                        selectedMatch?.first?.id.takeIf { pending })) stopFromHome()
                 scope.launch {
                     try {
                         persist { current -> current.filterNot { sub -> sub.id == id } }
@@ -1881,6 +1907,30 @@ fun HomeScreen(
             dismissButton = { TextButton(onClick = { deleteId = null }) { Text("Отмена") } }
         )
     }
+}
+
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+@Composable
+internal fun OtaActionSnackbar(data: SnackbarData, tv: Boolean) {
+    val actionFocus = remember(data) { FocusRequester() }
+    Snackbar(
+        actionOnNewLine = true,
+        action = {
+            TextButton(
+                onClick = data::performAction,
+                modifier = Modifier.focusRequester(actionFocus).tvFocusRing(),
+            ) {
+                Text(data.visuals.actionLabel.orEmpty(), color = MaterialTheme.colorScheme.inversePrimary)
+            }
+            if (tv) {
+                val input = androidx.compose.ui.platform.LocalInputModeManager.current
+                LaunchedEffect(data) {
+                    input.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard)
+                    actionFocus.requestFocus()
+                }
+            }
+        },
+    ) { Text(data.visuals.message) }
 }
 
 internal fun displayServerName(server: ServerProfile): String =
@@ -1964,10 +2014,7 @@ private fun PhantomSettings(
                         DurablePreferences.write(prefs, mapOf("keep_active" to enabled))
                     }
                     keepActive = enabled
-                    if (withContext(Dispatchers.IO) { VpnRuntimeBridge.snapshot(context).running }) {
-                        context.startService(Intent(context, PhantomVpnService::class.java)
-                            .setAction(PhantomVpnService.ACTION_KEEP_ALIVE))
-                    }
+                    withContext(Dispatchers.IO) { VpnRuntimeBridge.syncOptions(context) }
                 }
             } catch (cancel: CancellationException) { throw cancel }
             catch (error: Exception) {

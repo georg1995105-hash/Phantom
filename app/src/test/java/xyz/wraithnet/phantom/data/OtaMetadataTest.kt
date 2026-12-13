@@ -57,6 +57,39 @@ class OtaMetadataTest {
         assertTrue(PhantomUpdates.STABLE_METADATA_URL.endsWith("/releases/latest/download/phantom-ota-metadata.json"))
     }
 
+    @Test fun incompleteNewerReleaseCannotBeReportedAsCurrent() {
+        val tag = "v0.3.64"
+        val file = PhantomUpdates.UNIVERSAL_APK
+        val base = "https://github.com/georg1995105-hash/Phantom/releases/download/$tag/"
+        val apk = JSONObject().put("name", file).put("state", "uploaded")
+            .put("size", 120_000_000).put("browser_download_url", base + file)
+        val assets = JSONArray()
+        val entry = JSONObject().put("tag_name", tag).put("draft", false)
+            .put("prerelease", false).put("assets", assets)
+        fun check(installed: String = "0.3.63") = PhantomUpdates.checkedRelease(
+            PhantomUpdates.compactMetadata(JSONArray().put(entry)), installed,
+            UpdateChannel.STABLE, listOf(file))
+        assertThrows(IOException::class.java) { check() } // empty upload
+        assets.put(apk)
+        assertThrows(IOException::class.java) { check() } // missing SHA
+        apk.put("digest", "sha256:" + "a".repeat(64)).put("state", "starter")
+        assertThrows(IOException::class.java) { check() }
+        apk.put("state", "uploaded").put("browser_download_url", base.replace(tag, "v0.3.63") + file)
+        assertThrows(IOException::class.java) { check() }
+        apk.put("browser_download_url", base + file)
+        assertEquals("0.3.64", check()?.version)
+        assertNull(check("0.3.64"))
+        assertNull(check("0.3.65-beta.1"))
+        assertThrows(IOException::class.java) { check("") }
+        entry.put("draft", true)
+        assertThrows(IOException::class.java) { check() }
+    }
+
+    @Test fun manualRecoveryDoesNotDependOnGithubAvailability() {
+        assertEquals("https://phantom.veor.pro/download/phantom-universal-release.apk",
+            PhantomUpdates.STABLE_MIRROR_URL)
+    }
+
     @Test fun checkFailureDistinguishesGithubLimitsAndRealNetworkErrors() {
         for (code in listOf(403, 429)) {
             val limited = PhantomHttp.HttpStatusException(code)

@@ -25,8 +25,8 @@ data class VpnDnsSettings(
 
     fun validate(): String? {
         if (mode != Mode.CUSTOM) return null
-        if (!isIpLiteral(customPrimary.trim())) return "Укажите правильный IP основного DNS"
-        if (customSecondary.isNotBlank() && !isIpLiteral(customSecondary.trim())) {
+        if (!isDnsServer(customPrimary.trim())) return "Укажите правильный IP основного DNS"
+        if (customSecondary.isNotBlank() && !isDnsServer(customSecondary.trim())) {
             return "Проверьте IP запасного DNS"
         }
         return null
@@ -52,12 +52,19 @@ data class VpnDnsSettings(
         const val PRIMARY_KEY = "vpn_dns_custom_primary"
         const val SECONDARY_KEY = "vpn_dns_custom_secondary"
 
+        // Match VpnService.Builder.addDnsServer, not merely the syntax of an IP literal.
+        fun isDnsServer(address: String): Boolean {
+            if (!isIpLiteral(address)) return false
+            val ip = java.net.InetAddress.getByName(address)
+            return !ip.isLoopbackAddress && !ip.isAnyLocalAddress
+        }
+
         fun isIpLiteral(address: String): Boolean {
             val parts = address.split('.')
             if (parts.size == 4) {
                 return parts.all { piece ->
                     piece.isNotEmpty() && piece.length <= 3 &&
-                        piece.all(Char::isDigit) &&
+                        piece.all { it in '0'..'9' } &&
                         (piece.length == 1 || !piece.startsWith("0")) &&
                         (piece.toIntOrNull() ?: 256) in 0..255
                 }

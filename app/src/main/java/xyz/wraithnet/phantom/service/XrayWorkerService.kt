@@ -8,6 +8,7 @@ import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
 import xyz.wraithnet.phantom.BuildConfig
+import xyz.wraithnet.phantom.data.TrafficBytes
 import xyz.wraithnet.phantom.data.TrafficRates
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -30,6 +31,9 @@ class XrayWorkerService : Service() {
     @Volatile private var destroyed = false
     @Volatile private var core: CoreController? = null
     private var transports = XrayTransportCounters(emptyMap())
+    // This disposable worker owns one session. Accumulate BEFORE Binder delivery:
+    // a late/lost reply must not lose a delta already drained from Xray.
+    private var trafficTotal = TrafficBytes()
     private var tun: ParcelFileDescriptor? = null
     private val orphan = Runnable {
         if (!bound && !destroyed) retire()
@@ -138,7 +142,9 @@ class XrayWorkerService : Service() {
                     } else if (!submit {
                         try {
                             val report = runCatching { core?.queryAllOutboundTrafficStats() }.getOrNull()
-                            val bytes = report?.let(TrafficRates::bytesFromReport)
+                            val bytes = report?.let(TrafficRates::bytesFromReport)?.let { delta ->
+                                (trafficTotal + delta).also { trafficTotal = it }
+                            }
                             reply(recipient, STATS_RESULT, Bundle().apply {
                                 putLong(DOWNLOAD, bytes?.download ?: -1L)
                                 putLong(UPLOAD, bytes?.upload ?: -1L)

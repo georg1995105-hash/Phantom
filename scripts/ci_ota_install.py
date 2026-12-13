@@ -14,7 +14,7 @@ matching delta in latest, and measures the public full download on Android.
 in Android Files, including the ordinary source permission and installer UI.
 The requested phone/tablet/TV profile is verified from actual display/features;
 TV actions use D-pad focus and Center, including Settings and the installer.
-`candidate-upgrade` exercises a pre-publication in-place ADB upgrade on Google TV
+`candidate-upgrade` exercises a pre-publication in-place ADB upgrade on Android/Google TV
 and compares public exports. It does not exercise OTA delivery or installer UI.
 No HTTPS interception, app test hooks, private-key signing or version bypasses.
 """
@@ -328,7 +328,17 @@ class Ui:
 
 def network(enabled):
     features = {line.split("=", 1)[0] for line in adb("shell", "pm", "list", "features").splitlines()}
-    mediums = ("wifi", "data") if "feature:android.hardware.telephony" in features else ("wifi",)
+    # The Android 9 TV image advertises telephony but its old svc data
+    # command is not usable. Verify it has no connected cellular bearer
+    # before treating Wi-Fi as its only controllable network.
+    legacy_tv = ("feature:android.software.leanback" in features and
+                 adb("shell", "getprop", "ro.build.version.sdk").strip() == "28")
+    if legacy_tv:
+        routing = adb("shell", "dumpsys", "connectivity", timeout=10)
+        assert not re.search(r"(?im)type:\s*MOBILE\b[^\n]*\bstate:\s*CONNECTED\b", routing), (
+            "Android TV 9 fixture unexpectedly has a connected cellular network")
+    mediums = (("wifi", "data") if "feature:android.hardware.telephony" in features
+               and not legacy_tv else ("wifi",))
     for medium in mediums:
         adb("shell", "svc", medium, "enable" if enabled else "disable")
 
@@ -486,11 +496,25 @@ def seed_ui_data(ui, baseline_version, inspect_private=True):
         tree = ui.tree()
         row = ui.named(tree, "Выбрать сервер " + chosen, {PACKAGE})
         assert row is not None
-        left, top, right, bottom = ui.bounds(row)
-        favorites = [node for node in tree.iter("node")
-                     if node.get("package") == PACKAGE and node.get("content-desc") == "В избранное"
-                     and (box := ui.visible_bounds(node)) is not None
-                     and left <= box[0] < box[2] <= right and top <= box[1] < box[3] <= bottom]
+        # Some Compose/TV builds expose the selection and star as siblings,
+        # not as nested accessibility bounds. Find their smallest common
+        # row container, without ever selecting the star of another profile.
+        parents = {child: parent for parent in tree.iter() for child in parent}
+        container = row
+        favorites = []
+        while container is not None:
+            selectors = [node for node in container.iter("node")
+                         if node.get("package") == PACKAGE and
+                         node.get("content-desc", "").startswith("Выбрать сервер ")]
+            if selectors != [row]:
+                break
+            favorites = [node for node in container.iter("node")
+                         if node.get("package") == PACKAGE and
+                         node.get("content-desc") == "В избранное" and
+                         ui.visible_bounds(node) is not None]
+            if favorites:
+                break
+            container = parents.get(container)
         assert len(favorites) == 1, "The chosen TV server must expose its own favorite action"
         ui.tap_node(favorites[0])
     ui.tap("Настройки")
@@ -1148,7 +1172,8 @@ def run(args, receipt, ui, folder):
     receipt["device"].update(geometry)
     candidate = args.mode == "candidate-upgrade"
     if candidate:
-        assert args.form_factor == "tv" and receipt["device"]["sdk"] == "36", "Google TV API 36 required"
+        assert args.form_factor == "tv" and receipt["device"]["sdk"] in ("28", "36"), (
+            "Android TV API 28 or Google TV API 36 required")
         assert not (args.reset_fixture or args.kill_before_return or args.verify_geo_assets)
         assert installed() is None, "Use a clean disposable TV AVD for the candidate upgrade"
     ui_only_tv = args.form_factor == "tv" and args.mode in ("published", "fresh-full", "candidate-upgrade")
@@ -1214,8 +1239,10 @@ def run(args, receipt, ui, folder):
         if args.verify_geo_assets:
             assert (previous["version"], previous["version_code"]) == ("0.3.47", 74)
         if candidate:
-            assert (previous["version"], previous["version_code"], previous["sha256"]) == (
-                "0.3.62", 89, "c438fbdbff51efc319f5aa9ca9ac6a3b6b76a3cdb0cddbe636cbf6151e216aa3")
+            assert (previous["version"], previous["version_code"], previous["sha256"]) in {
+                ("0.3.62", 89, "c438fbdbff51efc319f5aa9ca9ac6a3b6b76a3cdb0cddbe636cbf6151e216aa3"),
+                ("0.3.63", 90, "12bfb6ed8f643c3e047f125f9a3780890defbb24d9596f257c9738a9abebf7d6"),
+            }
             receipt["baseline"] = previous
         else:
             receipt["updater_under_test"] = previous
@@ -1381,7 +1408,7 @@ def main():
                "scope": "persisted operation + Android permission/installer; network/delta not exercised"
                if args.mode == "resume-fixture" else "public release + real Android installation UI"}
     if args.mode == "candidate-upgrade":
-        receipt["scope"] = "Google TV signed ADB upgrade + D-pad UI and public backup retention"
+        receipt["scope"] = "Android/Google TV signed ADB upgrade + D-pad UI and public backup retention"
     try:
         with tempfile.TemporaryDirectory(prefix="phantom-ota-ui-") as temporary:
             run(args, receipt, ui, Path(temporary))

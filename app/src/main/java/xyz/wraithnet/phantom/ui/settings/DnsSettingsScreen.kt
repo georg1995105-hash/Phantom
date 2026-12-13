@@ -147,7 +147,7 @@ fun DnsSettingsScreen(onBack: () -> Unit) {
                             label = { Text("Основной DNS · IP") },
                             singleLine = true, modifier = Modifier.fillMaxWidth(),
                             isError = settings.customPrimary.isNotBlank() &&
-                                !VpnDnsSettings.isIpLiteral(settings.customPrimary.trim())
+                                !VpnDnsSettings.isDnsServer(settings.customPrimary.trim())
                         )
                         Spacer(Modifier.height(8.dp))
                         OutlinedTextField(
@@ -157,7 +157,9 @@ fun DnsSettingsScreen(onBack: () -> Unit) {
                                 message = null
                             },
                             label = { Text("Запасной DNS · необязательно") },
-                            singleLine = true, modifier = Modifier.fillMaxWidth()
+                            singleLine = true, modifier = Modifier.fillMaxWidth(),
+                            isError = settings.customSecondary.isNotBlank() &&
+                                !VpnDnsSettings.isDnsServer(settings.customSecondary.trim())
                         )
                     }
                 }

@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TrafficRatesTest {
+    @Test fun lostBinderReplyIsIncludedInNextCumulativeReport() {
+        val previous = TrafficBytes(100L, 200L)
+        val delayed = previous + TrafficBytes(20L, 6L)
+        val received = delayed + TrafficBytes(40L, 3L)
+        assertEquals(TrafficBytes(160L, 209L), received)
+        assertEquals(TrafficRate(20L, 3L), received.since(previous)?.rate(3000))
+        assertNull(delayed.since(received))
+        assertEquals(TrafficBytes(), received.since(received))
+    }
+
     @Test fun reportsAccurateTunnelRatesForMultipleOutbounds() {
         val report = "proxy,uplink,2048;proxy,downlink,4096;direct,downlink,2048;"
         assertEquals(TrafficRate(3072L, 1024L), TrafficRates.fromXrayReport(report, 2000L))

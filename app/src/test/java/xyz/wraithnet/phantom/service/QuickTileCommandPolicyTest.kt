@@ -3,6 +3,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class QuickTileCommandPolicyTest {
+    @Test fun offAfterFailedStartRestartsWithOneTapAndRetainsRapidCancellation() {
+        assertFalse(QuickTileCommandPolicy.shouldStop(true, true, false, false, failed = true))
+        assertTrue(QuickTileCommandPolicy.shouldStop(true, true, false, false, failed = true, startPending = true))
+        assertTrue(QuickTileCommandPolicy.shouldStop(true, true, true, false, failed = true))
+    }
+
     @Test fun coldAndStaleStatesCannotDisableClick() {
         assertFalse(QuickTileCommandPolicy.displayedActive(false,true,true,true))
         assertFalse(QuickTileCommandPolicy.shouldStop(true,false,false,false))
