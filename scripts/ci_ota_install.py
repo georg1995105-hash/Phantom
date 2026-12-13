@@ -328,7 +328,17 @@ class Ui:
 
 def network(enabled):
     features = {line.split("=", 1)[0] for line in adb("shell", "pm", "list", "features").splitlines()}
-    mediums = ("wifi", "data") if "feature:android.hardware.telephony" in features else ("wifi",)
+    # The Android 9 TV image advertises telephony but its old svc data
+    # command is not usable. Verify it has no connected cellular bearer
+    # before treating Wi-Fi as its only controllable network.
+    legacy_tv = ("feature:android.software.leanback" in features and
+                 adb("shell", "getprop", "ro.build.version.sdk").strip() == "28")
+    if legacy_tv:
+        routing = adb("shell", "dumpsys", "connectivity", timeout=10)
+        assert not re.search(r"(?im)type:\s*MOBILE\b[^\n]*\bstate:\s*CONNECTED\b", routing), (
+            "Android TV 9 fixture unexpectedly has a connected cellular network")
+    mediums = (("wifi", "data") if "feature:android.hardware.telephony" in features
+               and not legacy_tv else ("wifi",))
     for medium in mediums:
         adb("shell", "svc", medium, "enable" if enabled else "disable")
 
