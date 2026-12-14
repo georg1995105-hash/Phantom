@@ -47,12 +47,17 @@ def route():
 
 def wait_route(target, tun=None, timeout=40):
     deadline = CLOCK() + timeout
+    scan_at = CLOCK() + 6
     while CLOCK() < deadline:
         if tun:
             assert tunnels() == tun, "TUN interface was lost or replaced during a network transition"
         current = route()
         if current and current[0] == target:
             return current
+        if target == WIFI and CLOCK() > scan_at:
+            print("Requested emulator Wi-Fi rescan while awaiting association", flush=True)
+            vpn.adb("shell", "cmd", "wifi", "start-scan")
+            scan_at = CLOCK() + 12
         if not current and target == OFFLINE:
             routes = vpn.adb("shell", "su", "0", "ip", "-4", "route", "show", "table", "all")
             if not re.search(r"^default .*dev (?:wlan|eth|rmnet|radio)\w*", routes, re.M):
@@ -258,7 +263,6 @@ def main():
     _, profile = vpn.active()
     tun = tunnels()
     assert len(tun) == 1
-    switch(WIFI, CELL, tun, profile)
     vpn.adb("shell", "input", "keyevent", "KEYCODE_HOME")
     vpn.adb("shell", "svc", "power", "stayon", "false")
     vpn.adb("shell", "input", "keyevent", "KEYCODE_SLEEP")
@@ -267,12 +271,16 @@ def main():
         while CLOCK() < deadline and not screen_is_off():
             time.sleep(.25)
         assert screen_is_off(), "Android did not enter Asleep"
-        switch(CELL, WIFI, tun, profile)
+        switch(WIFI, CELL, tun, profile)
         assert screen_is_off(), "Android woke up during the background switch"
         print("Background and screen off confirmed", flush=True)
     finally:
         vpn.adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
         vpn.adb("shell", "wm", "dismiss-keyguard")
+
+    # Android can defer scanning for a new AP while asleep. Exercise the
+    # reverse handover in the background with the screen now awake.
+    switch(CELL, WIFI, tun, profile)
 
     # Reverse immediately on a confirmed change, not just two svc commands.
     toggle("wifi", False)
@@ -281,7 +289,6 @@ def main():
     toggle("wifi", True)
     prove("Rapid Wi-Fi -> mobile -> Wi-Fi return", start, WIFI, tun, profile)
 
-    stale_wifi(tun, profile)
     toggle("data", False)
     toggle("wifi", False)
     wait_route(OFFLINE, tun)
@@ -291,6 +298,11 @@ def main():
     start = CLOCK()
     toggle("data", True)
     prove("Offline -> mobile", start, CELL, tun, profile)
+    start = CLOCK()
+    toggle("wifi", True)
+    # Verify an actual fresh request before impairing this new Wi-Fi path.
+    prove("Mobile -> Wi-Fi before impairment", start, WIFI, tun, profile)
+    stale_wifi(tun, profile)
     vpn.adb("shell", "am", "start", "-W", "-n", vpn.ACTIVITY)
     vpn.ui("Отключить VPN", click=True)
     vpn.ui("Отключено")
