@@ -28,6 +28,13 @@ internal object ConnectivityProbePlan {
     /** One candidate gets two independent hosts, with at most seven seconds of HTTP work. */
     fun forEndpointCandidate(xrayConfig: String): List<Step> = forConfig(xrayConfig).take(2)
 
+    // A handover rechecks an existing route. Keep every independent target,
+    // the observer warm-up pauses and the two-request concurrency limit.
+    fun batches(steps: List<Step>, handover: Boolean): List<List<Step>> {
+        if (!handover) return listOf(steps.take(2)) + steps.drop(2).map { listOf(it) }
+        return steps.map { it.copy(timeoutMs = minOf(it.timeoutMs, 2_500)) }.chunked(2)
+    }
+
     fun forConfig(xrayConfig: String): List<Step> {
         val root = JSONObject(xrayConfig)
         val hasObserver = root.optJSONObject("burstObservatory") != null ||

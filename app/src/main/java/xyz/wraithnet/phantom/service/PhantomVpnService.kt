@@ -135,6 +135,8 @@ class PhantomVpnService : VpnService() {
     private val networkChecks = Channel<Unit>(Channel.CONFLATED)
     // One protected retry per observed physical handover, never per failed URL.
     private var handoverRetryRoute: String? = null
+    @Volatile private var watchUntil = 0L
+    private var handoverProgress: PhysicalHandoverPolicy.Progress? = null
     private var reconcileJob: Job? = null
     private var reconcileAttempts = 0
     private var pendingRaw = ""
@@ -198,9 +200,21 @@ class PhantomVpnService : VpnService() {
         handoverJob = ioScope.launch {
             settingsReady.await()
             for (ignored in networkChecks) {
-                delay(1600L)
-                // Consume notifications already represented by the route snapshot.
+                delay(PhysicalHandoverPolicy.SETTLE_MS)
                 networkChecks.tryReceive()
+                val before = lastPhysicalRoute
+                val snapshot = runCatching { physicalRoute() }.getOrNull()
+                if (before != snapshot && snapshot != null &&
+                    !PhysicalHandoverPolicy.changedNetwork(before, snapshot)) {
+                    // Coalesce DNS/address churn, but let a new default preempt the wait.
+                    withTimeoutOrNull(PhysicalHandoverPolicy.LINK_SETTLE_MS - PhysicalHandoverPolicy.SETTLE_MS) {
+                        while (isActive) {
+                            networkChecks.receive()
+                            val latest = runCatching { physicalRoute() }.getOrNull()
+                            if (latest == null || PhysicalHandoverPolicy.changedNetwork(before, latest)) break
+                        }
+                    }
+                }
                 mutex.withLock {
                     if (revokedByAndroid || destroyed ||
                         (pendingExplicitStartEpoch != 0L && pendingExplicitStartEpoch == commandEpoch.get())) return@withLock
@@ -236,8 +250,11 @@ class PhantomVpnService : VpnService() {
                         }
                         PhysicalHandoverPolicy.Decision.PRESERVE_TUN -> {
                             interruptHealthyPeriod(SystemClock.elapsedRealtime())
+                            val fast = PhysicalHandoverPolicy.changedNetwork(lastPhysicalRoute, route)
                             lastPhysicalRoute = route
                             handoverRetryRoute = route
+                            handoverProgress = if (fast) PhysicalHandoverPolicy.Progress() else null
+                            if (fast) watchTransition(newRoute = true)
                             endpointFallbackJob?.cancel()
                             endpointFallbackJob = null
                             endpointAttempts.clear()
@@ -252,7 +269,7 @@ class PhantomVpnService : VpnService() {
                             if (singBoxPinnedPort != null && singBoxSession == null) {
                                 scheduleSingBoxRecovery()
                             } else {
-                                verifyCurrentTunnel()
+                                verifyCurrentTunnel(handover = fast)
                                 if (singBoxResolvedServerIp != null) scheduleEndpointFallback(refresh = true)
                             }
                         }
@@ -270,15 +287,44 @@ class PhantomVpnService : VpnService() {
         }
     }
 
+    // Called with the lifecycle mutex. Wake the existing background sampler
+    // once, then return to the idle interval without adding a timer or wake lock.
+    private fun watchTransition(newRoute: Boolean = false) {
+        val now = SystemClock.elapsedRealtime()
+        if (!newRoute && now < watchUntil) return
+        watchUntil = now + PhysicalHandoverPolicy.WATCH_MS
+        if (newRoute || !reportingToUi) startTrafficReports(reportingToUi, immediate = true)
+    }
+
     private fun observePhysicalNetworks() {
         processNetworkChecks()
         val cm = getSystemService(ConnectivityManager::class.java)
         val callback = object : ConnectivityManager.NetworkCallback() {
+            private var validatedWifi: Network? = null
+
             override fun onAvailable(network: Network) = scheduleNetworkCheck()
-            override fun onLost(network: Network) = scheduleNetworkCheck()
-            override fun onCapabilitiesChanged(
-                network: Network, capabilities: NetworkCapabilities
-            ) = scheduleNetworkCheck()
+            override fun onLost(network: Network) {
+                if (network == validatedWifi) validatedWifi = null
+                scheduleNetworkCheck()
+            }
+            override fun onLosing(network: Network, maxMsToLive: Int) = watchWeakLink(network)
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                val validated = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                    capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                if (validatedWifi == network && !validated) watchWeakLink(network)
+                validatedWifi = if (validated) network else null
+                scheduleNetworkCheck()
+            }
+
+            // Loss of Android validation is a hint, never permission to switch or restart.
+            private fun watchWeakLink(network: Network) {
+                ioScope.launch {
+                    mutex.withLock {
+                        if (running && requested && !destroyed && !revokedByAndroid &&
+                            cm.activeNetwork == network) watchTransition()
+                    }
+                }
+            }
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) =
                 scheduleNetworkCheck()
         }
@@ -487,14 +533,15 @@ class PhantomVpnService : VpnService() {
     }
 
     /** Only explicit START may install a new snapshot without rechecking the live collection. */
-    private fun restartLocked(raw: String, command: Long, stalled: Boolean = false) {
+    private fun restartLocked(raw: String, command: Long, stalled: Boolean = false,
+        expectedRoute: String? = null) {
         fun current() = requested && !destroyed && !revokedByAndroid && command == commandEpoch.get()
         if (!current() || raw.isBlank()) return
         val verified = runCatching { VpnSettingsBridge.forRetry(this, raw, stalled) }
         if (!current()) return
         val profile = verified.getOrNull()
         if (profile != null) {
-            startLocked(profile, command)
+            startLocked(profile, command, expectedRoute = expectedRoute)
             return
         }
         val reason = if (verified.isFailure) "Не удалось проверить сохранённый профиль VPN"
@@ -508,7 +555,8 @@ class PhantomVpnService : VpnService() {
         }
     }
 
-    private fun startLocked(raw: String, command: Long? = null, testDelayMs: Long = 0L) {
+    private fun startLocked(raw: String, command: Long? = null, testDelayMs: Long = 0L,
+        expectedRoute: String? = null) {
         fun commandCurrent() = !destroyed && !revokedByAndroid &&
             (command == null || command == commandEpoch.get())
         if (!commandCurrent()) return
@@ -591,6 +639,14 @@ class PhantomVpnService : VpnService() {
                 return
             } finally { if (startupXray === active) startupXray = null }
             if (!commandCurrent()) { runCatching { active.stop() }; return }
+        }
+        // A newer default can arrive during settings IPC or worker preparation.
+        // Leave the live TUN alone until the latest path has been checked.
+        val stale = expectedRoute != null && runCatching { physicalRoute() }.getOrNull() != expectedRoute
+        if (stale || !commandCurrent()) {
+            if (warmSwitch) runCatching { active.stop() }
+            if (commandCurrent()) scheduleNetworkCheck()
+            return
         }
         // Android establishes the replacement route atomically. Install an
         // unserved catch-all TUN while the old VPN is still alive; only then
@@ -704,7 +760,7 @@ class PhantomVpnService : VpnService() {
             startTrafficReports(settings.uiVisible)
             verificationTarget = VerificationTarget(
                 runningConfig, egressPort, password, singBoxPort)
-            verifyCurrentTunnel()
+            verifyCurrentTunnel(handover = expectedRoute != null)
             runCatching { blockingInterface?.close() }
             blockingInterface = null
             VpnRuntimeBridge.publish(state, connectedSince, lastStatusError,
@@ -963,13 +1019,14 @@ class PhantomVpnService : VpnService() {
     }
 
     /** Retry only an unconfirmed/stopped session; never reload a live core because a website failed. */
-    private fun scheduleReconciliation() {
+    private fun scheduleReconciliation(afterHandover: Boolean = false) {
         if (destroyed || revokedByAndroid || !requested || reconcileJob?.isActive == true ||
             runCatching { physicalRoute() }.getOrNull() == null) return
         val epoch = commandEpoch.get()
         val liveCore = running && controller != null && vpnInterface != null &&
             (singBoxPinnedPort == null || singBoxSession != null)
         val wait = if (!liveCore && xrayCrashAttempts >= SingBoxRecoveryPolicy.MAX_ATTEMPTS) null
+            else if (afterHandover && liveCore && reconcileAttempts == 0) 2_000L
             else VpnReconnectPolicy.delayMs(reconcileAttempts, epoch, liveCore)
         if (wait == null) {
             setState(if (running || blockingInterface != null) STATUS_DEGRADED else STATUS_ERROR,
@@ -1015,12 +1072,12 @@ class PhantomVpnService : VpnService() {
     }
 
     /** Invalidate previous proof and verify through the live TUN's local route. */
-    private fun verifyCurrentTunnel(quietEndpointCheck: Boolean = false) {
+    private fun verifyCurrentTunnel(quietEndpointCheck: Boolean = false, handover: Boolean = false) {
         val target = verificationTarget ?: return
         val session = Any()
         verificationSession = session
         scheduleVerification(session, target.config, target.port, target.password,
-            target.singBoxPort, commandEpoch.get(), quietEndpointCheck)
+            target.singBoxPort, commandEpoch.get(), quietEndpointCheck, handover)
     }
 
     /** Finish an earned healthy window now; degraded time must not extend it. */
@@ -1050,6 +1107,7 @@ class PhantomVpnService : VpnService() {
         singBoxPort: Int?,
         epoch: Long,
         quietEndpointCheck: Boolean,
+        handover: Boolean,
     ) {
         verificationJob?.cancel()
         val verificationRoute = runCatching { physicalRoute() }.getOrNull()
@@ -1060,9 +1118,7 @@ class PhantomVpnService : VpnService() {
             var verified = false
             var checked = 0
             val failures = linkedMapOf<String, Int>()
-            // Race only the two independent initial hosts. Keep the remaining
-            // checks and observer retries in their original bounded order.
-            val batches = listOf(checks.take(2)) + checks.drop(2).map { listOf(it) }
+            val batches = ConnectivityProbePlan.batches(checks, handover)
             for (batch in batches) {
                 if (!isActive || revokedByAndroid || epoch != commandEpoch.get()) return@launch
                 val outcomes = ConnectivityProbeRace.check(batch) { step ->
@@ -1090,6 +1146,9 @@ class PhantomVpnService : VpnService() {
                 }
             }
             if (!isActive || revokedByAndroid || epoch != commandEpoch.get()) return@launch
+            // Immediate DNS/TLS failures must not outrun the second traffic sample.
+            if (handover && !verified)
+                delay(2_000L - (SystemClock.elapsedRealtime() - verificationBeganAt))
             val failure = failures.entries.joinToString { (reason, count) -> "$reason × $count" }
             val diagnosis = if (verified) "" else if (singBoxPort != null) {
                 // Native worker health is a separate signal. Avoid another
@@ -1110,7 +1169,7 @@ class PhantomVpnService : VpnService() {
                     jobActive = isActive,
                 )) return@withLock
                 val currentRoute = runCatching { physicalRoute() }.getOrNull()
-                if (verificationRoute != currentRoute) {
+                if (verificationRoute != currentRoute || currentRoute != lastPhysicalRoute) {
                     stallRecovery.cancel()
                     scheduleNetworkCheck()
                     return@withLock
@@ -1141,18 +1200,28 @@ class PhantomVpnService : VpnService() {
                 if (!verified) {
                     val retry = PhysicalHandoverPolicy.shouldRetry(
                         requested, currentRoute, handoverRetryRoute, epoch == commandEpoch.get())
-                    if (retry || recoverStall) {
+                    // Useful traffic can survive blocked check sites. Do not retire a
+                    // busy tunnel on the shorter deadline. This never marks it verified.
+                    val busy = handoverProgress?.busy == true
+                    if (retry && handover && !busy && handoverProgress?.observed != true) {
+                        // Worker statistics unavailable. Use the normal deadlines once.
+                        verifyCurrentTunnel()
+                        return@withLock
+                    }
+                    if (retry && busy) handoverRetryRoute = null
+                    if ((retry && !busy && checked >= 2 && checked == checks.size) || recoverStall) {
                         handoverRetryRoute = null
                         val raw = lastProfile
                         if (raw.isNotBlank()) {
                             // Reuse the existing protected manual-reload path.
                             // The lifecycle mutex prevents overlapping starts.
-                            restartLocked(raw, epoch, stalled = recoverStall && !retry)
+                            restartLocked(raw, epoch, stalled = recoverStall && !retry,
+                                expectedRoute = if (retry) currentRoute else null)
                             return@withLock
                         }
                     }
                     scheduleEndpointFallback(quiet = quietEndpointCheck)
-                    scheduleReconciliation()
+                    scheduleReconciliation(afterHandover = handover)
                 }
             }
         }
@@ -1313,6 +1382,8 @@ class PhantomVpnService : VpnService() {
     private fun stopLocked(report: Boolean = true, preserveBlocking: Boolean = false): Boolean {
         automaticRates.clear()
         stallRecovery.cancel()
+        handoverProgress = null
+        watchUntil = 0L
         handoverRetryRoute = null
         reconcileJob?.cancel()
         reconcileJob = null
@@ -1363,24 +1434,28 @@ class PhantomVpnService : VpnService() {
     }
 
     /** Only the running Xray core is queried; no root access, server API or device-wide counters. */
-    private fun startTrafficReports(visible: Boolean) {
+    private fun startTrafficReports(visible: Boolean, immediate: Boolean = false) {
         // Avoid comparing short foreground samples with long background intervals.
         if (visible != reportingToUi) automaticRates.clear()
         reportingToUi = visible
         trafficJob?.cancel()
         trafficJob = ioScope.launch {
+            var sampleNow = immediate
             var lastTransport: String? = null
             var previous: TrafficBytes? = null
             while (isActive) {
                 // In the background read counters much less often. No UI
                 // broadcasts or extra wake lock, and no probes while idle.
-                delay(if (visible) 1_500L else 15_000L)
+                if (!sampleNow) delay(PhysicalHandoverPolicy.sampleDelay(visible, SystemClock.elapsedRealtime(), watchUntil))
+                sampleNow = false
                 val worker = mutex.withLock { if (running) controller else null } ?: continue
                 val sample = worker.traffic()
                 val total = sample?.bytes
                 mutex.withLock {
                     if (!isActive || !running || controller !== worker) return@withLock
                     val now = SystemClock.elapsedRealtime()
+                    if (handoverRetryRoute != null && total != null)
+                        handoverProgress?.sample(total.download)
                     val delta = previous?.let { total?.since(it) }
                     previous = total
                     if (requested && state == STATUS_CONNECTED && pendingExplicitStartEpoch == 0L)

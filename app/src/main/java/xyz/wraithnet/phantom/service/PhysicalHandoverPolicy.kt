@@ -13,6 +13,39 @@ package xyz.wraithnet.phantom.service
 internal object PhysicalHandoverPolicy {
     enum class Decision { IGNORE, BOOTSTRAP, PRESERVE_TUN, NETWORK_LOST }
 
+    const val SETTLE_MS = 220L
+    const val LINK_SETTLE_MS = 1_600L
+    const val WATCH_MS = 20_000L
+
+    // The fingerprint starts with Android's network id. A DNS refresh on
+    // the same interface does not justify shortening the observer window.
+    fun changedNetwork(before: String?, after: String?): Boolean =
+        after != null && before?.substringBefore('|') != after.substringBefore('|')
+
+    fun sampleDelay(visible: Boolean, now: Long, watchUntil: Long): Long =
+        if (visible || now < watchUntil) 1_500L else 15_000L
+
+    // Two samples wholly on this path. A large response vetoes a destructive
+    // reload, but counters (which include probes) cannot certify VPN health.
+    class Progress {
+        private var baseline: Long? = null
+        var observed = false
+            private set
+        var busy = false
+            private set
+
+        fun sample(total: Long) {
+            val first = baseline
+            if (first == null || total < first) {
+                baseline = total
+                observed = false
+            } else {
+                observed = true
+                if (total - first >= 65_536L) busy = true
+            }
+        }
+    }
+
     fun shouldRetry(requested: Boolean, currentRoute: String?, pendingRoute: String?,
         epochMatches: Boolean): Boolean = requested && epochMatches &&
         currentRoute != null && currentRoute == pendingRoute
