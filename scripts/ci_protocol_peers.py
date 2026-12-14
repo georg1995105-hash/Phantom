@@ -252,6 +252,14 @@ class Probe(http.server.BaseHTTPRequestHandler):
     bridge_lock = threading.Lock()
 
     def do_GET(self):
+        if self.path == "/HandoverDownload":
+            self.send_response(200)
+            self.send_header("Content-Length", str(1048576))
+            self.end_headers()
+            for chunk in range(64):
+                self.wfile.write(bytes([chunk]) * 16384)
+                time.sleep(.15)
+            return
         if self.path == "/EndpointHoleCounts":
             with EndpointBlackhole.lock:
                 body = json.dumps({"packets": EndpointBlackhole.packets}).encode()

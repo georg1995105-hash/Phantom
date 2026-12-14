@@ -70,7 +70,8 @@ jobs:
           from xml.etree import ElementTree as ET
           results = list(Path('app/build/test-results/testDebugUnitTest').glob('TEST-*.xml'))
           tests = [ET.parse(p).getroot() for p in results if 'Handover' in p.name]
-          assert any(int(t.get('tests', '0')) > int(t.get('skipped', '0')) for t in tests), 'No handover tests ran'
+          assert any(t.get('name', '').endswith('.HandoverWindowTest') and int(t.get('tests', '0')) >= 4 and int(t.get('skipped','0')) == 0 for t in tests), 'HandoverWindowTest missing'
+          print("Unit test count", sum(int(ET.parse(r).getroot().get('tests')) for r in results))
           print('Unit test reports:', len(results), 'Handover suites:', len(tests))
           PYTEST
       - name: Sign on the disposable runner only and verify the Beta package
