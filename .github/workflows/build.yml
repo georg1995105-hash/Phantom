@@ -94,7 +94,10 @@ jobs:
         run: |
           set -euo pipefail
           tool_root="$ANDROID_HOME/cmdline-tools"
-          "$tool_root/latest/bin/sdkmanager" --install "cmdline-tools;22.0"
+          for attempt in 1 2 3; do
+            "$tool_root/latest/bin/sdkmanager" --install "cmdline-tools;22.0" && break
+            sleep 5
+          done
           test -x "$tool_root/22.0/bin/sdkmanager"
           python3 - "$tool_root/22.0/source.properties" <<'PYTOOLS'
           from pathlib import Path

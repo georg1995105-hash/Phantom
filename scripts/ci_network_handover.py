@@ -19,7 +19,7 @@ import threading
 
 os.environ["STANDALONE_BETA"] = "true"
 import private_upgrade as vpn
-from ci_endpoint_proof import ORIGIN, tunnels, physical_entry_payloads, physical_entry_probe
+from ci_endpoint_proof import ORIGIN, tunnels, physical_entry_payloads, physical_entry_probe, screen_is_off
 
 WIFI = "WIFI"
 CELL = "CELLULAR"
@@ -156,17 +156,21 @@ def download(signal):
             prefix = proc.stdout.read(4096)
             assert prefix.startswith(b"HTTP/1.0 200") and b"\0" * 2048 in prefix
             signal.set()
-            body = (prefix + proc.stdout.read(1048576)).partition(b"\r\n\r\n")[2]
+            body = prefix.partition(b"\r\n\r\n")[2]
+            body += proc.stdout.read(1048576 - len(body))
             return body == b"".join(bytes([chunk]) * 16384 for chunk in range(64))
         finally:
             if proc.poll() is None:
                 proc.kill()
 
 
-def check_direct_path():
-    for _ in range(3):
+def check_direct_path(done):
+    attempts = 0
+    while not done.is_set() or attempts < 3:
         physical_entry_probe()
-        time.sleep(.3)
+        attempts += 1
+        time.sleep(.25)
+    return attempts
 
 
 def stale_wifi(tun, profile):
@@ -198,19 +202,22 @@ def switch(source, target, tun, profile):
         incoming = pool.submit(download, signal)
         assert signal.wait(8), "No pre-switch download"
         proc, payload = open_stream()
+        done = threading.Event()
         try:
             baseline = physical_entry_payloads()
-            guard = pool.submit(check_direct_path)
+            guard = pool.submit(check_direct_path, done)
             start = CLOCK()
             toggle("wifi", target == WIFI)
             after = prove(f"{source} -> {target}", start, target, tun, profile)
             assert before[1] != after[1], "Android physical network ID did not change"
             survived = finish_stream(proc, payload)
-            guard.result()
+            done.set()
+            print("Direct path samples", guard.result(), flush=True)
             assert physical_entry_payloads() == baseline, "Direct payload arrived during handover"
             print(f"No direct probe arrived. Old streams verified: upload={survived}, "
                   f"download={incoming.result()}", flush=True)
         finally:
+            done.set()
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
@@ -229,6 +236,12 @@ def main():
     assert re.fullmatch(r"vless://[a-f0-9-]+@10\.0\.2\.2:34103\?type=xhttp&security=none&path=%2Fphantom", uri)
     print("Disposable phone37 Beta", vpn.installed(), flush=True)
     toggle("data", True)
+    toggle("wifi", False)
+    wait_route(CELL)
+    count = physical_entry_payloads()
+    physical_entry_probe()
+    time.sleep(.3)
+    assert physical_entry_payloads() > count, "Direct cellular control failed"
     toggle("wifi", True)
     wait_route(WIFI)
     assert not short_probe(), "Synthetic TUN-only target was directly reachable"
@@ -247,12 +260,16 @@ def main():
     assert len(tun) == 1
     switch(WIFI, CELL, tun, profile)
     vpn.adb("shell", "input", "keyevent", "KEYCODE_HOME")
+    vpn.adb("shell", "svc", "power", "stayon", "false")
     vpn.adb("shell", "input", "keyevent", "KEYCODE_SLEEP")
     try:
-        time.sleep(1)
-        assert "mWakefulness=Asleep" in vpn.adb("shell", "dumpsys", "power")
+        deadline = CLOCK() + 10
+        while CLOCK() < deadline and not screen_is_off():
+            time.sleep(.25)
+        assert screen_is_off(), "Android did not enter Asleep"
         switch(CELL, WIFI, tun, profile)
-        assert "mWakefulness=Asleep" in vpn.adb("shell", "dumpsys", "power")
+        assert screen_is_off(), "Android woke up during the background switch"
+        print("Background and screen off confirmed", flush=True)
     finally:
         vpn.adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
         vpn.adb("shell", "wm", "dismiss-keyguard")
