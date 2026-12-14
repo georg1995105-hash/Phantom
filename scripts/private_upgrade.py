@@ -21,7 +21,7 @@ def adb(*args):
     return subprocess.check_output(["adb", *args], timeout=100, text=True)
 
 
-def ui(label, *, scroll=False, click=False, package=PKG, timed=False):
+def ui(label, *, scroll=False, click=False, package=PKG, timed=False, absent=()):
     for attempt in range(24):
         path = f"/sdcard/private-proof-{time.monotonic_ns()}.xml"
         adb("shell", "uiautomator", "dump", path)
@@ -31,6 +31,10 @@ def ui(label, *, scroll=False, click=False, package=PKG, timed=False):
             continue
         if "</hierarchy>" in result:
             tree = ElementTree.fromstring(result[:result.index("</hierarchy>") + 12])
+            if absent:
+                labels = {part for n in tree.iter("node") if n.get("package") == package
+                          for key in ("text", "content-desc") for part in n.get(key, "").splitlines()}
+                assert labels.isdisjoint(absent), "Unexpected beta settings or activation dialog"
             for node in tree.iter("node"):
                 values = (node.get("text", "") + "\n" + node.get("content-desc", "")).splitlines()
                 if node.get("package") == package and label in values:
@@ -189,13 +193,24 @@ ui("Подключить VPN", click=True)
 ui("Подключено")
 before = active()
 baseline = installed()
+gradle = Path("selected.gradle").read_text()
+target_code = int(re.search(r"versionCode = (\d+)", gradle)[1])
+test_migration = not STANDALONE and baseline == (97, "0.3.70") and target_code >= 98
+if test_migration:
+    # Turn on the old channel via the actual UI. Only observe the preference from ADB.
+    ui("Настройки", click=True)
+    ui("О приложении", scroll=True, click=True)
+    ui("Получать бета-обновления", click=True)
+    ui("Вкладка Главная", click=True)
+    ui("Подключено")
+    assert snapshot()[0].get("beta_apk_updates") == "true", "Legacy beta opt-in did not persist"
+    print("Confirmed legacy opt-in before replacement", flush=True)
 if beta_upgrade:
     before = timed_switches(baseline[1], before)
 adb("shell", "input", "keyevent", "KEYCODE_HOME")
 install("signed/Phantom.apk", "-r")
 code, version = installed()
-gradle = Path("selected.gradle").read_text()
-assert code == int(re.search(r"versionCode = (\d+)", gradle)[1])
+assert code == target_code
 assert version == re.search(r'versionName = "([^"]+)"', gradle)[1]
 if beta_upgrade:
     assert code > baseline[0]
@@ -211,6 +226,9 @@ resumed = active(before)
 print("Same XHTTP profile resumed and transferred data before reopening Phantom", flush=True)
 adb("shell", "am", "start", "-W", "-n", ACTIVITY)
 ui("PersonalUpgrade")
+if test_migration:
+    assert snapshot()[0].get("beta_apk_updates", "false") == "false", "Legacy beta opt-in survived upgrade"
+    print("Legacy beta preference cleared after upgrade", flush=True)
 if beta_upgrade:
     timed_switches(version, resumed)
 ui("Отключить VPN", click=True)
@@ -235,10 +253,24 @@ assert stopped(), "Opening the app reactivated a manually stopped VPN"
 print("Explicit disconnect retained through replacement and relaunch", flush=True)
 ui("Настройки", click=True)
 ui("О приложении", scroll=True, click=True)
-ui("Версия " + version, click=True)
-ui("Личная бета")
-ui("Отмена", click=True)
-ui("Личная бета" if STANDALONE else "Получать бета-обновления")
+if code < 98:
+    ui("Версия " + version, click=True)
+    ui("Личная бета")
+    ui("Отмена", click=True)
+    ui("Личная бета" if STANDALONE else "Получать бета-обновления")
+else:
+    forbidden = ("Получать бета-обновления", "Отмена", "Включить", "Код доступа")
+    if not STANDALONE:
+        forbidden += ("Личная бета", "PHANTOM BETA")
+    ui("PHANTOM BETA" if STANDALONE else "PHANTOM", absent=forbidden)
+    ui("Версия " + version, click=True)
+    ui("Автообновление по Wi-Fi", absent=forbidden)
+    if STANDALONE:
+        ui("Личная бета", click=True, absent=forbidden)
+        ui("Включить")
+        ui("Отмена", click=True)
+        ui("Личная бета")
+    ui("Проверить обновление приложения", scroll=True, absent=forbidden)
 if STANDALONE:
     adb("shell", "input", "keyevent", "KEYCODE_HOME")
     adb("shell", "am", "start", "-W", "-n", MAIN_ACTIVITY)
@@ -246,4 +278,4 @@ if STANDALONE:
     assert installed(MAIN) == (old, previous) and installed() == (code, version)
     assert stopped(), "Returning to the main app unexpectedly activated VPN"
     print("Original Phantom", previous, old, "still opens with its own profile", flush=True)
-print("Signed replacement, profile retention and owner activation dialog verified", version, flush=True)
+print("Signed replacement, profile retention and update channel UI verified", version, flush=True)
