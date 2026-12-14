@@ -143,6 +143,10 @@
             android:process=":xray"
             android:exported="false" />
         <service
+            android:name=".service.HandoverXrayWorkerService"
+            android:process=":xray_handover"
+            android:exported="false" />
+        <service
             android:name=".service.SingBoxWorkerService"
             android:process=":singbox"
             android:exported="false" />

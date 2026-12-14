@@ -86,6 +86,7 @@ import xyz.wraithnet.phantom.data.ProfileSelection
 import xyz.wraithnet.phantom.data.VpnResumeProfile
 import xyz.wraithnet.phantom.data.UpdatePromptPolicy
 import xyz.wraithnet.phantom.data.PhantomUpdates
+import xyz.wraithnet.phantom.data.PersonalOta
 import xyz.wraithnet.phantom.data.PhantomRelease
 import xyz.wraithnet.phantom.data.CountryFlags
 import xyz.wraithnet.phantom.data.ExitNetworkLookup
@@ -1055,7 +1056,8 @@ fun HomeScreen(
             }
             val action = snackbar.showSnackbar(
                 failureMessage,
-                actionLabel = "Скачать APK",
+                actionLabel = if (PersonalOta.standalone || PhantomUpdates.selectedChannel(context) == xyz.wraithnet.phantom.data.UpdateChannel.BETA &&
+                    PersonalOta.enrolled(context)) null else "Скачать APK",
                 duration = SnackbarDuration.Long,
             )
             if (action == SnackbarResult.ActionPerformed && requestEpoch == otaChannelEpoch) {
@@ -1141,15 +1143,9 @@ fun HomeScreen(
                     selectionWrites.withLock {
                         if (generation != selectionGeneration) return@withLock
                         // Confirm encrypted storage before changing selection or reconnecting.
-                        persist { current ->
-                            require(current.any { it.id == owner.id && it.source == owner.source &&
-                                it.servers.any { profile -> profile.id == server.id && profile.raw == server.raw } }) {
-                                "Список серверов изменился. Выберите сервер ещё раз."
-                            }
-                            current.map {
-                                if (it.id == owner.id && it.selectedServerId != server.id) it.copy(selectedServerId = server.id)
-                                else it
-                            }
+                        subscriptionChanges.withLock {
+                            val updated = withContext(Dispatchers.IO) { store.select(owner, server) }
+                            applySubscriptions(updated)
                         }
                         if (generation != selectionGeneration) return@withLock
                         val profileDigest = withContext(Dispatchers.IO) {
@@ -1516,7 +1512,7 @@ fun HomeScreen(
             onMinimize = { showOtaSheet = false; otaMinimized = true; otaDismissed = true },
             onUpdate = { softTap(); startOtaInstall() },
             onDownloadInBrowser = {
-                availableUpdate?.let {
+                availableUpdate?.takeUnless { it.isPersonal }?.let {
                     openExternalUrl(if (it.isBeta) it.downloadUrl else PhantomUpdates.STABLE_MIRROR_URL,
                         fromUpdateDialog = true)
                 }
@@ -2646,6 +2642,14 @@ private fun AboutSettings(
     onFocusRestored: () -> Unit,
     onBack: () -> Unit,
 ) {
+    val otaContext = LocalContext.current
+    var activating by remember { mutableStateOf(false) }
+    var enrolled by remember { mutableStateOf(PersonalOta.enrolled(otaContext)) }
+    if (activating) PersonalOtaDialog(onDismiss = { activating = false }) {
+        activating = false
+        enrolled = true
+        onToggleBeta(true)
+    }
     val componentsFocus = remember { FocusRequester() }
     val logFocus = remember { FocusRequester() }
     var componentsHasFocus by remember { mutableStateOf(false) }
@@ -2686,10 +2690,10 @@ private fun AboutSettings(
             fontWeight = FontWeight.SemiBold)
         Panel {
             Column(Modifier.fillMaxWidth().padding(18.dp)) {
-                Text("PHANTOM", style = MaterialTheme.typography.titleLarge,
+                Text(if (PersonalOta.standalone) "PHANTOM BETA" else "PHANTOM", style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(6.dp))
-                Text("Версия ${version}",
+                Text("Версия ${version}", modifier = Modifier.clickable { activating = true },
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             funActionRow("Сайт Phantom", Icons.Default.Language, onClick = onOpenWebsite)
@@ -2709,14 +2713,24 @@ private fun AboutSettings(
                 Switch(checked = autoApkUpdates, onCheckedChange = null)
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = .22f))
-            Row(
+            if (PersonalOta.standalone) {
+                Row(Modifier.fillMaxWidth().tvFocusRing().clickable { activating = true }
+                    .padding(horizontal = 18.dp, vertical = 12.dp)) {
+                    Column {
+                        Text("Личная бета", fontWeight = FontWeight.Medium)
+                        Text(if (enrolled) "Обновления подключены · изменить код" else "Ввести код для обновлений",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            } else Row(
                 Modifier.fillMaxWidth().tvFocusRing().toggleable(
                     value = betaApkUpdates, role = Role.Switch, onValueChange = onToggleBeta
                 ).padding(horizontal = 18.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text("Получать бета-обновления", fontWeight = FontWeight.Medium)
+                    Text(if (enrolled) "Личная бета" else "Получать бета-обновления", fontWeight = FontWeight.Medium)
                     Text("Ранние тестовые версии. На стабильную — при следующем обновлении.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall)

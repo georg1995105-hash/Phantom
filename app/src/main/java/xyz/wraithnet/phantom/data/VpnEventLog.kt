@@ -40,19 +40,32 @@ object VpnEventLog {
         prefs.edit().putString(KEY, array.toString()).apply()
     }
 
+    // Only the main process writes this file. The VPN process can flush a stale event list.
+    private const val RECOVERY = "phantom_update_diagnostic"
+
+    fun recovery(context: Context, reason: String) {
+        context.getSharedPreferences(RECOVERY, Context.MODE_PRIVATE).edit()
+            .putLong("time", System.currentTimeMillis()).putString("reason", scrub(reason)).commit()
+    }
+
     @Synchronized
     fun read(context: Context): List<Entry> = runCatching {
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString(KEY, "[]") ?: "[]"
         val json = JSONArray(raw)
+        val diagnostic = context.getSharedPreferences(RECOVERY, Context.MODE_PRIVATE)
+        val last = diagnostic.getString("reason", null)?.let {
+            Entry(diagnostic.getLong("time", 0), "Восстановление VPN", it)
+        }
         (0 until json.length()).mapNotNull { i ->
             json.optJSONObject(i)?.let {
                 Entry(it.optLong("timestamp"), it.optString("state"), it.optString("reason"))
             }
-        }
+        }.plus(listOfNotNull(last)).sortedByDescending { it.timeMillis }.take(LIMIT)
     }.getOrDefault(emptyList())
 
     fun clear(context: Context) {
+        context.getSharedPreferences(RECOVERY, Context.MODE_PRIVATE).edit().clear().apply()
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY).apply()
     }
 

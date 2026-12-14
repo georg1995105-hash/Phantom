@@ -81,7 +81,7 @@ class PhantomVpnService : VpnService() {
 
     /** TUN with no native reader: included apps and DNS cannot use physical egress. */
     private fun establishBlockingTun(settings: VpnSettingsBridge.Snapshot): ParcelFileDescriptor? {
-        val builder = Builder().setSession("Phantom · переключение")
+        val builder = Builder().setSession(getString(R.string.app_name) + " · переключение")
             .setMtu(1400)
             .addAddress("10.111.0.2", 30)
             .addRoute("0.0.0.0", 0)
@@ -145,6 +145,7 @@ class PhantomVpnService : VpnService() {
     @Volatile private var state = STATUS_DISCONNECTED
     @Volatile private var lastStatusError = ""
     @Volatile private var revokedByAndroid = false
+    @Volatile private var updateStartDeferred = false
 
     override fun onCreate() {
         super.onCreate()
@@ -430,8 +431,15 @@ class PhantomVpnService : VpnService() {
                         }
                         if (commandEpoch.get() != 0L) return@withLock
                         if (lastProfile.isBlank() || !VpnBootPolicy.authorized(this@PhantomVpnService)) {
+                            // Stop callbacks now. A lingering Android network while consent
+                            // is still valid must not look like the user's disconnect.
+                            updateStartDeferred = lastProfile.isNotBlank() && runCatching {
+                                VpnService.prepare(this@PhantomVpnService) == null
+                            }.getOrDefault(false)
                             requested = false
-                            persist(requested = false)
+                            if (!updateStartDeferred) persist(requested = false)
+                            VpnEventLog.record(this@PhantomVpnService, "error",
+                                "Не удалось восстановить профиль или разрешение VPN после обновления")
                             stopSelfResult(startId)
                             return@withLock
                         }
@@ -532,7 +540,7 @@ class PhantomVpnService : VpnService() {
             // per-app policy now, including removed/empty allowlists, before
             // stopping the old VPN. Never turn an invalid setting into an outage.
             val builder = Builder()
-                .setSession("Phantom")
+                .setSession(getString(R.string.app_name))
                 .setMtu(1400)
                 .addAddress("10.111.0.2", 30)
                 .addAddress("fd00:1111::2", 64)
@@ -565,12 +573,32 @@ class PhantomVpnService : VpnService() {
         // STOP/revoke/new START can arrive during settings IPC or preflight.
         // Do not tear down the existing TUN for a superseded command.
         if (!commandCurrent()) return
+        val xrayOwner = Any()
+        val previous = controller
+        val warmSwitch = command != null && previous != null && vpnInterface != null &&
+            !prepared.usesSingBox && singBoxBridge == null && running
+        val active = XrayBridge(this, alternate = warmSwitch && previous?.alternate == false) {
+            onXrayUnexpectedExit(xrayOwner)
+        }
+        if (warmSwitch) {
+            startupXray = active
+            try {
+                if (!commandCurrent()) { active.stop(); return }
+                active.prepare()
+            } catch (_: Exception) {
+                runCatching { active.stop() }
+                if (commandCurrent()) rejectLiveReplacement("Не удалось подготовить новый процесс VPN")
+                return
+            } finally { if (startupXray === active) startupXray = null }
+            if (!commandCurrent()) { runCatching { active.stop() }; return }
+        }
         // Android establishes the replacement route atomically. Install an
         // unserved catch-all TUN while the old VPN is still alive; only then
         // retire the old native core. No intermediate physical-network window.
         if (vpnInterface != null) {
             val blocker = runCatching { establishBlockingTun(settings) }.getOrNull()
             if (blocker == null) {
+                if (warmSwitch) runCatching { active.stop() }
                 rejectLiveReplacement("Не удалось защитить трафик при смене сервера")
                 return
             }
@@ -585,6 +613,9 @@ class PhantomVpnService : VpnService() {
         handoverRetryRoute = null
         lastPhysicalRoute = runCatching { physicalRoute() }.getOrNull()
         val previousClosed = stopLocked(false, preserveBlocking = true)
+        // From here the common failure/stop path owns the prepared worker too.
+        xraySession = xrayOwner
+        controller = active
         sessionServerName = VpnServerLabel.fromRaw(raw)
         sessionShortName = VpnServerLabel.short(sessionServerName)
         // A protected handover is pending, not a connection failure.
@@ -629,10 +660,6 @@ class PhantomVpnService : VpnService() {
             vpnInterface = tun
 
             check(commandCurrent()) { "Подключение отменено" }
-            val xrayOwner = Any()
-            val active = XrayBridge(this) { onXrayUnexpectedExit(xrayOwner) }
-            xraySession = xrayOwner
-            controller = active
             // Provide an authenticated loopback HTTP inbound on every transport,
             // including TUIC/AnyTLS. Phantom's UID remains outside Android's TUN;
             // only explicit manual subscription requests use this proxy.
@@ -1456,7 +1483,7 @@ class PhantomVpnService : VpnService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val builder = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("Phantom")
+            .setContentTitle(getString(R.string.app_name))
             .setContentText(listOf(sessionServerName, message).filter(String::isNotBlank).joinToString(" · "))
             .setStyle(Notification.BigTextStyle().bigText(
                 listOf(sessionServerName, message).filter(String::isNotBlank).joinToString("\n")))
@@ -1545,7 +1572,8 @@ class PhantomVpnService : VpnService() {
             mutex.withLock {
                 stopLocked(report = false)
                 if (liveService === this@PhantomVpnService) {
-                    persist(requested = if (revokedByAndroid || !requested) false else null,
+                    val deferred = updateStartDeferred && commandEpoch.get() == 1L
+                    persist(requested = if (revokedByAndroid || (!requested && !deferred)) false else null,
                         running = false, status = STATUS_DISCONNECTED, since = 0L)
                 }
             }

@@ -58,6 +58,7 @@ class PhantomUpdateInstallReceiver : BroadcastReceiver() {
                 prefs.edit().remove("installer_record").remove("installer_started")
                     .remove("permission_request").apply()
                 context.getSystemService(NotificationManager::class.java).cancel(827)
+                if (started > 0) recoverAfterInstall(context)
             }
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
                 @Suppress("DEPRECATION")

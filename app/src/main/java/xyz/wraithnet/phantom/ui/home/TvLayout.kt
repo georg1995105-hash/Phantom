@@ -84,7 +84,7 @@ internal fun TvSideNavigation(
             .padding(horizontal = 8.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Text("PHANTOM", fontSize = 17.sp, fontWeight = FontWeight.Bold,
+        Text(androidx.compose.ui.res.stringResource(xyz.wraithnet.phantom.R.string.app_name).uppercase(), fontSize = 17.sp, fontWeight = FontWeight.Bold,
             color = c.onSurface, modifier = Modifier.padding(start = 12.dp))
         Text("VPN · Android TV", fontSize = 10.sp, color = c.onSurfaceVariant,
             modifier = Modifier.padding(start = 12.dp, bottom = 8.dp))

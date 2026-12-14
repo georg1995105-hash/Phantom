@@ -20,12 +20,14 @@ class SubscriptionStore(context: Context) {
         // The UI and WorkManager run in the app process. A shared process-wide lock
         // protects their read-modify-write operations and durable rollback snapshot.
         private val lock = Any()
+        private const val PICKS = "subscription_picks"
         private const val CURRENT = "subscriptions"
         private const val PREVIOUS = "subscriptions_previous"
     }
 
     private fun commitValues(values: Map<String, String?>, message: String) =
-        DurablePreferences.write(prefs, values, message)
+        DurablePreferences.write(prefs,
+            if (CURRENT in values && PICKS !in values) values + (PICKS to null) else values, message)
 
     // Legacy backup identity. Never send this value directly in a request.
     internal fun deviceId(): String = synchronized(lock) {
@@ -76,7 +78,10 @@ class SubscriptionStore(context: Context) {
                 }
                 commitValues(values, "Не удалось защитить сохранённые подписки")
             }
-            return decoded.getOrThrow()
+            val base = decoded.getOrThrow()
+            val picks = prefs.getString(PICKS, null) ?: return base
+            // A damaged optional selection cannot make an authenticated subscription unreadable.
+            return runCatching { SubscriptionPicks.applyTo(base, cipher.decrypt(picks)) }.getOrDefault(base)
         }
         val recovered = previous?.let { runCatching { decode(it) } }
         if (recovered?.isSuccess == true) {
@@ -147,6 +152,7 @@ class SubscriptionStore(context: Context) {
         saveSettings: () -> Unit): List<Subscription> = synchronized(lock) {
         val before = mutableMapOf(CURRENT to prefs.getString(CURRENT, null),
             PREVIOUS to prefs.getString(PREVIOUS, null), "device_id" to prefs.getString("device_id", null))
+        before[PICKS] = prefs.getString(PICKS, null)
         var unreadable = false
         val current = try { readLocked() } catch (failure: UnreadableSubscriptions) {
             if (!recoverUnreadableStore) throw failure
@@ -211,10 +217,22 @@ class SubscriptionStore(context: Context) {
 
     fun observeChanges(onChange: () -> Unit): () -> Unit {
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == CURRENT) onChange()
+            if (key == CURRENT || key == PICKS) onChange()
         }
         prefs.registerOnSharedPreferenceChangeListener(listener)
         return { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+
+    // A pick changes no server material. Commit just the authenticated selection.
+    // The next collection write incorporates it and clears PICKS in the same commit.
+    internal fun select(owner: Subscription, server: ServerProfile): List<Subscription> = synchronized(lock) {
+        val current = readLocked()
+        val updated = SubscriptionPicks.select(current, owner, server)
+        if (updated !== current) {
+            val encoded = SubscriptionPicks.encode(updated)
+            commitValues(mapOf(PICKS to cipher.protectSnapshot(encoded)), "Не удалось сохранить выбор сервера")
+        }
+        updated
     }
 
     private fun writeLocked(items: List<Subscription>, previous: List<Subscription>) {
@@ -225,7 +243,7 @@ class SubscriptionStore(context: Context) {
         val json = JSONArray(items.map(::toJson)).toString()
         val old = prefs.getString(CURRENT, null)
         val oldPlain = old?.let(cipher::decrypt)
-        if (oldPlain == json) return
+        if (oldPlain == json && !prefs.contains(PICKS)) return
         CollectionBudget.requireMutation(previous, items, Utf8Size.of(json),
             oldPlain?.let(Utf8Size::of) ?: 0L)
         val protected = cipher.protectSnapshot(json)

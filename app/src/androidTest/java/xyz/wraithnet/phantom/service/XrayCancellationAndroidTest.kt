@@ -28,7 +28,7 @@ class XrayCancellationAndroidTest {
         instrumentation.uiAutomation.executeShellCommand(command)).bufferedReader().use { it.readText() }
 
     private fun pid(): Int = context.getSystemService(ActivityManager::class.java)
-        .runningAppProcesses.orEmpty().firstOrNull { it.processName == "${context.packageName}:xray" }?.pid ?: -1
+        .runningAppProcesses.orEmpty().firstOrNull { it.processName in setOf("${context.packageName}:xray", "${context.packageName}:xray_handover") }?.pid ?: -1
 
     private fun await(timeout: Long, message: String, condition: () -> Boolean) {
         val until = SystemClock.elapsedRealtime() + timeout
