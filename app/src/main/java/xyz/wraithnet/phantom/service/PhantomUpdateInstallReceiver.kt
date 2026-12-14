@@ -70,7 +70,7 @@ class PhantomUpdateInstallReceiver : BroadcastReceiver() {
                     pendingConfirmation = confirmation
                     confirmationDispatched = false
                     openPendingConfirmation(context)
-                    notifyUser(context, "Подтвердите обновление Phantom", confirmation)
+                    notifyUser(context, "Подтвердите обновление ${context.getString(R.string.app_name)}", confirmation)
                 }
             }
             else -> {
@@ -81,7 +81,7 @@ class PhantomUpdateInstallReceiver : BroadcastReceiver() {
                 else if (status == PackageInstaller.STATUS_FAILURE_ABORTED)
                     "Установка отменена. Проверенный APK сохранён, можно установить позже."
                 else "Android не завершил установку (код $status). Можно повторить установку без новой загрузки."
-                notifyUser(context, "Не удалось установить обновление Phantom", null)
+                notifyUser(context, "Не удалось установить обновление ${context.getString(R.string.app_name)}", null)
             }
         }
     }
@@ -89,7 +89,7 @@ class PhantomUpdateInstallReceiver : BroadcastReceiver() {
     private fun notifyUser(context: Context, message: String, confirmation: Intent?) {
         val manager = context.getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= 26) manager.createNotificationChannel(
-            NotificationChannel(CHANNEL, "Обновления Phantom", NotificationManager.IMPORTANCE_HIGH)
+            NotificationChannel(CHANNEL, "Обновления ${context.getString(R.string.app_name)}", NotificationManager.IMPORTANCE_HIGH)
         )
         if (Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {

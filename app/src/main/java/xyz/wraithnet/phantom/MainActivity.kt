@@ -107,6 +107,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        lifecycleScope.launch(Dispatchers.IO) {
+            xyz.wraithnet.phantom.data.PersonalOta.retireLegacyChannel(applicationContext)
+        }
         enableEdgeToEdge()
         externalImport.value = extractImportedText(intent)
         val refreshWork = PeriodicWorkRequestBuilder<SubscriptionRefreshWorker>(

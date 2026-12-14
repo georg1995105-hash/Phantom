@@ -11,8 +11,7 @@ class PersonalOtaTest {
 
     @Test fun personalIsOptInAndCannotRedirect() {
         val r = PersonalOta.parse(manifest().put("url", "https://example.invalid").toString())
-        val channel = if (xyz.wraithnet.phantom.BuildConfig.APPLICATION_ID.endsWith(".beta")) "beta" else "v1"
-        assertEquals("https://phantom.veor.pro/personal-ota/$channel/$digest.apk", r.downloadUrl)
+        assertEquals("https://phantom.veor.pro/personal-ota/beta/$digest.apk", r.downloadUrl)
         assertEquals(94L, requireNotNull(r.personalCode))
         assertTrue(r.isBeta && r.isPersonal)
         assertFalse(PhantomUpdates.channelAllows(r, UpdateChannel.STABLE))
@@ -36,12 +35,15 @@ class PersonalOtaTest {
         assertFalse(PersonalOta.valid("b".repeat(32) + "\n"))
     }
 
-    @Test fun chooseNewestAndPreferStableOnTie() {
-        val p = PersonalOta.parse(manifest().toString())
-        val stable = PhantomRelease(p.version, "https://example.invalid", digest, p.sizeBytes, "")
-        assertSame(p, PersonalOta.prefer(p, null))
-        assertSame(p, PersonalOta.prefer(p, stable.copy(version = "0.3.66")))
-        assertSame(stable, PersonalOta.prefer(p, stable))
-        assertFalse(PersonalOta.prefer(p, stable.copy(version = "0.3.68")).isPersonal)
+    @Test fun channelIsFixedByTheInstalledPackage() {
+        val personal = PersonalOta.parse(manifest().toString())
+        val stable = PhantomRelease(personal.version, "https://example.invalid", digest, personal.sizeBytes, "")
+        val standalone = xyz.wraithnet.phantom.BuildConfig.APPLICATION_ID.endsWith(".beta")
+        assertEquals(standalone, PhantomUpdates.channelAllows(personal))
+        assertEquals(!standalone, PhantomUpdates.channelAllows(stable))
+        assertFalse(PhantomUpdates.channelAllows(personal.copy(
+            downloadUrl = personal.downloadUrl.replace("/beta/", "/v1/")), UpdateChannel.BETA))
+        assertFalse(PhantomUpdates.channelAllows(personal.copy(isBeta = false), UpdateChannel.STABLE))
+        assertFalse(PhantomUpdates.channelAllows(personal.copy(personalCode = null), UpdateChannel.BETA))
     }
 }

@@ -211,12 +211,12 @@ class PhantomUpdatesVersionTest {
             releases, "0.3.25-beta.2", UpdateChannel.BETA, universal))
     }
 
-    @Test fun betaOptOutDisallowsStaleBetaButAllowsStable() {
+    @Test fun separateApplicationsRejectPublicPrereleasesAndCrossChannelInstalls() {
         val stable = PhantomRelease("0.3.26", "", "", 0, "", false)
         val beta = PhantomRelease("0.3.27-beta.1", "", "", 0, "", true)
         assertTrue(PhantomUpdates.channelAllows(stable, UpdateChannel.STABLE))
-        assertTrue(PhantomUpdates.channelAllows(stable, UpdateChannel.BETA))
-        assertTrue(PhantomUpdates.channelAllows(beta, UpdateChannel.BETA))
+        assertFalse(PhantomUpdates.channelAllows(stable, UpdateChannel.BETA))
+        assertFalse(PhantomUpdates.channelAllows(beta, UpdateChannel.BETA))
         assertFalse(PhantomUpdates.channelAllows(beta, UpdateChannel.STABLE))
         assertFalse(PhantomUpdates.eligibleForChannel(
             draft = false, prerelease = true,

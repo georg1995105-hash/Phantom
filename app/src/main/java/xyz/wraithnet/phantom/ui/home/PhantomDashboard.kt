@@ -969,7 +969,7 @@ internal fun AppUpdateSheet(
                     modifier = Modifier.size(22.dp))
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
-                    Text("Обновление Phantom",
+                    Text("Обновление ${androidx.compose.ui.res.stringResource(R.string.app_name)}",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold)
                     FlowRow {
@@ -1019,7 +1019,7 @@ internal fun AppUpdateSheet(
                         Spacer(Modifier.height(5.dp))
                         Text("Android не разрешит обновление поверх этой копии. " +
                             "Сначала сохраните подписки и настройки в резервную копию. " +
-                            "Не удаляйте Phantom до сохранения файла.",
+                            "Не удаляйте приложение до сохранения файла.",
                             fontSize = 12.sp, lineHeight = 17.sp,
                             color = c.onErrorContainer)
                         TextButton(onClick = onOpenBackup, modifier = Modifier.tvFocusRing()) {
