@@ -11,12 +11,19 @@ import org.json.JSONObject
 /** Personal builds use the release signature and immutable APK paths, never a public prerelease. */
 internal object PersonalOta {
     val standalone = xyz.wraithnet.phantom.BuildConfig.APPLICATION_ID == "xyz.wraithnet.phantom.beta"
-    private val BASE = "https://phantom.veor.pro/personal-ota/" + if (standalone) "beta/" else "v1/"
+    private const val BASE = "https://phantom.veor.pro/personal-ota/beta/"
     private val digest = Regex("[a-f0-9]{64}")
     private val format = Regex("[a-f0-9]{32}")
     private fun store(ctx: Context) = AtomicFile(File(ctx.noBackupFilesDir, "personal-ota-v1"))
     fun valid(code: String) = format.matches(code)
-    fun enrolled(ctx: Context) = store(ctx).baseFile.isFile
+    fun enrolled(ctx: Context) = standalone && store(ctx).baseFile.isFile
+
+    /** Both packages used to save a mutable channel flag. Only Beta owns a credential now. */
+    fun retireLegacyChannel(ctx: Context) {
+        val prefs = ctx.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
+        if (prefs.contains("beta_apk_updates")) prefs.edit().remove("beta_apk_updates").apply()
+        if (!standalone) store(ctx).delete()
+    }
 
     @Synchronized private fun read(ctx: Context): String {
         val encrypted = store(ctx).openRead().bufferedReader().use { it.readText() }
@@ -41,6 +48,7 @@ internal object PersonalOta {
     }
 
     suspend fun activate(ctx: Context, code: String) {
+        check(standalone)
         fetch(ctx, code)
         save(ctx, code)
     }
@@ -57,7 +65,7 @@ internal object PersonalOta {
 
     fun downloadHeaders(ctx: Context, release: PhantomRelease): Map<String, String> {
         require(release.isPersonal && release.isBeta && release.downloadUrl == apk(release.sha256))
-        check(PhantomUpdates.selectedChannel(ctx) == UpdateChannel.BETA)
+        check(standalone)
         return headers(read(ctx))
     }
 
@@ -80,10 +88,8 @@ internal object PersonalOta {
             parse(requireNotNull(response.body).byteStream().use { PhantomHttp.readUtf8Limited(it, 32768) })
         }
 
-    internal fun prefer(personal: PhantomRelease, stable: PhantomRelease?): PhantomRelease =
-        if (stable == null || PhantomUpdates.isNewer(personal.version, stable.version)) personal else stable
-
     suspend fun checkForUpdate(ctx: Context, installed: String): PhantomRelease? {
+        check(standalone)
         val release = try {
             fetch(ctx, read(ctx))
         } catch (cancel: CancellationException) {

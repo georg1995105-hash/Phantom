@@ -971,6 +971,7 @@ fun HomeScreen(
 
     // Retry after network failures on a later foreground, instead of suppressing OTA for six hours.
     LaunchedEffect(refreshVersion, otaChannelEpoch) {
+        if (PersonalOta.standalone && !PersonalOta.enrolled(context)) return@LaunchedEffect
         val requestEpoch = otaChannelEpoch
         val now = System.currentTimeMillis()
         if (!otaDownload && otaDownloadJob?.isActive != true &&
@@ -992,7 +993,7 @@ fun HomeScreen(
                 if (result != null && (channelRequested || UpdatePromptPolicy.shouldShow(
                         System.currentTimeMillis(), prefs.getLong(UpdatePromptPolicy.LAST_SHOWN, 0L)))) {
                     otaDismissed = false
-                    // Switching channels from Settings should show a newly
+                    // Activating Beta in Settings should show a newly
                     // available update right away, without leaving Settings.
                     otaManuallyRequested = channelRequested
                     showOtaSheet = true
@@ -1056,11 +1057,10 @@ fun HomeScreen(
             }
             val action = snackbar.showSnackbar(
                 failureMessage,
-                actionLabel = if (PersonalOta.standalone || PhantomUpdates.selectedChannel(context) == xyz.wraithnet.phantom.data.UpdateChannel.BETA &&
-                    PersonalOta.enrolled(context)) null else "Скачать APK",
+                actionLabel = if (PersonalOta.standalone) null else "Скачать APK",
                 duration = SnackbarDuration.Long,
             )
-            if (action == SnackbarResult.ActionPerformed && requestEpoch == otaChannelEpoch) {
+            if (!PersonalOta.standalone && action == SnackbarResult.ActionPerformed && requestEpoch == otaChannelEpoch) {
                 openUrl(PhantomUpdates.STABLE_MIRROR_URL)
             }
         }
@@ -1069,8 +1069,8 @@ fun HomeScreen(
     fun startOtaInstall() {
         if (otaDownload || otaDownloadJob?.isActive == true) return
         val release = availableUpdate ?: return
-        // Do not allow a previously shown beta to install after switching back to Stable.
-        if (!PhantomUpdates.channelAllows(release, PhantomUpdates.selectedChannel(context))) {
+        // Reject stale offers from a different application.
+        if (!PhantomUpdates.channelAllows(release)) {
             availableUpdate = null
             showOtaSheet = false
             return
@@ -1090,8 +1090,7 @@ fun HomeScreen(
                     onStatus = { otaTransferMode = it })
                 if (requestEpoch != otaChannelEpoch) return@launch
                 otaFile = file
-                if (!PhantomUpdates.channelAllows(release,
-                        PhantomUpdates.selectedChannel(appContext))) {
+                if (!PhantomUpdates.channelAllows(release)) {
                     otaError = "Канал обновлений изменён. Проверьте новую версию."
                     return@launch
                 }
@@ -1100,7 +1099,7 @@ fun HomeScreen(
                 val launched = PhantomUpdates.openInstaller(appContext, file, release)
                 if (!launched && requestEpoch == otaChannelEpoch) {
                     otaError = if (!appContext.packageManager.canRequestPackageInstalls())
-                        "Разрешите установку из Phantom — затем установка продолжится сама"
+                        "Разрешите установку из ${appContext.getString(xyz.wraithnet.phantom.R.string.app_name)}. Затем установка продолжится сама."
                     else "Вернитесь в Phantom для продолжения установки"
                 }
             } catch (_: CancellationException) {
@@ -1425,7 +1424,7 @@ fun HomeScreen(
                     onBackupRequestHandled = { openBackupFromOta = false },
                     onCheckAppUpdate = ::checkAppUpdateNow,
                     onOpenWebsite = { openUrl("https://phantom.veor.pro/") },
-                    onUpdateChannelChanged = {
+                    onBetaActivated = {
                         otaDownloadJob?.cancel()
                         availableUpdate = null
                         otaFile = null
@@ -1512,8 +1511,8 @@ fun HomeScreen(
             onMinimize = { showOtaSheet = false; otaMinimized = true; otaDismissed = true },
             onUpdate = { softTap(); startOtaInstall() },
             onDownloadInBrowser = {
-                availableUpdate?.takeUnless { it.isPersonal }?.let {
-                    openExternalUrl(if (it.isBeta) it.downloadUrl else PhantomUpdates.STABLE_MIRROR_URL,
+                availableUpdate?.takeIf { !PersonalOta.standalone && PhantomUpdates.channelAllows(it) }?.let {
+                    openExternalUrl(PhantomUpdates.STABLE_MIRROR_URL,
                         fromUpdateDialog = true)
                 }
             },
@@ -2035,7 +2034,7 @@ private fun PhantomSettings(
     onThemeChange: (PhantomThemeMode) -> Unit,
     onCheckAppUpdate: () -> Unit,
     onOpenWebsite: () -> Unit,
-    onUpdateChannelChanged: () -> Unit,
+    onBetaActivated: () -> Unit,
     onBackupRestored: () -> Unit,
     openBackupRequest: Boolean = false,
     onBackupRequestHandled: () -> Unit = {}
@@ -2096,8 +2095,6 @@ private fun PhantomSettings(
     }
     var bootConnect by remember { mutableStateOf(prefs.getBoolean(VpnBootPolicy.PREF_KEY, false)) }
     var autoApkUpdates by remember { mutableStateOf(prefs.getBoolean("auto_apk_updates", true)) }
-    var betaApkUpdates by remember { mutableStateOf(
-        prefs.getBoolean(PhantomUpdates.BETA_UPDATES_PREF, false)) }
 
     var showThemeGallery by rememberSaveable { mutableStateOf(false) }
     var tileMessage by remember { mutableStateOf<String?>(null) }
@@ -2191,12 +2188,7 @@ private fun PhantomSettings(
         AboutSettings(
             version = version,
             autoApkUpdates = autoApkUpdates,
-            betaApkUpdates = betaApkUpdates,
-            onToggleBeta = { enabled ->
-                betaApkUpdates = enabled
-                PhantomUpdates.setBetaEnabled(context, enabled)
-                onUpdateChannelChanged()
-            },
+            onBetaActivated = onBetaActivated,
             onToggleAuto = { enabled ->
                 autoApkUpdates = enabled
                 prefs.edit().putBoolean("auto_apk_updates", enabled).apply()
@@ -2631,8 +2623,7 @@ private fun SettingsTile(
 private fun AboutSettings(
     version: String,
     autoApkUpdates: Boolean,
-    betaApkUpdates: Boolean,
-    onToggleBeta: (Boolean) -> Unit,
+    onBetaActivated: () -> Unit,
     onToggleAuto: (Boolean) -> Unit,
     onCheckUpdate: () -> Unit,
     onOpenWebsite: () -> Unit,
@@ -2645,10 +2636,10 @@ private fun AboutSettings(
     val otaContext = LocalContext.current
     var activating by remember { mutableStateOf(false) }
     var enrolled by remember { mutableStateOf(PersonalOta.enrolled(otaContext)) }
-    if (activating) PersonalOtaDialog(onDismiss = { activating = false }) {
+    if (PersonalOta.standalone && activating) PersonalOtaDialog(onDismiss = { activating = false }) {
         activating = false
         enrolled = true
-        onToggleBeta(true)
+        onBetaActivated()
     }
     val componentsFocus = remember { FocusRequester() }
     val logFocus = remember { FocusRequester() }
@@ -2693,7 +2684,7 @@ private fun AboutSettings(
                 Text(if (PersonalOta.standalone) "PHANTOM BETA" else "PHANTOM", style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(6.dp))
-                Text("Версия ${version}", modifier = Modifier.clickable { activating = true },
+                Text("Версия ${version}",
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             funActionRow("Сайт Phantom", Icons.Default.Language, onClick = onOpenWebsite)
@@ -2706,7 +2697,7 @@ private fun AboutSettings(
             ) {
                 Column(Modifier.weight(1f)) {
                     Text("Автообновление по Wi-Fi", fontWeight = FontWeight.Medium)
-                    Text("Установка поверх Phantom с сохранением подписок и настроек.",
+                    Text("При обновлении подписки и настройки сохраняются.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall)
                 }
@@ -2723,19 +2714,6 @@ private fun AboutSettings(
                             style = MaterialTheme.typography.bodySmall)
                     }
                 }
-            } else Row(
-                Modifier.fillMaxWidth().tvFocusRing().toggleable(
-                    value = betaApkUpdates, role = Role.Switch, onValueChange = onToggleBeta
-                ).padding(horizontal = 18.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text(if (enrolled) "Личная бета" else "Получать бета-обновления", fontWeight = FontWeight.Medium)
-                    Text("Ранние тестовые версии. На стабильную — при следующем обновлении.",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodySmall)
-                }
-                Switch(checked = betaApkUpdates, onCheckedChange = null)
             }
             funActionRow("Проверить обновление приложения", Icons.Default.SystemUpdateAlt,
                 onClick = onCheckUpdate)

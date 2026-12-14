@@ -20,8 +20,6 @@ import java.io.IOException
 import android.os.SystemClock
 import android.util.AtomicFile
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.async
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CancellationException
@@ -53,21 +51,15 @@ enum class UpdateChannel { STABLE, BETA }
 
 /** Verified self-updates from the project's published GitHub Releases. */
 object PhantomUpdates {
-    const val BETA_UPDATES_PREF = "beta_apk_updates"
+    internal val packageChannel: UpdateChannel
+        get() = if (PersonalOta.standalone) UpdateChannel.BETA else UpdateChannel.STABLE
 
-    fun selectedChannel(context: Context): UpdateChannel =
-        if (PersonalOta.standalone || context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
-                .getBoolean(BETA_UPDATES_PREF, false)) UpdateChannel.BETA
-        else UpdateChannel.STABLE
-
-    fun setBetaEnabled(context: Context, enabled: Boolean) {
-        context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
-            .edit().putBoolean(BETA_UPDATES_PREF, enabled).apply()
-    }
-
-    /** A channel change never changes the installed package or its data. */
-    internal fun channelAllows(release: PhantomRelease, channel: UpdateChannel): Boolean =
-        (!release.isBeta && !release.isPersonal) || channel == UpdateChannel.BETA
+    internal fun channelAllows(release: PhantomRelease, channel: UpdateChannel = packageChannel): Boolean =
+        when (channel) {
+            UpdateChannel.STABLE -> !release.isBeta && !release.isPersonal && !release.version.contains("-beta.")
+            UpdateChannel.BETA -> release.isBeta && release.isPersonal && release.personalCode != null &&
+                release.downloadUrl == PersonalOta.apk(release.sha256)
+        }
 
     private const val RELEASES_API = "https://api.github.com/repos/georg1995105-hash/Phantom/releases"
     // Published with every stable GitHub Release. This is a tiny, public CDN
@@ -361,11 +353,10 @@ object PhantomUpdates {
         }
     }
 
-    private fun parseMetadata(raw: String, channel: UpdateChannel): JSONArray {
+    private fun parseMetadata(raw: String): JSONArray {
         JsonInputBudget.validate(raw, maxChars = 2 * 1024 * 1024,
             maxStringChars = 2 * 1024 * 1024)
-        return compactMetadata(if (channel == UpdateChannel.STABLE) JSONArray().put(JSONObject(raw))
-            else JSONArray(raw))
+        return compactMetadata(JSONArray().put(JSONObject(raw)))
     }
 
     /** A broken upload is not evidence that the installed app is current.
@@ -416,37 +407,14 @@ object PhantomUpdates {
         .filterIsInstance<PhantomHttp.HttpStatusException>()
         .any { it.status == 403 || it.status == 429 }
 
-    suspend fun check(context: Context, channel: UpdateChannel = selectedChannel(context)):
+    suspend fun check(context: Context):
         PhantomRelease? = withContext(Dispatchers.IO) {
         if (PersonalOta.standalone) {
             if (!PersonalOta.enrolled(context)) throw IOException(
                 "Для обновлений откройте «О приложении» и нажмите «Личная бета».")
             return@withContext PersonalOta.checkForUpdate(context, xyz.wraithnet.phantom.BuildConfig.VERSION_NAME)
         }
-        if (channel == UpdateChannel.BETA && PersonalOta.enrolled(context)) {
-            val installed = context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
-            val stable = async {
-                try {
-                    Result.success(check(context, UpdateChannel.STABLE))
-                } catch (cancel: CancellationException) {
-                    throw cancel
-                } catch (error: Exception) {
-                    Result.failure<PhantomRelease?>(error)
-                }
-            }
-            val personal = try {
-                PersonalOta.checkForUpdate(context, installed)
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (failure: IOException) {
-                return@withContext stable.await().getOrNull() ?: throw failure
-            }
-            if (personal == null) return@withContext stable.await().getOrThrow()
-            // An unreachable public API must not hold up the private channel.
-            val publicRelease = withTimeoutOrNull(3000L) { stable.await() }?.getOrNull()
-            stable.cancel()
-            return@withContext PersonalOta.prefer(personal, publicRelease)
-        }
+        val channel = UpdateChannel.STABLE
         metadataMutex.lock()
         try {
             val installed = context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
@@ -455,25 +423,22 @@ object PhantomUpdates {
             // Avoid API limits for stable users. Older releases do not contain
             // this asset yet, so a 404 (or transport failure) falls back to
             // the established GitHub API and verified ETag cache below.
-            if (channel == UpdateChannel.STABLE) {
-                try {
-                    return@withContext PhantomHttp.get(context, STABLE_METADATA_URL,
-                        manual = true, callTimeoutMs = 15_000L) { response ->
-                        val raw = response.body?.byteStream()?.use {
-                            PhantomHttp.readUtf8Limited(it, 2 * 1024 * 1024)
-                        } ?: error("GitHub не вернул сведения о выпуске")
-                        checkedRelease(parseMetadata(raw, channel), installed, channel, candidates)
-                    }
-                } catch (cancel: CancellationException) {
-                    throw cancel
-                } catch (error: IncompleteRelease) {
-                    incomplete = error
-                } catch (_: Exception) {
-                    // Transport or malformed manifest: retry against the release API.
+            try {
+                return@withContext PhantomHttp.get(context, STABLE_METADATA_URL,
+                    manual = true, callTimeoutMs = 15_000L) { response ->
+                    val raw = response.body?.byteStream()?.use {
+                        PhantomHttp.readUtf8Limited(it, 2 * 1024 * 1024)
+                    } ?: error("GitHub не вернул сведения о выпуске")
+                    checkedRelease(parseMetadata(raw), installed, channel, candidates)
                 }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: IncompleteRelease) {
+                incomplete = error
+            } catch (_: Exception) {
+                // Transport or malformed manifest: retry against the release API.
             }
-            val url = if (channel == UpdateChannel.STABLE) "$RELEASES_API/latest"
-                else "$RELEASES_API?per_page=20"
+            val url = "$RELEASES_API/latest"
             val cache = AtomicFile(File(context.cacheDir, "ota-metadata-${channel.name.lowercase()}.json"))
             val previous = runCatching {
                 val storedText = cache.openRead().use { PhantomHttp.readUtf8Limited(it, 2 * 1024 * 1024) }
@@ -482,7 +447,7 @@ object PhantomUpdates {
                 val stored = JSONObject(storedText)
                 require(stored.getString("url") == url)
                 // Never send an ETag for a body we cannot use after a 304.
-                checkedRelease(parseMetadata(stored.getString("body"), channel), installed, channel, candidates)
+                checkedRelease(parseMetadata(stored.getString("body")), installed, channel, candidates)
                 stored
             }.getOrNull()
             PhantomHttp.get(context, url, headers = buildMap {
@@ -496,15 +461,14 @@ object PhantomUpdates {
                     ?: error("Нет сохранённых данных обновления")
                 else response.body?.byteStream()?.use { PhantomHttp.readUtf8Limited(it, 2 * 1024 * 1024) }
                     ?: error("GitHub не вернул данные обновлений")
-                val releases = parseMetadata(raw, channel)
+                val releases = parseMetadata(raw)
                 val selected = checkedRelease(releases, installed, channel, candidates)
                 incomplete?.let { error ->
                     // A stale REST response must not hide a newer incomplete upload.
                     if (selected == null || isNewer(error.version, selected.version)) throw error
                 }
                 if (response.code != 304) {
-                    val compact = if (channel == UpdateChannel.STABLE) releases.getJSONObject(0).toString()
-                        else releases.toString()
+                    val compact = releases.getJSONObject(0).toString()
                     val record = JSONObject().put("url", url).put("body", compact)
                         .put("etag", response.header("ETag").orEmpty()).toString()
                     var output: FileOutputStream? = null
@@ -526,6 +490,7 @@ object PhantomUpdates {
         onSpeed: ((Long) -> Unit)? = null,
         onStatus: ((String) -> Unit)? = null,
     ): File = withContext(Dispatchers.IO) {
+        require(channelAllows(release)) { "Обновление предназначено для другого приложения" }
         downloadVerified(context, release, onProgress, onSpeed, onStatus)
     }
 
@@ -955,7 +920,7 @@ object PhantomUpdates {
             return@withContext false
         }
         val installed = context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
-        if (!isNewer(release.version, installed) || !channelAllows(release, selectedChannel(context))) {
+        if (!isNewer(release.version, installed) || !channelAllows(release)) {
             clearPendingInstall(context)
             return@withContext false
         }
@@ -989,7 +954,7 @@ object PhantomUpdates {
         try {
             installMutex.lock()
             locked = true
-            require(channelAllows(release, selectedChannel(context))) { "Канал обновлений изменён" }
+            require(channelAllows(release)) { "Канал обновлений изменён" }
             verifyReleaseFile(context, apk, release)
             if (requireIdleVpn && !automaticInstallAllowed(context)) return@withContext false
             if (!context.packageManager.canRequestPackageInstalls()) {
@@ -1096,7 +1061,7 @@ object PhantomUpdates {
                             session.fsync(output)
                         }
                         job.ensureActive()
-                        require(channelAllows(release, selectedChannel(context))) { "Канал обновлений изменён" }
+                        require(channelAllows(release)) { "Канал обновлений изменён" }
                         if (requireIdleVpn && !automaticInstallAllowed(context)) throw AutomaticInstallDeferred()
                         recordInstallerStart(context, release)
                         val callback = Intent(context, PhantomUpdateInstallReceiver::class.java)
@@ -1121,7 +1086,7 @@ object PhantomUpdates {
             }
             if (requireIdleVpn) return@withContext false
             currentCoroutineContext().ensureActive()
-            require(channelAllows(release, selectedChannel(context))) { "Канал обновлений изменён" }
+            require(channelAllows(release)) { "Канал обновлений изменён" }
             if (!PhantomUpdateInstallReceiver.isForeground) {
                 if (allowPermissionPrompt) savePendingInstall(context, release)
                 return@withContext false
