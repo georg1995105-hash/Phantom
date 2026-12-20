@@ -3,7 +3,7 @@
 
 import argparse
 import base64
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, suppress
 import hashlib
 import http.server
 import json
@@ -115,9 +115,31 @@ def install_from_files(ui, apk, target, receipt):
     source = entry.get("package")
     adb("shell", "appops", "set", source, "REQUEST_INSTALL_PACKAGES", "deny")
     receipt["install_source"] = source
+    # Open Android's per-source consent page directly. Files variants differ
+    # in whether tapping a blocked APK opens that page or shows an interstitial.
+    adb("shell", "am", "start", "-W", "-a", "android.settings.MANAGE_UNKNOWN_APP_SOURCES",
+        "-d", "package:" + source)
+    deadline = time.monotonic() + 30
+    while True:
+        consent = ota.source_switch(ui.tree(), source)
+        if consent is not None:
+            break
+        assert time.monotonic() < deadline, "Android did not show the Files install-source setting"
+        time.sleep(.3)
+    assert consent.get("checked") == "false" and consent.get("enabled") == "true"
+    ui.tap_node(consent)
+    deadline = time.monotonic() + 15
+    while True:
+        consent = ota.source_switch(ui.tree(), source)
+        if consent is not None and consent.get("checked") == "true":
+            break
+        assert time.monotonic() < deadline, "Android did not apply the Files install-source setting"
+        time.sleep(.3)
+    ota.verify_install_source_permission(ui, receipt)
+    adb("shell", "am", "start", "-W", *intent)
+    receipt["permission_return_at"] = time.monotonic()
+    entry = ui.wait(name, packages={source})
     receipt["operation_started"] = ui.tap_node(entry)
-    ota.wait_unknown_source(ui, time.monotonic() + 60, receipt, allow_settings_button=True)
-    ota.grant_source_and_return(ui, receipt)
     ota.finish_system_install(ui, target, receipt)
     assert receipt["system_confirmation_required"]
 
@@ -167,9 +189,16 @@ def main():
         seed(ui, origins)
         before = snapshot(origins)
         print("Two loopback URL subscriptions, selected server, favorite and theme seeded", flush=True)
-        install_from_files(ui, args.target, target, receipt)
-        verify_ui(ui)
-        assert snapshot(origins) == before, "Updating changed the app UID, subscription data, provider IDs or settings"
+        try:
+            install_from_files(ui, args.target, target, receipt)
+            verify_ui(ui)
+            assert snapshot(origins) == before, "Updating changed the app UID, subscription data, provider IDs or settings"
+        except Exception:
+            with suppress(Exception):
+                packages = sorted({item.get("package") for item in ui.tree().iter("node") if item.get("package")})
+                print("Foreground packages:", packages, flush=True)
+            print("Installed release:", ota.installed(), flush=True)
+            raise
         receipt["retained_subscriptions_and_settings"] = True
     print("SIGNED_INSTALL_PASS", json.dumps(receipt, sort_keys=True), flush=True)
 
