@@ -35,7 +35,7 @@ RELEASES = f"/{REPO}/releases"
 METADATA = RELEASES + "/latest/download/phantom-ota-metadata.json"
 PROVIDERS = {"one.test": ("FirstPlan", "EastNode", 443),
              "two.test": ("SecondPlan", "WestNode", 8443)}
-HOSTS = ["github.com", *PROVIDERS]
+HOSTS = ["github.com", "api.github.com", *PROVIDERS]
 
 
 def certificates(root):
@@ -84,11 +84,17 @@ def local_server(root, data, patch):
             if host in PROVIDERS and self.path == "/json":
                 title, node, port = PROVIDERS[host]
                 body = f"vless://00000000-0000-4000-8000-000000000001@192.0.2.1:{port}#{node}".encode()
+                response = title
             elif host == "github.com" and self.path == METADATA:
-                body = json.dumps(data if enabled.is_set() else dict(data, tag_name="v" + BASE[0], assets=[])).encode()
+                candidate_available = enabled.is_set()
+                body = json.dumps(data if candidate_available else
+                                  dict(data, tag_name="v" + BASE[0], assets=[])).encode()
+                response = "metadata" if candidate_available else "baseline-metadata"
             elif host == "github.com" and self.path == patch_url and enabled.is_set():
                 body = patch
             else:
+                if host in ("github.com", "api.github.com"):
+                    fetched.append("REST fallback rejected" if host == "api.github.com" else "unexpected GitHub request")
                 self.send_error(404)
                 return
             self.send_response(200)
@@ -103,7 +109,7 @@ def local_server(root, data, patch):
                 fetched.append("delta")
             else:
                 self.wfile.write(body)
-                fetched.append(title or "metadata")
+                fetched.append(response)
 
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(root / "server.pem", root / "server.key")
@@ -208,8 +214,8 @@ def offline_fixture(root, data, patch):
     hosts = "/system/etc/hosts"
     adb("shell", "test", "!", "-e", cert)
     adb("pull", hosts, str(root / "original"))
-    (root / "hosts").write_bytes((root / "original").read_bytes() +
-                                ("\n127.0.0.1 " + " ".join(HOSTS) + "\n").encode())
+    entries = "\n" + "".join(f"127.0.0.1 {host}\n" for host in HOSTS)
+    (root / "hosts").write_bytes((root / "original").read_bytes() + entries.encode())
     with local_server(root, data, patch) as (port, enabled, fetched):
         adb("reverse", "tcp:443", f"tcp:{port}")
         try:
@@ -218,6 +224,9 @@ def offline_fixture(root, data, patch):
             adb("shell", "chmod", "644", hosts, cert)
             adb("shell", "restorecon", hosts, cert)
             require_offline()
+            for host in HOSTS:
+                resolution = adb("shell", "ping", "-n", "-c", "1", "-W", "1", host)
+                assert "(127.0.0.1)" in resolution.splitlines()[0], f"{host} must resolve to the fixture loopback"
             yield enabled, fetched
             require_offline()
         finally:
@@ -274,12 +283,36 @@ def exercise(ui, target, receipt, data, enabled, fetched):
     before = seed(ui)
     assert all(title in fetched for title, _, _ in PROVIDERS.values())
     print("Imported two HTTPS subscriptions, selected the second server, set favorite and light theme", flush=True)
+    assert "baseline-metadata" in fetched, "Startup check did not reach the stable metadata fixture"
     adb("shell", "appops", "set", PACKAGE, "REQUEST_INSTALL_PACKAGES", "deny")
     receipt["install_source"] = PACKAGE
-    fetched.clear()
+    label = "Проверить обновление приложения"
+    ui.scroll_to(label)
+    tree = ui.tree()
+    parents = {child: parent for parent in tree.iter() for child in parent}
+    action = ui.named(tree, label, {PACKAGE})
+    assert action is not None, "Missing update-check action in About"
+    while action.get("clickable") != "true" and action in parents:
+        action = parents[action]
+    assert action.get("clickable") == "true" and action.get("package") == PACKAGE
     enabled.set()
-    ui.tap_node(ui.scroll_to("Проверить обновление приложения"))
-    ui.wait("Обновление Phantom")
+    ui.tap_node(action)
+    deadline = time.monotonic() + 35
+    while time.monotonic() < deadline:
+        tree = ui.tree()
+        if ui.named(tree, "Обновление Phantom", {PACKAGE}) is not None:
+            break
+        if ui.named(tree, "Установлена актуальная версия", {PACKAGE}) is not None:
+            raise AssertionError("Manual check treated the available candidate as the installed release")
+        if ui.named(tree, "Скачать APK", {PACKAGE}) is not None:
+            messages = [node.get("text", "") for node in tree.iter("node") if node.get("package") == PACKAGE]
+            errors = [message for message in messages if message.startswith((
+                "Ошибка", "Не удалось", "Нет доступа", "GitHub временно", "Сервис обновлений",
+                "Проверка обновлений:", "Сервер не ответил", "Доступна версия"))]
+            raise AssertionError("Manual OTA check failed: " + (" / ".join(errors) or "APK recovery action displayed"))
+    else:
+        ui.capture("no-update-offer", tree)
+        raise AssertionError("Manual check did not display the update offer")
     ui.wait("Версия " + target["version"])
     assert "metadata" in fetched and "delta" not in fetched
     receipt["operation_started"] = ui.tap("Обновить")
