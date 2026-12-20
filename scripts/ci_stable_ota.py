@@ -26,6 +26,7 @@ import time
 
 from build_apk_delta import make_patch
 import ci_ota_install as ota
+from ci_device_ready import wait_ready
 from ci_ota_install import adb, PACKAGE, ACTIVITY
 from ci_prepare_ota_proof import REPO, digest, version
 
@@ -167,18 +168,32 @@ def isolate_fixture_routes():
           "verified dummy blackhole routes retained", dummy_defaults, flush=True)
 
 
-def prepare_avd(receipt):
+def prepare_avd(receipt, evidence):
     # Refuse non-CI devices, non-disposable images and previously populated AVDs.
     assert os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
     assert os.environ.get("GITHUB_REPOSITORY") == REPO
-    assert adb("get-serialno").startswith("emulator-")
+    serial = adb("get-serialno")
+    assert serial.startswith("emulator-")
     assert adb("shell", "getprop", "ro.kernel.qemu") == "1"
     assert adb("shell", "getprop", "ro.build.version.sdk") == "33"
     assert ota.installed() is None
     ota.require_root(receipt)
+    # The disposable system overlay may need a boot before it can be mounted.
+    remount = adb("remount")
+    print(remount, flush=True)
+    if "Now reboot your device for settings to take effect" in remount:
+        adb("reboot")
+        adb("wait-for-device", timeout=90)
+        wait_ready(evidence)
+        assert adb("get-serialno") == serial and ota.installed() is None
+        ota.require_root(receipt)
+        remount = adb("remount")
+        print(remount, flush=True)
+    assert "Now reboot your device" not in remount, "The test AVD remount still needs a reboot"
+    adb("shell", "test", "-w", "/system/etc/hosts")
+    adb("shell", "test", "-w", "/system/etc/security/cacerts")
+
     ota.network(False)
-    # Use a writable test image only. Never change device verification policy.
-    print(adb("remount"), flush=True)
     adb("shell", "wm", "dismiss-keyguard")
     isolate_fixture_routes()
     require_offline(wait=20)
@@ -311,7 +326,7 @@ def main():
         patch = root / f"phantom-delta-from-v{BASE[0]}.apkdelta"
         assert make_patch(str(args.previous), str(args.target), str(patch))
         data = release(target, patch)
-        prepare_avd(receipt)
+        prepare_avd(receipt, root)
         ui = ota.Ui(root / "screens")
         with offline_fixture(root, data, patch) as (enabled, fetched):
             ota.stage_previous(args.previous, previous, receipt)
