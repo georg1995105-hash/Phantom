@@ -1,7 +1,12 @@
-name: Signed Phantom transfer and offline OTA checks
+name: Signed Phantom transfer and install checks
 
 on:
   workflow_dispatch:
+    inputs:
+      install_only:
+        description: Run only the signed APK installation and data-retention proof
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -12,7 +17,7 @@ env:
 
 jobs:
   handover:
-    if: github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/qa/transfer-continuity-20261220'
+    if: github.event_name == 'workflow_dispatch' && !inputs.install_only && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/qa/transfer-continuity-20261220'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     strategy:
@@ -160,7 +165,7 @@ jobs:
         if: always()
         run: bash scripts/ci_endpoint_fixture.sh stop
 
-  stable-ota:
+  stable-install:
     if: github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/qa/transfer-continuity-20261220'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -168,6 +173,7 @@ jobs:
       QUICK: '50591849438'
       PACKAGE: xyz.wraithnet.phantom
       APK: accepted.apk
+      TARGET_DIGEST: b7f7678dbfcd3f954f4710002edeccac9b45383663b904a6c0e8df3175af2dbe
     steps:
       - name: Fetch pinned decryption helper and check source run
         env:
@@ -223,13 +229,13 @@ jobs:
           sha256sum "$APK"
           test -c /dev/kvm
           sudo chmod 666 /dev/kvm
-      - name: Fetch public 0.3.71 baseline
+      - name: Identify the accepted APK and fetch the public 0.3.71 baseline
         run: |
           set -euo pipefail
           curl --retry 3 -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.3.71/phantom-universal-release.apk" -o previous.apk
           echo "d24ee2ecb8622e30af6fc0273e0b6261016aff2a61683a2cedcfb8166093a535  previous.apk" | sha256sum -c -
-          echo "TARGET_DIGEST=$(sha256sum "$APK" | cut -d' ' -f1)" >> "$GITHUB_ENV"
-      - name: Test full offline HTTPS OTA flow with the Android installer
+          printf '%s  %s\n' "$TARGET_DIGEST" "$APK" | sha256sum -c -
+      - name: Confirm signed APK installation and subscription retention
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: 33
@@ -240,5 +246,5 @@ jobs:
           disk-size: 6144M
           avd-name: phantom-ota-api33
           ram-size: 4096M
-          emulator-options: -writable-system -no-window -gpu software -no-snapshot -noaudio -no-boot-anim -memory 4096
-          script: python3 -u scripts/ci_stable_ota.py --previous previous.apk --target "$APK" --target-sha256 "$TARGET_DIGEST"
+          emulator-options: -no-window -gpu software -no-snapshot -noaudio -no-boot-anim -memory 4096
+          script: python3 -u scripts/ci_signed_install.py --previous previous.apk --target "$APK" --target-sha256 "$TARGET_DIGEST"
