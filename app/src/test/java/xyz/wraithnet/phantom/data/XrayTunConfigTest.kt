@@ -183,6 +183,20 @@ class XrayTunConfigTest {
         assertEquals("xhttp", stream.getString("network"))
         assertEquals("h3", stream.getJSONObject("tlsSettings").getJSONArray("alpn").getString(0))
         assertEquals("/vpn", stream.getJSONObject("xhttpSettings").getString("path"))
+        assertTrue(stream.getJSONObject("finalmask").getJSONObject("quicParams").getBoolean("disableChromeParrot"))
+    }
+
+    @Test fun onlyQuicLinksGetMobileConnectionIds() {
+        fun stream(scheme: String, raw: String) = JSONObject(XrayConfigBuilder.build(
+            ServerProfile(id = "test", name = "test", scheme = scheme, raw = raw)))
+            .getJSONArray("outbounds").getJSONObject(0).getJSONObject("streamSettings")
+        val params = stream("hysteria2", "hysteria2://secret@example.org:443?sni=example.org")
+            .getJSONObject("finalmask").getJSONObject("quicParams")
+        assertTrue(params.getBoolean("disableChromeParrot"))
+        assertEquals(15, params.getInt("keepAlivePeriod"))
+        val key = "vless://00000000-0000-0000-0000-000000000001@example.org:443?type=xhttp"
+        for (extra in listOf("", "&security=tls&alpn=h2,h3", "&security=tls&alpn=h2"))
+            assertFalse(stream("vless", key + extra).has("finalmask"))
     }
 
     @Test fun oldQuicDoesNotProduceBrokenXrayConfig() {

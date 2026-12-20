@@ -1,5 +1,7 @@
 package xyz.wraithnet.phantom.service
 
+import xyz.wraithnet.phantom.data.TrafficBytes
+
 /**
  * Armed only by sustained one-way XHTTP traffic in a verified session.
  * The first unsuccessful round requests normal reconciliation. A second
@@ -14,6 +16,12 @@ internal class StallRecovery {
         armedAt = null
         firstFailure = null
     }
+
+    fun onTraffic(delta: TrafficBytes?, xhttpTx: Boolean, busy: Boolean) {
+        if (busy || delta == null || delta.download > 0 || (delta.upload > 0 && !xhttpTx)) cancel()
+    }
+
+    val pending get() = armedAt != null
 
     fun arm(now: Long) {
         cancel()

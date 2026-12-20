@@ -253,8 +253,9 @@ class PhantomVpnService : VpnService() {
                             val fast = PhysicalHandoverPolicy.changedNetwork(lastPhysicalRoute, route)
                             lastPhysicalRoute = route
                             handoverRetryRoute = route
-                            handoverProgress = if (fast) PhysicalHandoverPolicy.Progress() else null
-                            if (fast) watchTransition(newRoute = true)
+                            // Link/DNS churn can also schedule a protected reload.
+                            handoverProgress = PhysicalHandoverPolicy.Progress()
+                            watchTransition(newRoute = true)
                             endpointFallbackJob?.cancel()
                             endpointFallbackJob = null
                             endpointAttempts.clear()
@@ -1160,6 +1161,18 @@ class PhantomVpnService : VpnService() {
                     "($checked проверок; $failure)"
             } else "Xray запущен, но HTTPS через VPN не подтвердился " +
                 "($checked проверок; $failure)"
+            // The background sampler can be 15 s behind. Sample this worker
+            // outside the lifecycle lock, only before an automatic replacement.
+            val completeFailure = !verified && checked >= 2 && checked == checks.size
+            val candidate = if (!completeFailure) null else mutex.withLock {
+                if (verificationSession === session && (handoverRetryRoute != null ||
+                        (!quietEndpointCheck && stallRecovery.pending))) controller else null
+            }
+            val quietPath = candidate != null && run {
+                val before = candidate.traffic()?.bytes
+                delay(1_500L)
+                PhysicalHandoverPolicy.quiet(before, candidate.traffic()?.bytes)
+            }
             mutex.withLock {
                 if (!VpnVerificationPolicy.canCommit(
                     running = running,
@@ -1178,7 +1191,7 @@ class PhantomVpnService : VpnService() {
                     if (verified) "egress_verified" else "egress_unconfirmed")
                 val recoverStall = stallRecovery.afterRound(
                     now = SystemClock.elapsedRealtime(),
-                    allFailed = !verified && checked >= 2 && checked == checks.size,
+                    allFailed = completeFailure && (quietEndpointCheck || (quietPath && candidate === controller)),
                     eligible = requested && currentRoute != null && currentRoute == lastPhysicalRoute &&
                         handoverRetryRoute == null && pendingExplicitStartEpoch == 0L &&
                         singBoxPort == null && controller != null && vpnInterface != null &&
@@ -1208,15 +1221,17 @@ class PhantomVpnService : VpnService() {
                         verifyCurrentTunnel()
                         return@withLock
                     }
-                    if (retry && busy) handoverRetryRoute = null
-                    if ((retry && !busy && checked >= 2 && checked == checks.size) || recoverStall) {
+                    // Even normal deadlines cannot turn missing statistics into proof of idleness.
+                    val idle = !busy && handoverProgress?.observed == true && quietPath && candidate === controller
+                    if (retry && !idle) handoverRetryRoute = null
+                    if ((retry && idle && completeFailure) || recoverStall) {
                         handoverRetryRoute = null
                         val raw = lastProfile
                         if (raw.isNotBlank()) {
                             // Reuse the existing protected manual-reload path.
                             // The lifecycle mutex prevents overlapping starts.
                             restartLocked(raw, epoch, stalled = recoverStall && !retry,
-                                expectedRoute = if (retry) currentRoute else null)
+                                expectedRoute = currentRoute)
                             return@withLock
                         }
                     }
@@ -1454,16 +1469,16 @@ class PhantomVpnService : VpnService() {
                 mutex.withLock {
                     if (!isActive || !running || controller !== worker) return@withLock
                     val now = SystemClock.elapsedRealtime()
-                    if (handoverRetryRoute != null && total != null)
-                        handoverProgress?.sample(total.download)
+                    if (handoverRetryRoute != null) handoverProgress?.sample(total)
                     val delta = previous?.let { total?.since(it) }
                     previous = total
                     if (requested && state == STATUS_CONNECTED && pendingExplicitStartEpoch == 0L)
                         automaticRates.record(sample?.rate, now)
                     val xhttpTx = sample?.xhttpTx == true
-                    if (delta == null || delta.download > 0 || (delta.upload > 0 && !xhttpTx))
-                        stallRecovery.cancel()
-                    if (stall.needsCheck(delta, now, xhttpTx) && requested && !destroyed && !revokedByAndroid &&
+                    val checkStall = stall.needsCheck(delta, now, xhttpTx)
+                    // Large sends may start after the first failed round.
+                    stallRecovery.onTraffic(delta, xhttpTx, stall.busy)
+                    if (checkStall && requested && !destroyed && !revokedByAndroid &&
                         state == STATUS_CONNECTED && pendingExplicitStartEpoch == 0L &&
                         verificationJob?.isActive != true && endpointFallbackJob?.isActive != true &&
                         lastPhysicalRoute != null && runCatching { physicalRoute() }.getOrNull() == lastPhysicalRoute) {

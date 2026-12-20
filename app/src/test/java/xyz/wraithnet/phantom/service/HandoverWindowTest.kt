@@ -2,6 +2,7 @@ package xyz.wraithnet.phantom.service
 
 import org.junit.Assert.*
 import org.junit.Test
+import xyz.wraithnet.phantom.data.TrafficBytes
 import xyz.wraithnet.phantom.data.ConnectivityProbePlan
 
 class HandoverWindowTest {
@@ -27,20 +28,46 @@ class HandoverWindowTest {
 
     @Test fun neverCountTrafficFromThePreviousNetworkOrSmallControlReplies() {
         val p = PhysicalHandoverPolicy.Progress()
-        p.sample(9_000_000)
+        p.sample(TrafficBytes(9_000_000))
         assertFalse(p.observed)
-        p.sample(9_004_000)
+        p.sample(TrafficBytes(9_004_000))
         assertTrue(p.observed)
         assertFalse(p.busy)
-        p.sample(9_100_000)
+        p.sample(TrafficBytes(9_100_000))
         assertTrue(p.busy)
-        p.sample(9_100_000)
+        p.sample(TrafficBytes(9_100_000))
         assertTrue(p.busy)
         val next = PhysicalHandoverPolicy.Progress()
-        next.sample(9_100_000)
-        next.sample(0)
+        next.sample(TrafficBytes(9_100_000))
+        next.sample(TrafficBytes(0))
         assertFalse(next.observed)
         assertFalse(next.busy)
+    }
+
+    @Test fun uploadsProtectAgainstReloadWithoutProvingConnectivity() {
+        val p = PhysicalHandoverPolicy.Progress()
+        p.sample(TrafficBytes(upload = 1_000_000))
+        p.sample(TrafficBytes(upload = 1_065_535))
+        assertTrue(p.observed)
+        assertFalse(p.busy)
+        p.sample(TrafficBytes(upload = 1_065_536))
+        assertTrue(p.busy)
+        p.sample(null)
+        assertFalse(p.observed)
+        assertTrue(p.busy)
+    }
+
+    @Test fun missingOrResetCountersAreNotEvidenceOfAnIdleRoute() {
+        val p = PhysicalHandoverPolicy.Progress()
+        p.sample(TrafficBytes(2, 100))
+        p.sample(TrafficBytes(3, 99))
+        assertFalse(p.observed)
+        p.sample(null)
+        p.sample(TrafficBytes(500_000, 500_000))
+        assertFalse(p.observed)
+        assertFalse(p.busy)
+        p.sample(TrafficBytes(500_001, 500_001))
+        assertTrue(p.observed)
     }
 
     @Test fun acceleratedChecksKeepAllTargetsAndCapConcurrency() {

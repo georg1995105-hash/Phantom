@@ -471,6 +471,12 @@ object XrayConfigBuilder {
         return root
     }
 
+    // The pinned Xray otherwise installs a zero-length QUIC connection ID
+    // generator. Keep the standard QUIC IDs on mobile, without changing TLS
+    // verification, server name or the transport selected by the provider.
+    private fun mobileQuic() = JSONObject().put("quicParams", JSONObject()
+        .put("disableChromeParrot", true).put("keepAlivePeriod", 15))
+
     /** Native Xray 26.x Hysteria2 transport with QUIC keepalive and Salamander. */
     private fun hysteria2(raw: String): JSONObject {
         val uri = ShareLinkCodec.endpointUri(raw)
@@ -490,7 +496,7 @@ object XrayConfigBuilder {
                 })
                 .put("fingerprint", q["fp"] ?: "chrome")
                 .apply { applyCertificateOptions(q) })
-        val finalmask = JSONObject().put("quicParams", JSONObject().put("keepAlivePeriod", 15))
+        val finalmask = mobileQuic()
         if (q["obfs"]?.lowercase() == "salamander") {
             val password = q["obfs-password"].orEmpty()
             require(password.isNotBlank()) { "У Salamander отсутствует пароль" }
@@ -633,6 +639,8 @@ object XrayConfigBuilder {
                 .apply { query["authority"]?.takeIf(String::isNotBlank)?.let { put("authority", it) } })
             "splithttp", "xhttp" -> {
                 stream.put("network", "xhttp")
+                // Mixed ALPN uses HTTP/2 in the pinned core.
+                if (query["alpn"]?.trim() == "h3") stream.put("finalmask", mobileQuic())
                 val settings = JSONObject().put("path", query["path"] ?: "/")
                     .put("host", query["host"] ?: "").put("mode", query["mode"] ?: "auto")
                 query["extra"]?.takeIf(String::isNotBlank)?.let {

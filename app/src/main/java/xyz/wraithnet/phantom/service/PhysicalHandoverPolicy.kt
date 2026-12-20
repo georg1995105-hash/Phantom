@@ -1,5 +1,7 @@
 package xyz.wraithnet.phantom.service
 
+import xyz.wraithnet.phantom.data.TrafficBytes
+
 /**
  * A default-network change is not equivalent to a crashed VPN engine.
  *
@@ -25,26 +27,33 @@ internal object PhysicalHandoverPolicy {
     fun sampleDelay(visible: Boolean, now: Long, watchUntil: Long): Long =
         if (visible || now < watchUntil) 1_500L else 15_000L
 
-    // Two samples wholly on this path. A large response vetoes a destructive
+    const val TRANSFER_BYTES = 65_536L
+
+    // Two samples wholly on this path. Progress in either direction vetoes a destructive
     // reload, but counters (which include probes) cannot certify VPN health.
     class Progress {
-        private var baseline: Long? = null
+        private var baseline: TrafficBytes? = null
         var observed = false
             private set
         var busy = false
             private set
 
-        fun sample(total: Long) {
-            val first = baseline
-            if (first == null || total < first) {
+        fun sample(total: TrafficBytes?) {
+            val delta = baseline?.let { total?.since(it) }
+            if (delta == null) {
                 baseline = total
                 observed = false
             } else {
                 observed = true
-                if (total - first >= 65_536L) busy = true
+                if (delta.upload >= TRANSFER_BYTES || delta.download >= TRANSFER_BYTES) busy = true
             }
         }
     }
+
+    // Two fresh snapshots after all HTTPS probes have finished. Even a slow
+    // ongoing upload must veto a destructive action. Missing data fails safe.
+    fun quiet(before: TrafficBytes?, after: TrafficBytes?): Boolean =
+        before != null && before == after
 
     fun shouldRetry(requested: Boolean, currentRoute: String?, pendingRoute: String?,
         epochMatches: Boolean): Boolean = requested && epochMatches &&

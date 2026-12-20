@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import select
 import socket
 import socketserver
 import struct
@@ -15,6 +16,10 @@ import sys
 import tempfile
 import time
 import uuid
+
+
+HANDOVER_FIXTURE = os.environ.get("PHANTOM_HANDOVER_FIXTURE") == "1"
+CHECK_HOSTS = ("www.gstatic.com", "cp.cloudflare.com", "example.com")
 
 
 def provider_balance(uid, host, port, stream):
@@ -111,6 +116,8 @@ def prepare(directory, xray, singbox):
         if name == "VLESS-XHTTP":
             inbound["tag"] = "provider-xhttp"
             balance = provider_balance(uid, host, port, stream)
+        elif HANDOVER_FIXTURE and name == "VLESS-XHTTP-H3":
+            inbound["tag"] = "provider-xhttp-h3"
         x_in.append(inbound)
         cases[name] = f"vless://{uid}@{host}:{port}?{query}"
     # Use independent implementations for the remaining protocols.
@@ -142,7 +149,17 @@ def prepare(directory, xray, singbox):
             else:
                 query += "&pcs=" + digest
             link = f"{protocol}://{auth}@{host}:{port}?{query}"
-        s_in.append(inbound)
+        if HANDOVER_FIXTURE and protocol == "hysteria2":
+            # Use the same generated URI, credential, port and certificate.
+            # Only in the handover fixture, route all three peers through
+            # Xray's identical restricted egress and HTTPS fault injection.
+            x_in.append({"tag": "provider-hy2", "listen": "127.0.0.1", "port": port,
+                         "protocol": "hysteria", "settings": {"version": 2, "users": [{"auth": auth}]},
+                         "streamSettings": {"network": "hysteria", "security": "tls",
+                                            "tlsSettings": {**tls, "alpn": ["h3"]},
+                                            "hysteriaSettings": {"version": 2}}})
+        else:
+            s_in.append(inbound)
         cases[protocol] = link
         if protocol == "tuic" and os.environ.get("PHANTOM_ENDPOINT_FIXTURE") == "1":
             # These documentation-prefix addresses are assigned ONLY to this
@@ -156,12 +173,17 @@ def prepare(directory, xray, singbox):
                 extra6.update(listen="2001:db8:1::200", tag="endpoint-fallback-v6")
                 s_in.append(extra6)
                 cases["tuic-fallback-v6"] = link.replace(host, "tuic-v6.phantom.test")
-    # All peers bind only to runner loopback. Limit egress to the test origin
-    # and, on the XHTTP peer, Phantom's certificate-checked HTTPS probes.
+    # All peers bind only to runner loopback. Limit Xray egress to the test
+    # origin and, on these inbounds, Phantom's certificate-checked HTTPS probes.
+    probe_tags = ["provider-xhttp"]
+    if HANDOVER_FIXTURE:
+        probe_tags.extend(["provider-xhttp-h3", "provider-hy2"])
     origin_only = {"protocol": "freedom", "settings": {"finalRules": [
         {"action": "allow", "ip": ["127.0.0.1/32"], "port": "34301", "network": "tcp"},
         {"action": "block"}]}}
     connectivity = {"tag": "connectivity", "protocol": "freedom"}
+    if HANDOVER_FIXTURE:
+        connectivity.update(protocol="http", settings={"servers": [{"address": "127.0.0.1", "port": 34301}]})
     transfer = {"tag": "transfer", "protocol": "freedom", "settings": {
         "redirect": "127.0.0.1:34301",
         # Xray applies its private-address guard after rewriting the destination.
@@ -173,11 +195,10 @@ def prepare(directory, xray, singbox):
     }}
     xray_server = {"inbounds": x_in, "outbounds": [origin_only, connectivity, transfer],
                    "routing": {"rules": [
-                       {"type": "field", "inboundTag": ["provider-xhttp"], "network": "tcp",
+                       {"type": "field", "inboundTag": probe_tags, "network": "tcp",
                         "ip": ["198.18.0.1"], "port": "34301", "outboundTag": "transfer"},
-                       {"type": "field", "inboundTag": ["provider-xhttp"], "network": "tcp",
-                        "port": "443", "domain": ["full:www.gstatic.com", "full:cp.cloudflare.com",
-                                                 "full:example.com"], "outboundTag": "connectivity"},
+                       {"type": "field", "inboundTag": probe_tags, "network": "tcp",
+                        "port": "443", "domain": ["full:" + name for name in CHECK_HOSTS], "outboundTag": "connectivity"},
                    ]}}
     for file, config in (("x.json", xray_server),
                          ("s.json", {"inbounds": s_in, "outbounds": [{"type": "direct"}],
@@ -251,7 +272,103 @@ class Probe(http.server.BaseHTTPRequestHandler):
     bridge_tcp = 0
     bridge_lock = threading.Lock()
 
+    # One handover at a time on this disposable loopback peer. Each direction
+    # accepts only one request per run, so a replay cannot replace a broken TCP flow.
+    handover_lock = threading.Lock()
+    handover = {}
+
+    # Only the disposable handover peers use this CONNECT gate. Leave TLS and
+    # certificate verification entirely end-to-end. No runner firewall changes.
+    checks_blocked = threading.Event()
+    passed_check = threading.Event()
+
+    def do_CONNECT(self):
+        host, _, port = self.path.partition(":")
+        if not HANDOVER_FIXTURE or host not in CHECK_HOSTS or port != "443":
+            self.send_error(403)
+            return
+        if Probe.checks_blocked.is_set():
+            self.send_error(503)
+            return
+        with socket.create_connection((host, 443), timeout=5) as upstream:
+            Probe.passed_check.set()
+            self.send_response(200, "Connection Established")
+            self.end_headers()
+            while not Probe.checks_blocked.is_set():
+                ready, _, _ = select.select([self.connection, upstream], [], [], 5)
+                if not ready:
+                    return
+                for source in ready:
+                    data = source.recv(65536)
+                    if not data:
+                        return
+                    (upstream if source is self.connection else self.connection).sendall(data)
+
+    def handover_request(self):
+        token = self.headers.get("X-Handover")
+        with Probe.handover_lock:
+            if self.path == "/HandoverStart" and token:
+                Probe.handover = dict(token=token, started=set(), prefix=threading.Event(),
+                                      released=threading.Event())
+            run = Probe.handover
+            if not token or run.get("token") != token:
+                self.send_error(400)
+                return
+            if self.path == "/HandoverReady":
+                self.send_response(204 if run["prefix"].is_set() else 202)
+                self.end_headers()
+                return
+            if self.path in run["started"]:
+                self.send_error(409)
+                return
+            run["started"].add(self.path)
+
+        if self.path in ("/HandoverBlock", "/HandoverRestore"):
+            if not HANDOVER_FIXTURE or not Probe.passed_check.is_set():
+                self.send_error(409)
+                return
+            if self.path == "/HandoverBlock":
+                Probe.checks_blocked.set()
+            else:
+                Probe.checks_blocked.clear()
+            self.send_response(204)
+            self.end_headers()
+            return
+        if self.path == "/HandoverRelease":
+            run["released"].set()
+        if self.path in ("/HandoverStart", "/HandoverRelease"):
+            self.send_response(204)
+            self.end_headers()
+            return
+        if self.path == "/HandoverDownload":
+            self.send_response(200)
+            self.send_header("Content-Length", "1048576")
+            self.end_headers()
+            for chunk in range(64):
+                # The last 256 KiB cannot enter any buffer before the driver
+                # observes the destination network, even on a slow association.
+                if chunk == 48 and not run["released"].wait(55):
+                    return
+                self.wfile.write(bytes([chunk]) * 16384)
+                run["released"].wait(.15)
+            return
+        if self.path == "/HandoverUpload" and self.headers.get("Content-Length") == "1048576":
+            self.connection.settimeout(55)
+            prefix = self.rfile.read(65536)
+            if len(prefix) == 65536:
+                run["prefix"].set()
+                content = prefix + self.rfile.read(1048576 - len(prefix))
+                if len(content) == 1048576 and run["released"].is_set():
+                    self.send_response(200)
+                    self.send_header("Content-Length", "32")
+                    self.end_headers()
+                    self.wfile.write(hashlib.sha256(content).digest())
+                    return
+        self.send_error(400)
+
     def do_GET(self):
+        if self.path in ("/HandoverReady", "/HandoverDownload"):
+            return self.handover_request()
         if self.path == "/EndpointHoleCounts":
             with EndpointBlackhole.lock:
                 body = json.dumps({"packets": EndpointBlackhole.packets}).encode()
@@ -284,6 +401,9 @@ class Probe(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
+        if self.path in ("/HandoverStart", "/HandoverRelease", "/HandoverUpload",
+                         "/HandoverBlock", "/HandoverRestore"):
+            return self.handover_request()
         if self.path != "/VpnTransfer" or self.headers.get("Content-Length") != "1048576":
             self.send_error(400)
             return
