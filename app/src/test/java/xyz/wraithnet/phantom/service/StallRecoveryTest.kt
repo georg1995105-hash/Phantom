@@ -39,7 +39,7 @@ class StallRecoveryTest {
 
     @Test fun staleLargeTransferDoesNotPermanentlySuppressRecovery() {
         val detector = TrafficStall()
-        assertFalse(detector.needsCheck(TrafficBytes(upload = Long.MAX_VALUE), 0, true))
+        assertFalse(detector.needsCheck(TrafficBytes(upload = Long.MAX_VALUE), 0, false))
         assertFalse(detector.needsCheck(TrafficBytes(upload = 1), 15_000, true))
         assertFalse(detector.needsCheck(TrafficBytes(upload = 1), 30_000, true))
         assertTrue(detector.needsCheck(TrafficBytes(upload = 1), 45_000, true))

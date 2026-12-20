@@ -475,7 +475,7 @@ object XrayConfigBuilder {
     // generator. Keep the standard QUIC IDs on mobile, without changing TLS
     // verification, server name or the transport selected by the provider.
     private fun mobileQuic() = JSONObject().put("quicParams", JSONObject()
-        .put("disableChromeParrot", true).put("keepAlivePeriod", 15))
+        .put("disableChromeParrot", true))
 
     /** Native Xray 26.x Hysteria2 transport with QUIC keepalive and Salamander. */
     private fun hysteria2(raw: String): JSONObject {
@@ -497,6 +497,7 @@ object XrayConfigBuilder {
                 .put("fingerprint", q["fp"] ?: "chrome")
                 .apply { applyCertificateOptions(q) })
         val finalmask = mobileQuic()
+        finalmask.getJSONObject("quicParams").put("keepAlivePeriod", 15)
         if (q["obfs"]?.lowercase() == "salamander") {
             val password = q["obfs-password"].orEmpty()
             require(password.isNotBlank()) { "У Salamander отсутствует пароль" }
@@ -640,7 +641,7 @@ object XrayConfigBuilder {
             "splithttp", "xhttp" -> {
                 stream.put("network", "xhttp")
                 // Mixed ALPN uses HTTP/2 in the pinned core.
-                if (query["alpn"]?.trim() == "h3") stream.put("finalmask", mobileQuic())
+                if (alpn(query) == listOf("h3")) stream.put("finalmask", mobileQuic())
                 val settings = JSONObject().put("path", query["path"] ?: "/")
                     .put("host", query["host"] ?: "").put("mode", query["mode"] ?: "auto")
                 query["extra"]?.takeIf(String::isNotBlank)?.let {
@@ -668,10 +669,13 @@ object XrayConfigBuilder {
         return outbound.put("streamSettings", stream)
     }
 
+    private fun alpn(query: Map<String, String>) =
+        query["alpn"].orEmpty().split(',').map(String::trim).filter(String::isNotBlank)
+
     private fun tls(query: Map<String, String>) = JSONObject()
         .put("serverName", query["sni"] ?: query["serverName"] ?: "")
         .apply { applyCertificateOptions(query) }
-        .put("alpn", JSONArray(query["alpn"].orEmpty().split(',').map(String::trim).filter(String::isNotBlank)))
+        .put("alpn", JSONArray(alpn(query)))
         .put("fingerprint", query["fp"] ?: "chrome")
 
     private fun JSONObject.applyCertificateOptions(query: Map<String, String>) {

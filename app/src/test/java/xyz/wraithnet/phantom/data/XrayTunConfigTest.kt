@@ -195,6 +195,9 @@ class XrayTunConfigTest {
         assertTrue(params.getBoolean("disableChromeParrot"))
         assertEquals(15, params.getInt("keepAlivePeriod"))
         val key = "vless://00000000-0000-0000-0000-000000000001@example.org:443?type=xhttp"
+        val h3 = stream("vless", key + "&security=tls&alpn=h3,")
+            .getJSONObject("finalmask").getJSONObject("quicParams")
+        assertFalse(h3.has("keepAlivePeriod")) // provider XMUX controls its own interval
         for (extra in listOf("", "&security=tls&alpn=h2,h3", "&security=tls&alpn=h2"))
             assertFalse(stream("vless", key + extra).has("finalmask"))
     }

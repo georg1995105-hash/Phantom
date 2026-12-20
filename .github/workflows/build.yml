@@ -8,7 +8,7 @@ permissions:
   actions: read
 
 env:
-  SOURCE_SHA: 6b89be8d8f8bfc3b2ac1c14dcfc872956306b4b0
+  SOURCE_SHA: 19917022837e447d62b07a25414dad6abdfc66ee
 
 jobs:
   handover:
@@ -18,9 +18,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        transport: [VLESS-XHTTP, hysteria2]
+        transport: [VLESS-XHTTP, VLESS-XHTTP-H3, hysteria2]
     env:
-      QUICK: '49339165849'
+      QUICK: '50591847329'
       PACKAGE: xyz.wraithnet.phantom.beta
       STANDALONE_BETA: 'true'
       PHANTOM_HANDOVER_FIXTURE: '1'
@@ -39,6 +39,8 @@ jobs:
             .path == ".github/workflows/quick-apk.yml" and .event == "workflow_dispatch" and
             .head_branch == "main" and .head_sha == "e72af616b9f1c7ce3583a7489674360f992f5790" and
             .conclusion == "success"' >/dev/null
+          /usr/bin/python3 -I -c 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM' ||
+            sudo apt-get install -y --no-install-recommends python3-cryptography
           gh api "repos/$GITHUB_REPOSITORY/contents/scripts/private_apk.py?ref=e72af616b9f1c7ce3583a7489674360f992f5790" --jq .content | base64 -d > "$RUNNER_TEMP/private_apk.py"
           echo "50f5d7e70ee8ccdceda6371620f208468a6b11e38744a602c46159e052d803c6  $RUNNER_TEMP/private_apk.py" | sha256sum -c -
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
@@ -78,7 +80,7 @@ jobs:
           tools="$ANDROID_HOME/build-tools/35.0.0"
           "$tools/apksigner" verify --print-certs "$APK" | grep -Fx 'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
           "$tools/aapt" dump badging "$APK" > "$RUNNER_TEMP/badging"
-          grep -F "package: name='$PACKAGE' versionCode='99' versionName='0.3.72'" "$RUNNER_TEMP/badging"
+          grep -F "package: name='$PACKAGE' versionCode='101' versionName='0.3.74'" "$RUNNER_TEMP/badging"
           sha256sum "$APK"
           test -c /dev/kvm
           sudo chmod 666 /dev/kvm
@@ -157,3 +159,86 @@ jobs:
       - name: Stop disposable endpoint DNS fixture
         if: always()
         run: bash scripts/ci_endpoint_fixture.sh stop
+
+  stable-ota:
+    if: github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/qa/transfer-continuity-20261220'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      QUICK: '50591849438'
+      PACKAGE: xyz.wraithnet.phantom
+      APK: accepted.apk
+    steps:
+      - name: Fetch pinned decryption helper and check source run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QUICK" | jq -e '
+            .path == ".github/workflows/quick-apk.yml" and .event == "workflow_dispatch" and
+            .head_branch == "main" and .head_sha == "e72af616b9f1c7ce3583a7489674360f992f5790" and
+            .conclusion == "success"' >/dev/null
+          /usr/bin/python3 -I -c 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM' ||
+            sudo apt-get install -y --no-install-recommends python3-cryptography
+          gh api "repos/$GITHUB_REPOSITORY/contents/scripts/private_apk.py?ref=e72af616b9f1c7ce3583a7489674360f992f5790" --jq .content | base64 -d > "$RUNNER_TEMP/private_apk.py"
+          echo "50f5d7e70ee8ccdceda6371620f208468a6b11e38744a602c46159e052d803c6  $RUNNER_TEMP/private_apk.py" | sha256sum -c -
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: phantom-quick-official-signed
+          repository: ${{ github.repository }}
+          run-id: ${{ env.QUICK }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/candidate
+      - name: Authenticate encrypted candidate
+        env:
+          PHANTOM_OTA_PRIVATE_KEY: ${{ secrets.PHANTOM_OTA_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          test "$(cat "$RUNNER_TEMP/candidate/source-commit.txt")" = "$SOURCE_SHA"
+          /usr/bin/python3 -I "$RUNNER_TEMP/private_apk.py" decrypt signed "$SOURCE_SHA" "$RUNNER_TEMP/candidate/Phantom.apk.enc" "$RUNNER_TEMP/accepted.apk"
+      - name: Check out the exact QA revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Setup Java 21
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Ensure Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMGR=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)
+          test -n "$SDKMGR"
+          "$SDKMGR" --install "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+      - name: Verify approved binary identity
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/accepted.apk" "$APK"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/apksigner" verify --print-certs "$APK" | grep -Fx 'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
+          "$tools/aapt" dump badging "$APK" > "$RUNNER_TEMP/badging"
+          grep -F "package: name='$PACKAGE' versionCode='101' versionName='0.3.74'" "$RUNNER_TEMP/badging"
+          sha256sum "$APK"
+          test -c /dev/kvm
+          sudo chmod 666 /dev/kvm
+      - name: Fetch public 0.3.71 baseline
+        run: |
+          set -euo pipefail
+          curl --retry 3 -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.3.71/phantom-universal-release.apk" -o previous.apk
+          echo "d24ee2ecb8622e30af6fc0273e0b6261016aff2a61683a2cedcfb8166093a535  previous.apk" | sha256sum -c -
+          echo "TARGET_DIGEST=$(sha256sum "$APK" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+      - name: Test full offline HTTPS OTA flow with the Android installer
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 33
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          disable-animations: true
+          disk-size: 6144M
+          avd-name: phantom-ota-api33
+          ram-size: 4096M
+          emulator-options: -writable-system -no-window -gpu software -no-snapshot -noaudio -no-boot-anim -memory 4096
+          script: python3 -u scripts/ci_stable_ota.py --previous previous.apk --target "$APK" --target-sha256 "$TARGET_DIGEST"
