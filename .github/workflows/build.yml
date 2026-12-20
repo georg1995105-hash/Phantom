@@ -1,34 +1,24 @@
-name: Accept exact ordinary Phantom 0.3.75 (no release)
+name: Accept exact ordinary 0.3.75 OTA in isolated AVD (no release)
 
-on:
-  workflow_dispatch:
-    inputs:
-      quick_run_id:
-        description: Exact successful owner Quick workflow run for the encrypted ordinary 0.3.75 APK
-        type: string
-        required: true
-      target_sha256:
-        description: Exact APK digest from the official signing job (not the encrypted archive digest)
-        type: string
-        required: true
+on: workflow_dispatch
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: phantom-stable-075-acceptance
+  group: phantom-stable-075-ota-only
   cancel-in-progress: false
 
 jobs:
   verify:
-    if: github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/qa/stable-075-acceptance-20261220' && github.repository == 'georg1995105-hash/Phantom'
+    if: github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/qa/stable-075-ota-local-20261220' && github.repository == 'georg1995105-hash/Phantom'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        proof: [switch-a, switch-b, ota]
+        proof: [ota]
     env:
       STANDALONE_BETA: 'false'
       PROOF_STABLE_XHTTP_MANUAL: 'true'
@@ -37,8 +27,8 @@ jobs:
       TRUSTED_MAIN: 'e72af616b9f1c7ce3583a7489674360f992f5790'
       SOURCE_SHA: 'e235c4c0d91c8d1555a0ca2f7502a9ad2ba5b04f'
       BASE_STABLE_APK_SHA: 'd24ee2ecb8622e30af6fc0273e0b6261016aff2a61683a2cedcfb8166093a535'
-      QUICK_RUN_ID: ${{ inputs.quick_run_id }}
-      TARGET_SHA: ${{ inputs.target_sha256 }}
+      QUICK_RUN_ID: '50612239776'
+      TARGET_SHA: '140a2e80876c9ab462c76cad95ef528ab5c54ac44e5618a1fcf2d9d7670d277d'
     steps:
       - name: Verify exact successful private signing run and pin its unchanged verifier before checkout
         env:

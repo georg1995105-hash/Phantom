@@ -117,37 +117,54 @@ def local_server(root, data, patch):
             worker.join()
 
 
-def require_offline(wait=0):
-    deadline = time.monotonic() + wait
-    while True:
-        if not any(re.search(r"^default\s", adb("shell", "ip", family, "route", "show", "table", "all"), re.M)
-                   for family in ("-4", "-6")):
-            return
-        assert time.monotonic() < deadline, "External route on test AVD"
-        time.sleep(.25)
-
-
-
-def isolate_fixture_routes():
-    """Only invoked after the original CI/root/fresh-AVD checks and radio shutdown."""
+def route_devices():
+    """Enumerate defaults; Android netd's verified dummy blackhole is not egress."""
     routes = {
         family: adb("shell", "ip", family, "route", "show", "table", "all")
         for family in ("-4", "-6")
     }
-    devices = set()
+    external, dummy_defaults = set(), 0
+    is_dummy = None
     for lines in routes.values():
         for line in lines.splitlines():
             if not re.match(r"^default\s", line):
                 continue
             matches = re.findall(r"(?:^|\s)dev\s+(\S+)(?=\s|$)", line)
+            if matches == ["dummy0"] and not {"via", "nexthop"}.intersection(line.split()):
+                if is_dummy is None:
+                    # Query the kernel's interface-kind filter, not its name alone.
+                    devices = adb("shell", "ip", "-o", "link", "show", "type", "dummy")
+                    is_dummy = bool(re.search(r"(?m)^\d+:\s+dummy0(?:@[^: ]+)?(?=:)", devices))
+                if is_dummy:
+                    dummy_defaults += 1
+                    continue
             assert matches, "Unknown default-route layout; cannot isolate this test AVD"
             for device in matches:
-                assert re.fullmatch(r"(?:eth|wlan|rmnet(?:_data)?|wwan|usb)[0-9]+", device), (
-                    "Unexpected default route interface on disposable AVD")
-                devices.add(device)
+                assert re.fullmatch(r"[a-zA-Z0-9._-]{1,15}", device), "Malformed AVD route interface"
+                external.add(device)
+    return external, dummy_defaults
+
+
+def require_offline(wait=0):
+    deadline = time.monotonic() + wait
+    while True:
+        external, dummy_defaults = route_devices()
+        if not external:
+            print("Isolated AVD has no external default routes; verified dummy blackhole routes:", dummy_defaults, flush=True)
+            return
+        assert time.monotonic() < deadline, "External route on test AVD: " + ", ".join(sorted(external))
+        time.sleep(.25)
+
+
+def isolate_fixture_routes():
+    """Only invoked after the original CI/root/fresh-AVD checks and radio shutdown."""
+    devices, dummy_defaults = route_devices()
     for device in sorted(devices):
+        assert re.fullmatch(r"(?:eth|wlan|rmnet(?:_data)?|wwan|usb)[0-9]+", device), (
+            "Unexpected default route interface on disposable AVD: " + device)
         adb("shell", "ip", "link", "set", "dev", device, "down")
-    print("Disabled only remaining disposable AVD external interfaces:", sorted(devices), flush=True)
+    print("AVD isolation: disabled external interfaces", sorted(devices),
+          "verified dummy blackhole routes retained", dummy_defaults, flush=True)
 
 
 def prepare_avd(receipt):
