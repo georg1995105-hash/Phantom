@@ -127,6 +127,29 @@ def require_offline(wait=0):
         time.sleep(.25)
 
 
+
+def isolate_fixture_routes():
+    """Only invoked after the original CI/root/fresh-AVD checks and radio shutdown."""
+    routes = {
+        family: adb("shell", "ip", family, "route", "show", "table", "all")
+        for family in ("-4", "-6")
+    }
+    devices = set()
+    for lines in routes.values():
+        for line in lines.splitlines():
+            if not re.match(r"^default\s", line):
+                continue
+            matches = re.findall(r"(?:^|\s)dev\s+(\S+)(?=\s|$)", line)
+            assert matches, "Unknown default-route layout; cannot isolate this test AVD"
+            for device in matches:
+                assert re.fullmatch(r"(?:eth|wlan|rmnet(?:_data)?|wwan|usb)[0-9]+", device), (
+                    "Unexpected default route interface on disposable AVD")
+                devices.add(device)
+    for device in sorted(devices):
+        adb("shell", "ip", "link", "set", "dev", device, "down")
+    print("Disabled only remaining disposable AVD external interfaces:", sorted(devices), flush=True)
+
+
 def prepare_avd(receipt):
     # Refuse non-CI devices, non-disposable images and previously populated AVDs.
     assert os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
@@ -140,6 +163,7 @@ def prepare_avd(receipt):
     # Use a writable test image only. Never change device verification policy.
     print(adb("remount"), flush=True)
     adb("shell", "wm", "dismiss-keyguard")
+    isolate_fixture_routes()
     require_offline(wait=20)
     ota.device_form_factor("phone")
 
