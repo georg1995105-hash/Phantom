@@ -102,6 +102,8 @@ def local_server(root, data, patch):
                 self.send_header("profile-title", title)
             self.send_header("Content-Length", str(patch.stat().st_size if body is patch else len(body)))
             self.send_header("Cache-Control", "no-store")
+            # The fixture closes each response; OkHttp's manual check shares the startup connection pool.
+            self.send_header("Connection", "close")
             self.end_headers()
             if body is patch:
                 with patch.open("rb") as source:
