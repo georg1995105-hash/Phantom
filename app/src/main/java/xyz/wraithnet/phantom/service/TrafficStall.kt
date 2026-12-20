@@ -11,7 +11,8 @@ internal class TrafficStall {
 
     // A server may legitimately send nothing until it has the complete request.
     // Count small writes across samples, including while a probe is pending.
-    private val recent = java.util.ArrayDeque<Pair<Long, Long>>()
+    private data class Upload(val time: Long, val bytes: Long, val xhttp: Boolean)
+    private val recent = java.util.ArrayDeque<Upload>()
     private var sent = 0L
     val busy get() = sent >= PhysicalHandoverPolicy.TRANSFER_BYTES
 
@@ -30,13 +31,12 @@ internal class TrafficStall {
             firstUpload = now
             recent.clear()
             sent = 0L
-            xhttpOnly = true
         }
-        xhttpOnly = xhttpOnly && xhttpTx
-        while (recent.isNotEmpty() && now - recent.first.first > 30_000L)
-            sent -= recent.removeFirst().second
+        while (recent.isNotEmpty() && now - recent.first.time > 30_000L)
+            sent -= recent.removeFirst().bytes
         val bytes = delta.upload.coerceAtMost(PhysicalHandoverPolicy.TRANSFER_BYTES)
-        recent.addLast(now to bytes)
+        recent.addLast(Upload(now, bytes, xhttpTx))
+        xhttpOnly = recent.all { it.xhttp }
         sent += bytes
         lastUpload = now
         if (busy || now - checkNotNull(firstUpload) < 12_000L || lastCheck?.let { now - it < 90_000L } == true) return false

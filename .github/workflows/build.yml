@@ -104,6 +104,9 @@ jobs:
           python3 -m unittest discover -s scripts -p 'test_ci_prepare_ota_proof.py' -v
           python3 -m unittest discover -s scripts -p 'test_release_ota_metadata.py' -v
 
+      - name: Check original-stream failure detection
+        run: python3 -m unittest discover -s scripts -p 'test_ci_network_handover.py' -v
+
       - name: Build and test single universal APK
         run: |
           set -euo pipefail

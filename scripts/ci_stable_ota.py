@@ -117,10 +117,14 @@ def local_server(root, data, patch):
             worker.join()
 
 
-def require_offline():
-    for family in ("-4", "-6"):
-        routes = adb("shell", "ip", family, "route", "show", "table", "all")
-        assert not re.search(r"^default\s", routes, re.M), "External route on test AVD"
+def require_offline(wait=0):
+    deadline = time.monotonic() + wait
+    while True:
+        if not any(re.search(r"^default\s", adb("shell", "ip", family, "route", "show", "table", "all"), re.M)
+                   for family in ("-4", "-6")):
+            return
+        assert time.monotonic() < deadline, "External route on test AVD"
+        time.sleep(.25)
 
 
 def prepare_avd(receipt):
@@ -136,7 +140,7 @@ def prepare_avd(receipt):
     # Use a writable test image only. Never change device verification policy.
     print(adb("remount"), flush=True)
     adb("shell", "wm", "dismiss-keyguard")
-    require_offline()
+    require_offline(wait=20)
     ota.device_form_factor("phone")
 
 
