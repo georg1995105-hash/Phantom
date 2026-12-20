@@ -1285,8 +1285,8 @@ class PhantomVpnService : VpnService() {
                         addresses, singBoxResolvedServerIp, endpointQuietLast))
                     val addressesToTry = EndpointCandidatePolicy.remaining(addresses,
                         endpointAttempts, singBoxResolvedServerIp)
-                    // A network change must remove an earlier numeric pin once
-                    // the original hostname works on the new physical network.
+                    // When a pinned peer stops responding after a network change,
+                    // try the original hostname before choosing another address.
                     if (refresh && singBoxResolvedServerIp != null) listOf<String?>(null) + addressesToTry
                     else addressesToTry
                 }
@@ -1312,14 +1312,14 @@ class PhantomVpnService : VpnService() {
                         if (answer != null) { proven = check; break }
                     }
                     val success = proven ?: continue
-                    // A temporarily failing website may already have recovered.
-                    // In that case retain the existing worker and its live streams.
+                    // Keep the worker and its live streams if the current path works.
+                    // Refreshing DNS alone does not justify removing a working pin.
                     val oldWorks = runCatching { measureHttp(target.port, target.password,
                         success.url, success.timeoutMs, success.expectedStatus) > 0L }.getOrDefault(false)
                     if (!isActive) return@search
                     mutex.withLock {
                         if (!current()) return@withLock
-                        if (oldWorks && !(refresh && candidate == null && singBoxResolvedServerIp != null)) {
+                        if (oldWorks) {
                             verificationJob?.cancel()
                             verificationSession = null
                             confirmCurrentTunnel()
