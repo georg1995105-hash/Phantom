@@ -117,29 +117,72 @@ def snapshot():
     raise AssertionError("Persisted VPN state unavailable")
 
 
-def active(previous=None):
+def fixture_selection_suffix(raw):
+    # SubscriptionParser.parseLink hashes the exact Java UTF-16 code units.
+    value = 0
+    units = raw.encode("utf-16-be")
+    for offset in range(0, len(units), 2):
+        value = (31 * value + int.from_bytes(units[offset:offset + 2], "big")) & 0xFFFFFFFF
+    signed = value if value < 0x80000000 else value - 0x100000000
+    return f"-{signed}"
+
+
+def switch_observation(state, tun, previous, expected_selection):
+    since = int(state.get("vpn_connected_since_elapsed") or 0)
+    profile = state.get("vpn_last_profile_ref")
+    same = previous is not None and profile == previous[1]
+    selection = state.get("selected_server_id") or ""
+    selected = selection.startswith("vless-") and selection.endswith(expected_selection)
+    status = state.get("vpn_status", "unavailable")
+    if status not in {"connected", "degraded", "starting", "error", "disconnected"}:
+        status = "other"
+    return (selected, same, previous is not None and since > previous[0], tun, status)
+
+
+def report_switch_timeout(history):
+    if not history:
+        summary = "VPN state unavailable"
+    elif not any(ob[0] for ob in history):
+        summary = "Selected fixture was not observed in persistent UI selection"
+    elif not any(ob[1] for ob in history):
+        summary = "Selection persisted, but the service never recorded the requested profile"
+    elif not any(ob[1] and ob[2] for ob in history):
+        summary = "Requested profile recorded, but the VPN startup clock did not advance"
+    else:
+        summary = "New profile startup recorded, but the connected TUN state was not observed"
+    print(f"XHTTP SWITCH DIAGNOSTICS {summary}; ordered states {history[-12:]}", flush=True)
+
+def active(previous=None, expected_selection=None):
+    history = []
     deadline = time.monotonic() + 65
     while time.monotonic() < deadline:
         state, tun = snapshot()
         since = int(state.get("vpn_connected_since_elapsed") or 0)
         profile = state.get("vpn_last_profile_ref")
+        if expected_selection is not None:
+            observation = switch_observation(state, tun, previous, expected_selection)
+            if not history or observation != history[-1]:
+                history.append(observation)
         if (tun and state.get("vpn_status") == "connected" and profile and since > 0
                 and (previous is None or (since > previous[0] and profile == previous[1]))):
             assert adb("shell", "id", "-u").strip() == "2000"
             verify_tun_transfer()
             return since, profile
         time.sleep(1)
+    if expected_selection is not None:
+        report_switch_timeout(history)
     raise AssertionError("Expected a fresh TUN connection with the selected XHTTP profile")
 
 
 def timed_switches(version, previous):
     # One local XHTTP peer, two named profiles. Remove country RTT from the comparison.
     # This measures input dispatch through native startup, separately from HTTPS verification.
-    for name in ("SwitchPeer", "PersonalUpgrade") * 2:
+    for number, name in enumerate(("SwitchPeer", "PersonalUpgrade") * 2, 1):
+        print(f"XHTTP SWITCH BEGIN {version} #{number} -> {name}", flush=True)
         expected = hashlib.sha256((fixture + "#" + name).encode()).hexdigest()
         assert previous[1] != expected
         began, retired = ui("Выбрать сервер " + name, timed=True, scroll=True)
-        previous = active((previous[0], expected))
+        previous = active((previous[0], expected), fixture_selection_suffix(fixture + "#" + name))
         assert previous[0] >= began
         if retired is not None and began <= retired <= previous[0]:
             print(f"TUN retirement to core {version}: {previous[0]-retired} ms", flush=True)

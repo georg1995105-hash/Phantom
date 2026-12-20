@@ -1,198 +1,157 @@
-name: Build APK
+name: Observe signed Beta XHTTP switch phases (no release)
 
-on:
-  workflow_dispatch:
-    inputs:
-      release_tag:
-        description: 'If set, publish signed APK as a GitHub Release with this tag'
-        required: false
-        type: string
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-    types: [opened, synchronize, reopened, labeled]
+on: workflow_dispatch
 
-# All untrusted PR code runs with a read-only token.
-# Only the dedicated publish job can create a GitHub Release.
 permissions:
   contents: read
   actions: read
 
-# A new PR commit supersedes older QUICK builds; only manual dispatch runs full device tests.
-# Do not cancel
-# production releases: they use distinct refs and cancel-in-progress=false.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: phantom-beta-075-switch-evidence
+  cancel-in-progress: false
 
 jobs:
-  build:
-    # The reviewed PR branch may be released on the owner's explicit manual action.
-    # No merge to main or release on PR push is implied.
-    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/qa/universal-hardening-20261120' && github.actor == 'georg1995105-hash') || (github.ref == 'refs/heads/fix/tuic-ota-recovery-20261121' && github.actor == 'georg1995105-hash' && inputs.release_tag == '') || (github.ref == 'refs/heads/qa/reliability-integration-20261124' && github.actor == 'georg1995105-hash' && inputs.release_tag == '')
+  signed-switch-diagnosis:
+    if: github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/qa/beta-075-switch-evidence-20261220'
     runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      STANDALONE_BETA: 'true'
+      PROOF_AVD_NAME: phantom-private-upgrade
+      PROOF_API_LEVEL: '37.0'
+      TRUSTED_MAIN: 'e72af616b9f1c7ce3583a7489674360f992f5790'
+      BETA_074_RUN: '50591847329'
+      BETA_074_SRC: '19917022837e447d62b07a25414dad6abdfc66ee'
+      BETA_074_APK_SHA: 'b0bf3a91e8e53e2dc34df00c80142c14b1fe6f917fd4a6a9fc56688a8c8a291e'
+      BETA_075_RUN: '50600482537'
+      BETA_075_SRC: 'e235c4c0d91c8d1555a0ca2f7502a9ad2ba5b04f'
+      BETA_075_APK_SHA: 'b0a808005a31c5d9f2e509e84ba0d24c714e8f96c7feb2b3e4fbca9f060af7a6'
+      BASE_STABLE_APK_SHA: 'd24ee2ecb8622e30af6fc0273e0b6261016aff2a61683a2cedcfb8166093a535'
     steps:
-      - name: Checkout
+      - name: Verify original signing runs and pin unchanged verifier before checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BETA_075_RUN" | jq -e --arg main "$TRUSTED_MAIN" '
+            .path == ".github/workflows/quick-apk.yml" and .event == "workflow_dispatch" and .head_branch == "main" and
+            .head_sha == $main and .run_attempt == 1 and .status == "completed" and .conclusion == "failure"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BETA_075_RUN/jobs" | jq -e '
+            any(.jobs[]; .id == 156139803925 and .name == "Sign APK with official Phantom key" and .conclusion == "success")
+            and any(.jobs[]; .id == 156139924388 and .name == "Verify private in-place upgrade on Android" and .conclusion == "failure")' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BETA_074_RUN" | jq -e --arg main "$TRUSTED_MAIN" '
+            .path == ".github/workflows/quick-apk.yml" and .event == "workflow_dispatch" and .head_branch == "main" and
+            .head_sha == $main and .status == "completed" and .conclusion == "success"' >/dev/null
+          /usr/bin/python3 -I -c 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM' ||
+            sudo apt-get install -y --no-install-recommends python3-cryptography
+          gh api "repos/$GITHUB_REPOSITORY/contents/scripts/private_apk.py?ref=$TRUSTED_MAIN" --jq .content | base64 -d > "$RUNNER_TEMP/private_apk.py"
+          echo "50f5d7e70ee8ccdceda6371620f208468a6b11e38744a602c46159e052d803c6  $RUNNER_TEMP/private_apk.py" | sha256sum -c -
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: phantom-quick-official-signed
+          repository: ${{ github.repository }}
+          run-id: ${{ env.BETA_075_RUN }}
+          github-token: ${{ github.token }}
+          path: signed
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: phantom-quick-official-signed
+          repository: ${{ github.repository }}
+          run-id: ${{ env.BETA_074_RUN }}
+          github-token: ${{ github.token }}
+          path: beta-base
+      - name: Authenticate encrypted APKs using the existing recipient in CI only
+        env:
+          PHANTOM_OTA_PRIVATE_KEY: ${{ secrets.PHANTOM_OTA_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          test "$(cat signed/source-commit.txt)" = "$BETA_075_SRC"
+          test "$(cat beta-base/source-commit.txt)" = "$BETA_074_SRC"
+          /usr/bin/python3 -I "$RUNNER_TEMP/private_apk.py" decrypt signed "$BETA_075_SRC" signed/Phantom.apk.enc signed/Phantom.apk
+          /usr/bin/python3 -I "$RUNNER_TEMP/private_apk.py" decrypt signed "$BETA_074_SRC" beta-base/Phantom.apk.enc previous-beta.apk
+      - name: Check out the exact QA commit with no saved credentials
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-
-      - name: Setup JDK 21
-        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
-        with:
-          distribution: temurin
-          java-version: '21'
-          cache: gradle
-
-      - name: Use preinstalled Android SDK
-        run: |
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          SDKMGR=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -1)
-          echo "sdkmanager: $SDKMGR"
-          yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
-          "$SDKMGR" --install "platforms;android-35" "build-tools;35.0.0" "platform-tools" 2>&1 | tail -5
-
-      - name: Download libv2ray.aar (Xray core)
-        run: |
-          mkdir -p app/libs
-          curl -fSL -o app/libs/libv2ray.aar \
-            https://github.com/2dust/AndroidLibXrayLite/releases/download/v26.11.9/libv2ray.aar
-          echo "cdfef146218233a31a8b52c8b1016557730d3b63fc121d4c84cacea50e669155  app/libs/libv2ray.aar" | sha256sum -c -
-          ls -lh app/libs/
-
-      - name: Download pinned Xray geo databases
-        run: |
-          mkdir -p app/src/main/assets
-          curl --retry 3 -fSL -o app/src/main/assets/geoip.dat \
-            https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/202611152204/geoip.dat
-          curl --retry 3 -fSL -o app/src/main/assets/geosite.dat \
-            https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/202611152204/geosite.dat
-          echo "304ac8a1cbcc8166e4f5a4f32955e4d0fb77a1bd713583e371b30ee27f3659d8  app/src/main/assets/geoip.dat" | sha256sum -c -
-          echo "269f7740e328b592376ea99f2adb12f83d5bc17b024e584c8a7b3706ba5c789d  app/src/main/assets/geosite.dat" | sha256sum -c -
-
-      - name: Restore verified native build cache
-        id: libbox-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            app/libs/libbox-minimal.aar
-            app/build/generated/nativeAssets/native-provenance.json
-          key: libbox-minimal-linux-v1-${{ hashFiles('scripts/build_libbox_minimal.sh', 'scripts/isolate_libbox_aar.py', 'scripts/patch_sing_android_386.py') }}
-
-      - name: Build pinned minimal libbox and verify provenance
-        run: bash scripts/build_libbox_minimal.sh
-
-      - name: Save completed native build
-        if: steps.libbox-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            app/libs/libbox-minimal.aar
-            app/build/generated/nativeAssets/native-provenance.json
-          key: libbox-minimal-linux-v1-${{ hashFiles('scripts/build_libbox_minimal.sh', 'scripts/isolate_libbox_aar.py', 'scripts/patch_sing_android_386.py') }}
-
-      - name: Verify release notes match APK version
-        run: |
-          VERSION=$(awk -F '"' '/versionName =/ { print $2; exit }' app/build.gradle.kts)
-          test -n "$VERSION"
-          grep -Fxq "# PHANTOM VPN $VERSION" RELEASE_NOTES.md
-
-      - name: Verify byte-exact delta generation and corruption fallback
-        run: |
-          python3 -m unittest discover -s scripts -p 'test_apk_delta.py' -v
-          python3 -m unittest discover -s scripts -p 'test_ci_prepare_ota_proof.py' -v
-          python3 -m unittest discover -s scripts -p 'test_release_ota_metadata.py' -v
-
-      - name: Build and test single universal APK
+          ref: ${{ github.sha }}
+          path: proof
+      - name: Verify source gradle metadata and bring signed fixtures into probe
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          chmod +x gradlew
-          # One application package, one ABI-universal APK, no Beta variant.
-          ./gradlew --no-daemon --max-workers=1 --stacktrace \
-            :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin :app:lintRelease :app:assembleRelease
-          test -s app/build/outputs/apk/release/app-release-unsigned.apk
+          test "$(git -C proof rev-parse HEAD)" = "$GITHUB_SHA"
+          mv proof/scripts proof/docs proof/app .
+          gh api "repos/$GITHUB_REPOSITORY/contents/app/build.gradle.kts?ref=$BETA_075_SRC" --jq .content | base64 -d >selected.gradle
+          grep -Fx '        versionName = "0.3.75"' selected.gradle
+          grep -Fx '        versionCode = 102' selected.gradle
 
-      - name: Keep JVM test reports including failures
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: jvm-test-results
-          path: |
-            app/build/reports/tests/
-            app/build/test-results/
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Generate disposable CI signing key (no release secrets)
-        if: github.event_name != 'workflow_dispatch'
-        run: |
-          # A fresh, non-production key for EACH CI run.
-          # A PR cannot access or sign an APK with the production key.
-          keytool -genkeypair -noprompt -keystore app/keystore.jks \
-            -storepass phantom-ci-only-2026 -keypass phantom-ci-only-2026 \
-            -alias ci-ephemeral -keyalg RSA -keysize 3072 -validity 1 \
-            -dname "CN=Phantom CI Temporary,O=Tests"
-
-      - name: Restore production signing key (manual release only)
-        if: github.event_name == 'workflow_dispatch'
+      - name: Verify current stable baseline
         env:
-          KEYSTORE_B64: ${{ secrets.APP_KEYSTORE_BASE64 }}
-        run: |
-          test -n "$KEYSTORE_B64"
-          printf '%s' "$KEYSTORE_B64" | base64 -d > app/keystore.jks
-          test -s app/keystore.jks
-
-      - name: Sign the ONLY official universal APK
-        env:
-          KEYSTORE_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && secrets.APP_KEYSTORE_PASSWORD || 'phantom-ci-only-2026' }}
-          KEYSTORE_ALIAS: ${{ github.event_name == 'workflow_dispatch' && secrets.APP_KEYSTORE_ALIAS || 'ci-ephemeral' }}
-          KEY_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && secrets.APP_KEY_PASSWORD || 'phantom-ci-only-2026' }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          dir=app/build/outputs/apk/release
-          unsigned="$dir/app-release-unsigned.apk"
-          signed="$dir/phantom-universal-release.apk"
-          test -s "$unsigned"
-          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -P 16 4 "$unsigned" aligned.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign \
-            --ks app/keystore.jks --ks-key-alias "$KEYSTORE_ALIAS" \
-            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD \
-            --v4-signing-enabled false --out "$signed" aligned.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$signed"
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
-            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$signed" | grep -Fx \
-              'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
-          fi
-          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$signed" \
-            | grep -F "package: name='xyz.wraithnet.phantom'"
-          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
-            for lib in libgojni.so libbox.so; do
-              unzip -Z1 "$signed" "lib/$abi/$lib" >/dev/null
-            done
+          asset=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.assets[] | select(.name=="phantom-universal-release.apk")')
+          sha=$(jq -er .digest <<<"$asset")
+          [[ "$sha" =~ ^sha256:[a-f0-9]{64}$ ]]
+          url=$(jq -er .browser_download_url <<<"$asset")
+          size=$(jq -er .size <<<"$asset")
+          [[ "$size" =~ ^[0-9]{6,9}$ ]]
+          : > previous.apk
+          for (( start=0; start<size; start+=4194304 )); do
+            end=$((start+4194303))
+            if (( end>=size )); then end=$((size-1)); fi
+            curl --http1.1 --proto '=https' --proto-redir '=https' --retry 4 --retry-all-errors --max-time 120 \
+              -fsSL --range "$start-$end" "$url" -o part
+            test "$(stat -c %s part)" -eq "$((end-start+1))"
+            cat part >>previous.apk
           done
-          rm -f aligned.apk
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
-            rm -f app/keystore.jks
+          printf '%s  previous.apk\n' "${sha#sha256:}" | sha256sum -c -
+          test "${sha#sha256:}" = "$BASE_STABLE_APK_SHA"
+      - name: Verify exact decrypted APK digests before running the probe
+        run: |
+          set -euo pipefail
+          printf '%s  signed/Phantom.apk\n' "$BETA_075_APK_SHA" | sha256sum -c -
+          printf '%s  previous-beta.apk\n' "$BETA_074_APK_SHA" | sha256sum -c -
+      - name: Pin Android command-line tools for valid API37 AVD metadata
+        run: |
+          set -euo pipefail
+          tool_root="$ANDROID_HOME/cmdline-tools"
+          "$tool_root/latest/bin/sdkmanager" --install "cmdline-tools;22.0"
+          test -x "$tool_root/22.0/bin/sdkmanager"
+          python3 - "$tool_root/22.0/source.properties" <<'PYTOOLS'
+          from pathlib import Path
+          import sys
+          properties = {key.strip(): value.strip() for line in Path(sys.argv[1]).read_text().splitlines() if "=" in line for key, value in [line.split("=", 1)]}
+          assert properties["Pkg.Revision"].strip() in ("22.0", "22.0.0")
+          PYTOOLS
+          if [ "$(readlink -f "$tool_root/latest")" != "$(readlink -f "$tool_root/22.0")" ]; then
+            mv "$tool_root/latest" "$RUNNER_TEMP/cmdline-tools-before-proof"
+            ln -s 22.0 "$tool_root/latest"
           fi
+          printf '%s\n' "$tool_root/latest/bin" >> "$GITHUB_PATH"
 
-      - name: Test universal APK audit itself
+      - name: Authenticate both packages and require hardware acceleration
         run: |
-          python3 -m unittest discover -s scripts -p 'test_universal_audit.py' -v
-          python3 -m unittest discover -s scripts -p 'test_installed_native.py' -v
+          set -euo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;35.0.0"
+          packages=(signed/Phantom.apk previous.apk)
+          if [[ -f previous-beta.apk ]]; then packages+=(previous-beta.apk); fi
+          for apk in "${packages[@]}"; do
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk" |
+              grep -Fx 'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
+            expected=xyz.wraithnet.phantom
+            if [[ "$apk" != previous.apk && "$STANDALONE_BETA" == true ]]; then expected+=.beta; fi
+            badging=$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk")
+            [[ "$badging" == "package: name='$expected' "* ]]
+            sha256sum "$apk"
+          done
+          test -c /dev/kvm
+          sudo chmod 666 /dev/kvm
 
-      - name: Verify all native ABI and 16 KiB ELF segments in signed universal APK
+      - name: Prepare local VPN test peers
         run: |
-          apk=app/build/outputs/apk/release/phantom-universal-release.apk
-          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$apk"
-          stat --format='Universal APK: %s bytes' "$apk"
-          sha256sum "$apk"
-          python3 scripts/audit_universal_apk.py \
-            "$apk"
-
-      - name: Prepare loopback protocol peers
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'full-device-ci') || contains(github.event.pull_request.labels.*.name, 'native-focus-ci')))
-        run: |
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/peers"
           cd "$RUNNER_TEMP/peers"
           curl -fsSL --retry 3 -o xray.zip https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip
@@ -212,275 +171,22 @@ jobs:
             fi
             sleep 1
           done
-          cat peers.log
           exit 1
 
-      - name: Verify signed 0.3.28 baseline and upgrade signer
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))
-        run: |
-          curl --retry 3 -fsSL -o previous.apk https://github.com/georg1995105-hash/Phantom/releases/download/v0.3.28/phantom-universal-release.apk
-          echo '4ccf65036df8e91a6b9a377be98bed87ab2454342fa416b982d0af68752652c1  previous.apk' | sha256sum -c -
-          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
-          cert='Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
-          "$signer" verify --print-certs previous.apk | grep -Fx "$cert"
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
-            for apk in app/build/outputs/apk/release/phantom-*-release.apk; do
-              "$signer" verify --print-certs "$apk" | grep -Fx "$cert"
-            done
-          fi
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            # Re-sign the baseline with this run's ephemeral CI key so the
-            # Android upgrade test still checks real in-place user data.
-            # The production signing key never enters a PR runner.
-            "$signer" sign --ks app/keystore.jks --ks-key-alias ci-ephemeral \
-              --ks-pass pass:phantom-ci-only-2026 --key-pass pass:phantom-ci-only-2026 \
-              --v4-signing-enabled false \
-              --out previous-ci.apk previous.apk
-            mv previous-ci.apk previous.apk
-            "$signer" verify previous.apk
-          fi
-
-      - name: Enable emulator hardware acceleration
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'full-device-ci') || contains(github.event.pull_request.labels.*.name, 'native-focus-ci')))
-        run: |
-          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
-
-      - name: Exercise focused native cancellation, bridge security and data faults
-        if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'native-focus-ci') && !contains(github.event.pull_request.labels.*.name, 'full-device-ci')
+      - name: Test Android 17 upgrade with an active VPN
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
-          api-level: 35
-          target: default
+          api-level: "37.0"
           arch: x86_64
+          target: google_apis
           profile: pixel_6
-          avd-name: phantom-native-focus
+          disable-animations: true
           disk-size: 6144M
-          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
-          disable-animations: true
-          script: bash scripts/ci_native_focus.sh
-
-      - name: Keep focused native test evidence
-        if: ${{ !cancelled() && contains(github.event.pull_request.labels.*.name, 'native-focus-ci') && !contains(github.event.pull_request.labels.*.name, 'full-device-ci') }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: native-focus-evidence
-          path: |
-            app/build/reports/androidTests/
-            app/build/outputs/androidTest-results/
-            native-focus-evidence/
-            ${{ runner.temp }}/phantom-endpoint-fixture/dns.log
-          retention-days: 7
-          if-no-files-found: warn
-
-      - name: Run dual Go runtime JNI smoke test on Android
-        id: android_native
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))
-        continue-on-error: true
-        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
-        env:
-          # The build job is contents/actions read-only. Use the repository
-          # token for the release metadata GET, never for public APK downloads.
-          PHANTOM_OTA_METADATA_TOKEN: ${{ github.token }}
-        with:
-          api-level: 35
-          # Pixel Launcher from google_apis displayed its ANR over the clipboard test.
-          target: default
-          arch: x86_64
-          profile: pixel_6
-          # Real signed baseline/delta fixtures share the disposable data disk
-          # with the native instrumentation app and in-place upgrade scenario.
-          disk-size: 6144M
-          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back imagefile:${{ runner.temp }}/phantom-subscription.png
-          pre-emulator-launch-script: bash scripts/ci_qr_camera.sh
-          disable-animations: true
-          script: |
-            bash scripts/ci_emulator.sh
-
-      - name: Test actual LANDSCAPE tablet layout and QR camera scanner
-        id: android_tablet
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))
-        continue-on-error: true
-        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
-        with:
-          api-level: 35
-          target: default
-          arch: x86_64
-          profile: pixel_c
-          avd-name: phantom-landscape-tablet
-          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back imagefile:${{ runner.temp }}/phantom-subscription.png
-          pre-emulator-launch-script: bash scripts/ci_qr_camera.sh
-          disable-animations: true
-          script: python3 scripts/ci_tablet.py
-
-      - name: Test universal APK with an Android TV remote
-        id: android_tv
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))
-        continue-on-error: true
-        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
-        with:
-          api-level: 36
-          target: google-tv
-          arch: x86
-          profile: tv_1080p
-          ram-size: 3072M
-          avd-name: phantom-tv
-          disk-size: 6144M
-          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -memory 4096
-          disable-animations: true
-          script: python3 scripts/ci_tv.py
-
-      - name: Test signed universal APK on Android with 16 KiB pages
-        id: android_16k
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))
-        continue-on-error: true
-        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
-        with:
-          # The Android 15 experimental image also crashed in Android SystemUI.
-          api-level: 36
-          target: google_apis_ps16k
-          arch: x86_64
-          profile: pixel_6
+          avd-name: phantom-private-upgrade
           ram-size: 4096M
-          avd-name: phantom-16k
-          disk-size: 6144M
-          # The 16 KiB Google APIs image had LMK deaths with the default guest RAM.
-          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -memory 4096
-          disable-animations: true
-          script: python3 scripts/ci_tv.py --16k
-
+          emulator-options: -dns-server 127.0.0.1 -no-window -gpu software -no-snapshot -noaudio -no-boot-anim -memory 4096
+          pre-emulator-launch-script: bash scripts/ci_avd_preflight.sh
+          script: python3 scripts/private_upgrade.py
       - name: Stop disposable endpoint DNS fixture
         if: always()
         run: bash scripts/ci_endpoint_fixture.sh stop
-
-      - name: Enforce successful device tests
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))
-        run: |
-          result=0
-          if [ "${{ steps.android_native.outcome }}" != "success" ]; then
-            echo "::error::Android instrumentation and upgrade tests failed"
-            result=1
-          fi
-          if [ "${{ steps.android_tablet.outcome }}" != "success" ]; then
-            echo "::error::Landscape tablet, single-column list or real QR camera scan failed"
-            result=1
-          fi
-          if [ "${{ steps.android_tv.outcome }}" != "success" ]; then
-            echo "::error::Android TV VPN and D-pad tests failed"
-            result=1
-          fi
-          if [ "${{ steps.android_16k.outcome }}" != "success" ]; then
-            echo "::error::Android 16 KiB runtime tests failed"
-            result=1
-          fi
-          exit "$result"
-
-      - name: Upload theme screen proof
-        if: ${{ !cancelled() && hashFiles('theme-screens/*.png') != '' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: android-theme-screen-proof
-          path: theme-screens/
-          retention-days: 7
-
-      - name: Upload actual APK delta measurements
-        if: ${{ !cancelled() && hashFiles('ota-evidence/*') != '' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: android-ota-artifact-proof
-          path: ota-evidence/
-          retention-days: 7
-
-      - name: Keep full Android instrumentation results
-        if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'full-device-ci')) }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: android-full-instrumentation-results
-          path: |
-            app/build/reports/androidTests/
-            app/build/outputs/androidTest-results/
-            full-native-evidence/
-          retention-days: 7
-          if-no-files-found: warn
-
-      - name: Upload actual Android TV screenshots
-        if: ${{ !cancelled() && hashFiles('tv-screens/*.png') != '' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: android-tv-remote-screens
-          path: tv-screens/
-          retention-days: 7
-
-      - name: Upload upgrade screenshots
-        if: ${{ !cancelled() && hashFiles('upgrade-screens/*.png') != '' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: upgrade-screens
-          path: upgrade-screens/
-          retention-days: 7
-
-      # PR tests use an ephemeral CI key only within this runner.
-      # Never distribute those APKs: they cannot update official installs.
-
-      - name: Upload one universal release APK
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: phantom-release
-          # The universal APK contains arm64/arm32/x86/x86_64. Every channel
-          # must present one installable APK; old clients already fall back to it.
-          path: app/build/outputs/apk/release/phantom-universal-release.apk
-          compression-level: 0
-          retention-days: 2
-
-  # This job never executes project code or receives signing keys.
-  # It publishes only the already-signed, tested build artifacts.
-  publish:
-    if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
-    needs: build
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-      actions: read
-    steps:
-      - name: Checkout release notes
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-
-      - name: Download verified signed APKs
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          pattern: phantom-*
-          path: release-assets/
-          merge-multiple: true
-
-      - name: Validate requested version and assets
-        env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          set -euo pipefail
-          version=$(awk -F '"' '/versionName =/ { print $2; exit }' app/build.gradle.kts)
-          test "$RELEASE_TAG" = "v$version"
-          test -s "release-assets/phantom-universal-release.apk"
-          # Legacy clients look for their ABI first and then fall back to universal.
-          sha256sum release-assets/phantom-universal-release.apk
-
-      - name: Stage single official universal APK
-        env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          set -euo pipefail
-          mkdir -p publish-assets
-          cp release-assets/phantom-universal-release.apk publish-assets/
-          sha256sum publish-assets/phantom-universal-release.apk
-
-      - name: Publish official release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
-        with:
-          tag_name: ${{ inputs.release_tag }}
-          target_commitish: ${{ github.sha }}
-          name: PHANTOM VPN ${{ inputs.release_tag }}
-          files: publish-assets/phantom-universal-release.apk
-          prerelease: false
-          body_path: RELEASE_NOTES.md
-
