@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        transport: [VLESS-XHTTP, VLESS-XHTTP-H3]
+        transport: [hysteria2]
     env:
       PHANTOM_QA_TRANSPORT: ${{ matrix.transport }}
       STANDALONE_BETA: 'false'
@@ -47,6 +47,8 @@ jobs:
           test -x "$compiler"; "$compiler" -std=c17 -Wall -Wextra -Werror -O2 scripts/qa_voice_socket.c -o ph-voice-qa
           python3 -m py_compile scripts/qa_voice_handover.py scripts/ci_protocol_peers.py
           test -c /dev/kvm; sudo chmod 666 /dev/kvm
+      - name: Build ephemeral ordinary application UID fixture (no production keys)
+        run: bash scripts/qa_android_uid/build.sh
       - name: Pin Android command-line tools for valid API37 AVD metadata
         run: |
           set -euo pipefail
@@ -103,7 +105,7 @@ jobs:
           ram-size: 4096M
           emulator-options: -dns-server 127.0.0.1 -no-window -gpu software -no-snapshot -noaudio -no-boot-anim -memory 4096
           pre-emulator-launch-script: bash scripts/ci_avd_preflight.sh
-          script: python3 -u scripts/qa_voice_handover.py
+          script: python3 -u scripts/qa_android_uid_handover.py
       - name: Stop disposable peer fixture
         if: always()
         run: bash scripts/ci_endpoint_fixture.sh stop
