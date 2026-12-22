@@ -537,6 +537,41 @@ jobs:
           test -c /dev/kvm
           sudo chmod 666 /dev/kvm
 
+      - name: Require unchanged native libraries for the IPC-only ordinary 0.3.77
+        if: inputs.private_candidate && !inputs.standalone_beta && inputs.source_sha == '1368cbbeb6928dfee23d8a5d30138b1add8d3672'
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import hashlib, pathlib, re, zipfile
+          previous = pathlib.Path("previous.apk")
+          candidate = pathlib.Path("signed/Phantom.apk")
+          with previous.open("rb") as stream:
+              if hashlib.file_digest(stream, "sha256").hexdigest() != "da87dcc7ae2bddde643cf8bf81e7bd2a9d99713d407e84aab23e42a1d101a965":
+                  raise SystemExit("Incorrect official 0.3.76 baseline")
+          def libraries(path):
+              output = {}
+              with zipfile.ZipFile(path) as archive:
+                  for item in archive.infolist():
+                      name = item.filename
+                      if not (name.startswith("lib/") and name.endswith(".so")):
+                          continue
+                      if not re.fullmatch(r"lib/[^/]+/[^/]+\.so", name) or name in output:
+                          raise SystemExit("Unexpected or duplicate native library member")
+                      with archive.open(item) as stream:
+                          output[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+              return output
+          base, target = libraries(previous), libraries(candidate)
+          abis = {name.split("/")[1] for name in base}
+          if abis != {"arm64-v8a", "armeabi-v7a", "x86", "x86_64"} or not base:
+              raise SystemExit("Unexpected baseline ABI set")
+          if base != target:
+              missing = sorted(base.keys() - target.keys())
+              added = sorted(target.keys() - base.keys())
+              changed = sorted(name for name in base.keys() & target.keys() if base[name] != target[name])
+              raise SystemExit(f"Native mismatch; missing={missing}, added={added}, changed={changed}")
+          print(f"IPC_077_NATIVE_IDENTICAL members={len(base)} abis={','.join(sorted(abis))}; name set and all SHA-256 match signed .76")
+          PY
+
       - name: Prepare local VPN test peers
         run: |
           set -euo pipefail
