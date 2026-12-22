@@ -6,10 +6,16 @@ import private_upgrade as v,ci_network_handover as h,app_ab_probe as a
 assert v.adb('shell','getprop','ro.kernel.qemu').strip()=='1' and v.adb('shell','getprop','ro.build.version.sdk').strip()=='37' and v.PKG=='xyz.wraithnet.phantom'
 root=Path(os.environ['GITHUB_WORKSPACE'])
 base='pro.veor.qa.mobility'
+phase=[]
 def probe(mode):
  r=sp.run(['adb','shell','am','instrument','-w','-r','-e','mode',mode,base+'/.Probe'],capture_output=True,timeout=140,text=True)
  assert r.returncode==0 and 'INSTRUMENTATION_CODE: -1' in r.stdout,'UID QA failed: '+str([x[:150]for x in r.stdout.splitlines() if 'fail=' in x or 'INSTRUMENTATION_CODE:' in x])
  if mode=='off': assert 'negative=pass' in r.stdout;return
+ p=re.search(r'INSTRUMENTATION_RESULT: phase=([^\r\n]+)',r.stdout);assert p,'no phase results'
+ rows=[[float(a) for a in b.split(':')] for b in p[1].split(';') if b.strip()];assert len(rows)==12 and [(int(x[0]),int(x[1])) for x in rows]==[(u,i) for u in range(3) for i in range(4)]
+ for x in rows:
+  assert len(x)==10 and all(z>=0 for z in x) and abs(sum(x[2:9])-x[9])<0.15 and (x[1]==0 or x[2]==0)
+  phase.append((mode,x))
  m=re.search(r'INSTRUMENTATION_RESULT: metric=([^\r\n]+)',r.stdout);assert m,'no measures';print('PH_STREAM',mode,m[1],flush=True);return dict(x.split('=') for x in m[1].split())
 # Navigate by the *current* .75/.76 dashboard state, not the mere presence
 # of the imported name (which can also be present in a list or dialog).
@@ -107,3 +113,21 @@ for name in ('goodput_Mbps','seg_p50_ms','seg_p95_ms','seg_max_ms','read_gap_max
  g=(sum if name in ('udp_tx','udp_rx','udp_lost','udp_late_250ms','over_1s') else statistics.median)
  x=g(old) if old else None;y=g(new) if new else None;print('PH_STREAM_COMPARE',name,'old',x,'new',y,'new_over_old',round(y/x,3) if x and y is not None else None,flush=True)
 print('PH_STREAM_END ABBA completed. Four equivalent clean installations on one disposable Android 17 emulator, identical test profile/slotted WiFi/peer. No physical handset, CDN, video service or transport changes.')
+
+import math
+names=('connect','guard','send','ttfb','headers','body','other','total')
+def q95(x):
+ return sorted(x)[int(math.ceil(len(x)*.95))-1]
+for vno in (75,76):
+ vrows=[(n,x) for n,x in phase if '_v0'+str(vno)+'_' in n]
+ assert len(vrows)==72
+ for period in ('all',('A1' if vno==75 else 'B1'),('A2' if vno==75 else 'B2')):
+  for kind in ('fresh','reuse'):
+   ls=[(n,x) for n,x in vrows if (period=='all' or n.startswith(period+'_')) and (x[1]==0)==(kind=='fresh')]
+   vals=[]
+   for i,z in enumerate(names,2):
+    vs=[x[i] for n,x in ls];vals.append('%s=%.2f/%.2f'%(z,statistics.median(vs),q95(vs)))
+   print('PH_PHASE_GROUP',vno,period,kind,'n',len(ls),'median/p95 ms',' '.join(vals),flush=True)
+ slow=sorted(vrows,key=lambda e:e[1][-1],reverse=True)[:3]
+ for n,x in slow:print('PH_PHASE_WORST',vno,n,'fresh' if x[1]==0 else 'reuse','burst/pos',int(x[0]),int(x[1]),' '.join('%s=%.2f'%(z,x[i]) for i,z in enumerate(names,2)),flush=True)
+print('PH_PHASE_END phase measured at ordinary Android app socket, not visibility into outer connection/TLS/server. Guard is QA getActiveNetwork, included in former total; no browsing or real player traffic.',flush=True)
