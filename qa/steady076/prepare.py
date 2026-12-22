@@ -1,7 +1,24 @@
 from pathlib import Path
 import shutil
 q=Path('fixture/scripts/ci_protocol_peers.py');s=q.read_text();old='    def do_GET(self):\n';assert s.count(old)==1
-s=s.replace(old,old+'''        if self.path == "/qa-stream-segment":
+s=s.replace(old,old+'''        if self.path == "/qa-tcp-frames":
+            import struct, time
+            self.protocol_version = "HTTP/1.1"
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Length", str(8192 * 420))
+            self.send_header("X-Test-Peer", "numbered-v1")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            for seq in range(420):
+                try:
+                    self.wfile.write(struct.pack(">I", seq) + b"Z" * 8188)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                    break
+                time.sleep(0.20)
+            return
+        if self.path == "/qa-stream-segment":
             self.protocol_version = "HTTP/1.1"
             self.close_connection = False
             self.send_response(200)
