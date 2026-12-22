@@ -41,6 +41,11 @@ def dashboard(connecting):
    assert 'notif' not in hint,'unexpected recurring permission request';hint.add('notif');v.adb('shell','input','keyevent','KEYCODE_BACK');continue
   if node(ns,'Позже','Не сейчас','Later','Not now') is not None and any(('0.3.76' in x or 'обновлен' in x.casefold()) for x in words):
    assert 'update' not in hint;hint.add('update');tap(node(ns,'Позже','Не сейчас','Later','Not now'));continue
+  if 'com.android.vpndialogs' in pkg:
+   controls=[n for n in ns if n.get('package')=='com.android.vpndialogs' and n.get('resource-id')=='android:id/button1' and n.get('enabled')=='true']
+   if len(controls)==1:
+    assert 'vpnConsent' not in hint,'Unexpected repeat VPN consent'
+    hint.add('vpnConsent');tap(controls[0]);continue
   power=node(ns,'Подключить VPN');on=node(ns,'Отключить VPN');busy=node(ns,'Отменить подключение')
   if connecting and on is not None:
    if v.snapshot()[0].get('vpn_status')=='connected':return
@@ -53,57 +58,84 @@ def dashboard(connecting):
  raise RuntimeError('No verified dashboard state at end: '+str(last))
 
 
-def cpu():
- try:
-  ps=v.adb('shell','ps','-A','-o','PID,NAME')
-  pids=[int(a[0]) for l in ps.splitlines() if len(a:=l.split())==2 and a[0].isdigit() and (a[1]==v.PKG or a[1].startswith(v.PKG+':'))]
-  if not pids:return {}
-  counts={}
-  for p in pids:
-   raw=v.adb('shell','cat','/proc/'+str(p)+'/stat').strip()
-   if ')' not in raw:return {}
-   t=raw.split(')')[-1].split()
-   counts[(p,int(t[19]))]=int(t[11])+int(t[12])
-  return counts
- except Exception:return {}
-def take(arm):
- dashboard(True)
- active=v.active()[1];assert active
- v.adb('shell','input','keyevent','KEYCODE_HOME')
- h.wait_route(h.WIFI);tun=h.tunnels();assert len(tun)==1 and h.short_probe()
- r=[];c=cpu();start=time.monotonic()
- for n in range(3):r.append(probe(arm+'_set'+str(n+1)))
- dur=time.monotonic()-start;end=cpu()
- if c and end.keys()==c.keys():
-  print('PH_STREAM_CPU',arm,'delta_app_cpu_ticks',sum(end[k]-c[k] for k in c),'wall_s',round(dur,2),'includes TCP/UDP/measurement driver waits; not pure datapath',flush=True)
- else:print('PH_STREAM_CPU',arm,'unavailable',flush=True)
- assert h.route() and h.route()[0]==h.WIFI and h.tunnels()==tun and v.active()[1]==active,'route/profile changed'
- return r
+
 assert re.fullmatch(r'emulator-[0-9]+',v.adb('get-serialno').strip()) and os.getenv('RUNNER_ENVIRONMENT')=='github-hosted'
-for p in (v.PKG,base):
- assert v.adb('shell','pm','list','packages',p).strip()!='package:'+p,'expected blank disposable AVD'
+def sh(*args):return sp.check_output(['adb','shell',*args],text=True,timeout=12).strip()
+def off():
+ x=sp.run(['adb','shell','am','instrument','-w','-r','-e','mode','off',base+'/.Probe'],capture_output=True,timeout=40,text=True)
+ assert x.returncode==0 and 'negative=pass' in x.stdout and 'INSTRUMENTATION_CODE: -1' in x.stdout,'ENV: failed off-path control'
+def transferred(label):
+ x=sp.run(['adb','shell','am','instrument','-w','-r','-e','mode','life',base+'/.Probe'],capture_output=True,timeout=100,text=True)
+ m=re.search(r'INSTRUMENTATION_RESULT: metric=([^\r\n]+)',x.stdout)
+ assert x.returncode==0 and 'INSTRUMENTATION_CODE: -1' in x.stdout and m,'TUN ordinary UID control failed: '+str([k[:115] for k in x.stdout.splitlines() if 'fail=' in k])
+ met=dict(k.split('=') for k in m[1].split()); assert int(met['bytes'])==12*1048576 and int(met['udp_rx'])>=6
+ print('PH_LIFE_TRANSFER',label,'bytes',met['bytes'],'udp_rx',met['udp_rx'],'udp_tx',met['udp_tx'],flush=True)
+def vpn_pid():
+ x=sp.run(['adb','shell','pidof',v.PKG+':vpn'],capture_output=True,text=True,timeout=8)
+ if x.returncode==1 and not x.stdout.strip():return None
+ assert x.returncode==0 and re.fullmatch(r'[1-9][0-9]*',x.stdout.strip()),'ENV: expected one unique VPN service PID'
+ return x.stdout.strip()
+def idle():
+ sh('dumpsys','battery','unplug');sh('input','keyevent','KEYCODE_SLEEP');time.sleep(2)
+ sh('dumpsys','deviceidle','force-idle','deep')
+ t=time.monotonic()+12
+ while sh('dumpsys','deviceidle','get','deep')!='IDLE':
+  assert time.monotonic()<t,'ENV: deep idle not reached';time.sleep(.4)
+ assert re.search(r'mWakefulness=(Asleep|Dozing)',sh('dumpsys','power'),re.I),'ENV: screen-on deep idle is not the requested scenario'
+def wake():
+ sh('dumpsys','deviceidle','unforce');sh('dumpsys','battery','reset');sh('input','keyevent','KEYCODE_WAKEUP')
+def background():
+ rows=[x for x in sh('dumpsys','activity','activities').splitlines() if re.search(r'topResumedActivity=|mResumedActivity:|ResumedActivity:',x) and 'ActivityRecord{' in x]
+ assert rows and not any(v.PKG+'/' in k for k in rows),'ENV: cannot establish Phantom UI remained in background'
+for pkg in (v.PKG,base):
+ assert sh('pm','list','packages',pkg)!='package:'+pkg,'fresh QA-only emulator required'
 a.initial(h.WIFI);assert not h.short_probe()
-a.install('qa-uid.apk',False)
+a.install(str(root/'new.apk'),False);a.install('qa-uid.apk',False);assert a.identity()['versionCode']=='103'
+off()
+# Ordinary Android VPN consent, only for this fresh AVD using the signed APK.
+# Inherited fixtures import the single disposable loopback-backed test profile.
 name='VLESS-XHTTP-REALITY';h.PEER_PATTERNS[name]=r'vless://[0-9a-fA-F-]{36}@10\.0\.2\.2:34107\?type=xhttp&security=reality&path=%2Fphantom&sni=localhost&pbk=[a-zA-Z0-9_-]{43}=?&sid=[a-f0-9]{8}&fp=chrome'
 uri=h.fixture_uri(json.loads(Path('app/src/androidTest/assets/peers.json').read_text()),name)
-
-periods=[('A1',75),('B1',76),('B2',76),('A2',75)]
-res={75:[],76:[]}
-for step,ver in periods:
- assert v.adb('shell','pm','list','packages',v.PKG).strip()!='package:'+v.PKG,'expected fresh arm'
- assert not h.tunnels()
- a.install(str(root/('old.apk' if ver==75 else 'new.apk')),False);assert a.identity()['versionCode']==str(ver+27)
- probe('off')
- v.adb('shell','appops','set',v.PKG,'ACTIVATE_VPN','allow')
- v.adb('shell',shlex.join(['am','start','-W','-n',v.ACTIVITY,'-a','android.intent.action.VIEW','-d',uri+'#PersonalUpgrade']))
- arm=step+'_v0'+str(ver);res[ver].extend(take(arm))
- v.adb('shell','am','start','-W','-n',v.ACTIVITY);dashboard(False);probe('off')
- # Blank AVD established before first install. This package was installed solely by this loop.
- assert v.PKG=='xyz.wraithnet.phantom' and re.fullmatch(r'emulator-[0-9]+',v.adb('get-serialno').strip()) and v.adb('shell','getprop','ro.kernel.qemu').strip()=='1' and os.environ['RUNNER_ENVIRONMENT']=='github-hosted'
- assert 'Success' in v.adb('uninstall',v.PKG)
-for name in ('goodput_Mbps','seg_p50_ms','seg_p95_ms','seg_max_ms','read_gap_max_ms','over_1s','udp_tx','udp_rx','udp_lost','udp_p50_ms','udp_p95_ms','udp_max_ms','udp_late_250ms'):
- old=[float(x[name]) for x in res[75]];new=[float(x[name]) for x in res[76]]
- if name not in ('udp_tx','udp_rx','udp_lost','udp_late_250ms','over_1s'):old=[v for v in old if v>=0];new=[v for v in new if v>=0]
- g=(sum if name in ('udp_tx','udp_rx','udp_lost','udp_late_250ms','over_1s') else statistics.median)
- x=g(old) if old else None;y=g(new) if new else None;print('PH_STREAM_COMPARE',name,'old',x,'new',y,'new_over_old',round(y/x,3) if x and y is not None else None,flush=True)
-print('PH_STREAM_END ABBA completed. Four equivalent clean installations on one disposable Android 17 emulator, identical test profile/slotted WiFi/peer. No physical handset, CDN, video service or transport changes.')
+v.adb('shell',shlex.join(['am','start','-W','-n',v.ACTIVITY,'-a','android.intent.action.VIEW','-d',uri+'#PersonalUpgrade']))
+dashboard(True);first=v.active();transferred('before');orig=vpn_pid();assert orig and first[1]
+sh('input','keyevent','KEYCODE_HOME');time.sleep(1);background()
+try:
+ idle();assert sh('dumpsys','deviceidle','get','deep')=='IDLE' and vpn_pid()==orig
+ # Only the already-available test UID 0 on this disposable userdebug emulator;
+ # no adb root, no SELinux change, no grant, no force-stop or package restart.
+ procname=sh('su','0','cat','/proc/'+orig+'/cmdline').strip(chr(0))
+ assert procname==v.PKG+':vpn' and re.fullmatch('[1-9][0-9]*',orig)
+ sh('su','0','kill','-KILL',orig);t0=time.monotonic()
+ for _ in range(25):
+  if vpn_pid()!=orig:break
+  time.sleep(.2)
+ assert vpn_pid()!=orig,'ENV: target process did not exit'
+ time.sleep(8);assert sh('dumpsys','deviceidle','get','deep')=='IDLE','ENV: not idle during observed interval'
+ print('PH_LIFE_LOSS confirmed_synthetic_process_death=true deep_idle=true no_force_stop=true',flush=True)
+finally:wake()
+background()
+# Read-only observation until a new service process and data path appear, no start or launch.
+end=time.monotonic()+90;last=(False,'unknown','unknown');recovered=False
+while time.monotonic()<end:
+ pid=vpn_pid();st,tun=v.snapshot();last=(tun,st.get('vpn_status'),st.get('vpn_requested'))
+ if pid and pid!=orig and tun and st.get('vpn_status')=='connected' and st.get('vpn_last_profile_ref')==first[1]:
+  recovered=True;break
+ time.sleep(1)
+if not recovered:
+ print('PH_LIFE_NOT_RECOVERED_90S',last,'new_process',bool(vpn_pid() and vpn_pid()!=orig),flush=True)
+ raise AssertionError('NOT_CONFIRMED: service, profile or connected state did not recover within 90s; inspect lifecycle evidence before any repeat')
+background();_,ref=v.active();assert ref==first[1];transferred('after');background()
+print('PH_LIFE_RESUMED new_pid=true same_profile=true no_UI_restart=true recovery_and_probe_s',round(time.monotonic()-t0,1),flush=True)
+v.adb('shell','am','start','-W','-n',v.ACTIVITY);dashboard(False);sh('input','keyevent','KEYCODE_HOME')
+def stopped():
+ st,tun=v.snapshot();return not tun and st.get('vpn_status')=='disconnected' and st.get('vpn_requested')=='false' and st.get('vpn_running')=='false'
+end=time.monotonic()+20
+while not stopped():
+ assert time.monotonic()<end,'Explicit stop was not committed';time.sleep(.5)
+try:
+ idle();time.sleep(5);assert sh('dumpsys','deviceidle','get','deep')=='IDLE'
+finally:wake()
+for _ in range(6):
+ assert stopped(),'VPN resumed after explicit STOP';time.sleep(1)
+off();background()
+print('PH_LIFE_PASS explicitly_stopped_remained_off=true synthetic_A17_no_physical_handset_or_overnight_soak',flush=True)
