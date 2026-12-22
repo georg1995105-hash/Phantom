@@ -16,7 +16,7 @@ class LiveTCP:
  def __enter__(self):
   try:
    h.control('Start',self.token);inc,out=h.open_socket(self.stack),h.open_socket(self.stack)
-   pool=self.stack.enter_context(h.concurrent.futures.ThreadPoolExecutor(2))
+   pool=self.stack.enter_context(h.concurrent.futures.ThreadPoolExecutor(3));self.done=threading.Event();self.guard=pool.submit(h.check_direct_path,self.done);self.stack.callback(self.done.set)
    self.stack.callback(inc.kill);self.stack.callback(out.kill);self.stack.callback(self.released.set)
    self.streams={'download':pool.submit(h.download,inc,self.token,self.started),'upload':pool.submit(h.upload,out,self.token,self.released)}
    confirm(self.started.wait(10),'No existing real TCP download before flip')
@@ -30,13 +30,13 @@ class LiveTCP:
  def release(self):
   h.control('Release',self.token);self.released.set()
  def result(self):
-  return h.stream_failures(self.streams)
+  result=h.stream_failures(self.streams);self.done.set();confirm(self.guard.result(timeout=12)>=3,"Insufficient direct-path samples");return result
  def __exit__(self,*args):
   self.released.set();self.stack.close()
 
 def main():
  confirm(v.PKG=='xyz.wraithnet.phantom' and v.adb('shell','getprop','ro.kernel.qemu').strip()=='1' and v.adb('shell','getprop','ro.build.version.sdk').strip()=='37','Must run on disposable API37 only')
- run('adb','install','-r','signed/Phantom.apk');run('adb','push','ph-voice-qa','/data/local/tmp/ph-voice-qa');run('adb','shell','chmod','700','/data/local/tmp/ph-voice-qa')
+ sp.run(['adb','install','-r','signed/Phantom.apk'],check=True,timeout=180);run('adb','push','ph-voice-qa','/data/local/tmp/ph-voice-qa');run('adb','shell','chmod','700','/data/local/tmp/ph-voice-qa')
  h.toggle('data',True);h.toggle('wifi',False);h.wait_route(h.CELL);echo_control()
  h.toggle('wifi',True);h.wait_route(h.WIFI);echo_control()
  v.adb('shell','appops','set',v.PKG,'ACTIVATE_VPN','allow')

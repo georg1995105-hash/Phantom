@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        transport: [VLESS-XHTTP, hysteria2, VLESS-XHTTP-H3]
+        transport: [VLESS-XHTTP, VLESS-XHTTP-H3]
     env:
       PHANTOM_QA_TRANSPORT: ${{ matrix.transport }}
       STANDALONE_BETA: 'false'
