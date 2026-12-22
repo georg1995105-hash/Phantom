@@ -61,9 +61,10 @@ func TestPhantomPhysicalLateAckAndEpochRace(t *testing.T){
  src:=net.UDPDestination(net.IPAddress([]byte{10,0,0,1}),3478)
  u:=newUdpConnectionHandler(nil,nil);ep:=&physicalEpoch{time.Now().Add(-2*time.Second)};currentPhysicalEpoch.Store(ep)
  c:=&udpConn{src:src,handler:u,queue:newPacketQueue(8)};u.udpConns[src]=c
- c.mobile.watching=ep;c.mobile.lastReplyCount=2;c.mobile.replies.Store(3)
- if u.retireStale(src,c,ep){t.Fatal("lost late incoming reply")}
- c.mobile.lastReplyCount=3;NotifyPhysicalXHTTPHandover();if u.retireStale(src,c,ep){t.Fatal("superseded generation")}
+ c.mobile.watching=ep;c.mobile.first=ep.when;c.mobile.sends=20;c.mobile.lastReplyCount=2;c.mobile.replies.Store(3)
+ b:=buf.New();b.UDP=&c.dst;defer b.Release()
+ if u.retireStale(src,c,ep,b){t.Fatal("lost late incoming reply")}
+ c.mobile.lastReplyCount=3;NotifyPhysicalXHTTPHandover();if u.retireStale(src,c,ep,b){t.Fatal("superseded generation")}
  u.connectionFinished(c)
 }
 
@@ -80,6 +81,46 @@ func TestPhantomPhysicalMixedDestinationRetainsOriginalRoute(t *testing.T){
  c.MarkPhysicalXHTTPUDP();first:=ep.when.Add(-time.Second);c.mobile.firstReply.Store(&first);c.mobile.replies.Store(2)
  c.mobile.watching=ep;c.mobile.first=ep.when;c.mobile.lastReplyCount=2;c.mobile.sends=20
  d:=buf.New();_,_=d.Write([]byte{7});u.HandlePacket(src,other,d)
- if !c.mobile.multi.Load() || c.mobile.claim(ep,time.Now()) || u.retireStale(src,c,ep) || u.udpConns[src]!=c{t.Fatal("mixed destinations must keep original routing")}
+ b:=buf.New();b.UDP=&c.dst;defer b.Release()
+ if !c.mobile.multi.Load() || c.mobile.claim(ep,time.Now()) || u.retireStale(src,c,ep,b) || u.udpConns[src]!=c{t.Fatal("mixed destinations must keep original routing")}
  c.queue.abortMobileQueue();u.connectionFinished(c)
+}
+
+func TestPhantomPhysicalNaturalCloseProtectsSuccessor(t *testing.T) {
+ src:=net.UDPDestination(net.IPAddress([]byte{10,0,0,7}),22222)
+ dst:=net.UDPDestination(net.IPAddress([]byte{198,18,0,1}),9007)
+ written:=0
+ u:=newUdpConnectionHandler(nil,func(_ []byte,_,_ net.Destination)error{written++;return nil})
+ old:=&udpConn{src:src,dst:dst,handler:u,queue:newPacketQueue(8)};u.udpConns[src]=old;old.MarkPhysicalXHTTPUDP()
+ if _,e:=old.Write([]byte{1});e!=nil{t.Fatal(e)}
+ old.Close()
+ next:=&udpConn{src:src,dst:dst,handler:u,queue:newPacketQueue(8)};u.udpConns[src]=next
+ if _,e:=old.Write([]byte{2});e==nil{t.Fatal("old data injected after natural close")}
+ old.Close()
+ if u.udpConns[src]!=next{t.Fatal("late old Close removed successor")}
+ var cancelled bool;old.setMobileCancel(func(){cancelled=true})
+ if !cancelled{t.Fatal("late cancel attachment survived closed generation")}
+ if _,e:=next.Write([]byte{3});e!=nil{t.Fatal(e)}
+ if written!=2{t.Fatal("wrong number of TUN writes",written)}
+ next.Close()
+}
+
+func TestPhantomPhysicalReplacementFirstPacketPinsRoute(t *testing.T) {
+ currentPhysicalEpoch.Store(nil);t.Cleanup(func(){currentPhysicalEpoch.Store(nil)})
+ src:=net.UDPDestination(net.IPAddress([]byte{10,0,0,7}),22222);dst:=net.UDPDestination(net.IPAddress([]byte{198,18,0,1}),9007);other:=net.UDPDestination(net.IPAddress([]byte{192,0,2,1}),10000)
+ ep:=&physicalEpoch{time.Now().Add(-2*time.Second)};currentPhysicalEpoch.Store(ep)
+ routed:=make(chan net.Destination,1)
+ u:=newUdpConnectionHandler(func(_ net.Conn,initial net.Destination){routed<-initial},nil)
+ old:=&udpConn{src:src,dst:dst,handler:u,queue:newPacketQueue(8)};u.udpConns[src]=old
+ old.MarkPhysicalXHTTPUDP();old.mobile.watching=ep;old.mobile.lastReplyCount=2;old.mobile.replies.Store(2)
+ old.mobile.sends=20;old.mobile.first=ep.when
+ first:=buf.New();_,_=first.Write([]byte{1});first.UDP=&dst
+ if !u.retireStale(src,old,ep,first){first.Release();t.Fatal("replacement refused")}
+ // Competing packet that would previously have seeded an unowned slot.
+ second:=buf.New();_,_=second.Write([]byte{2});u.HandlePacket(src,other,second)
+ u.RLock();cur:=u.udpConns[src];u.RUnlock()
+ if cur==nil || cur==old || cur.dst!=dst || !cur.mobile.multi.Load(){t.Fatal("original route not retained")}
+ select{case n:=<-routed:if n!=dst{t.Fatal("dispatched through other destination")};case <-time.After(time.Second):t.Fatal("no successor")}
+ for i:=1;i<=2;i++{b,ok:=cur.queue.pop();if !ok{t.Fatal("lost fresh packet")};v:=b.Bytes()[0];b.Release();if int(v)!=i{t.Fatal("fresh datagram order",i,v)}}
+ cur.Close()
 }

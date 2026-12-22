@@ -8,6 +8,7 @@ import (
  "time"
 
  "github.com/xtls/xray-core/common/net"
+ "github.com/xtls/xray-core/common/buf"
 )
 
 // The Android wrapper is the only publisher, once the old physical Network is
@@ -15,7 +16,8 @@ import (
 // epochs; neither a poor ping nor a change of SSID text is sufficient.
 type physicalEpoch struct { when time.Time }
 var currentPhysicalEpoch atomic.Pointer[physicalEpoch]
-func NotifyPhysicalXHTTPHandover() { currentPhysicalEpoch.Store(&physicalEpoch{time.Now()}) }
+var physicalEpochGate sync.RWMutex // only on publication and rare replacement, never on packet fast path
+func NotifyPhysicalXHTTPHandover() { physicalEpochGate.Lock();currentPhysicalEpoch.Store(&physicalEpoch{time.Now()});physicalEpochGate.Unlock() }
 
 const replyGrace = 1300 * time.Millisecond
 const watchWindow = 20 * time.Second
@@ -60,17 +62,26 @@ func (m *mobileFlow) claim(ep *physicalEpoch, now time.Time) bool {
 
 // Recheck under the write lock. Late old callbacks cannot touch a successor.
 // Only unconsumed OLD packets are freed; no payload is retransmitted.
-// A NEW triggering packet stays in HandlePacket and is queued exactly once.
-func (u *udpConnectionHandler) retireStale(src net.Destination, c *udpConn, ep *physicalEpoch) bool {
+// A NEW triggering packet is atomically accepted exactly once on success.
+func (u *udpConnectionHandler) retireStale(src net.Destination, c *udpConn, ep *physicalEpoch, first *buf.Buffer) bool {
+ if first==nil || first.UDP==nil || *first.UDP!=c.dst {return false}
+ physicalEpochGate.RLock();defer physicalEpochGate.RUnlock()
  u.Lock()
  if u.udpConns[src]!=c || currentPhysicalEpoch.Load()!=ep || c.mobile.multi.Load() || c.mobile.retired.Load(){u.Unlock();return false}
  c.mobile.mu.Lock()
- if c.mobile.watching!=ep || c.mobile.replies.Load()!=c.mobile.lastReplyCount || time.Since(ep.when)>watchWindow{
+ if c.mobile.watching!=ep || c.mobile.multi.Load() || c.mobile.passed.Load()==ep || c.mobile.sends<outstandingFloor || time.Since(c.mobile.first)<replyGrace || c.mobile.replies.Load()!=c.mobile.lastReplyCount || time.Since(ep.when)>watchWindow{
   c.mobile.mu.Unlock();u.Unlock();return false
  }
  c.mobile.retired.Store(true);cancel:=c.mobile.cancel;c.mobile.cancel=nil
- c.mobile.mu.Unlock();delete(u.udpConns,src);c.queue.abortMobileQueue();u.Unlock()
- if cancel!=nil{cancel()};return true
+ c.mobile.mu.Unlock()
+ // Atomically seed the successor from the ORIGINAL route with this NEW datagram.
+ // No other destination on this full-cone source port can win reclassification
+ // between deletion and a second lookup. Old data is never replayed.
+ next:=&udpConn{mobile:mobileFlow{born:ep},handler:u,src:src,dst:c.dst,queue:newPacketQueue(udpQueueLimit)}
+ next.queue.push(first)  // empty, not closed and capacity >= 1
+ u.udpConns[src]=next
+ c.queue.abortMobileQueue();u.Unlock()
+ if cancel!=nil{cancel()};go u.handleConnection(next,next.dst);return true
 }
 
 func (q *packetQueue) abortMobileQueue(){
@@ -83,10 +94,10 @@ func (c *udpConn) mobileWrite(data []byte, src, dst net.Destination) error {
  // Serialize the validity check + local TUN injection with replacement. Never
  // inject a late reply from an old association into a new source-port owner.
  u:=c.handler
- if src!=c.dst {c.mobile.multi.Store(true)}
- if !c.mobile.eligible.Load(){return u.writePacket(data,src,dst)}
+ if !c.mobile.eligible.Load(){if src!=c.dst{c.mobile.multi.Store(true)};return u.writePacket(data,src,dst)}
  c.mobile.mu.Lock();defer c.mobile.mu.Unlock()
  if c.mobile.retired.Load(){return io.ErrClosedPipe}
+ if src!=c.dst {c.mobile.multi.Store(true)}
  err:=u.writePacket(data,src,dst)
  if err==nil{c.afterRx()};return err
 }

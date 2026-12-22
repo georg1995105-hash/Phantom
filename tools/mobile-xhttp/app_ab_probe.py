@@ -14,7 +14,7 @@ def initial(target):
 def identity():
  a=v.adb('shell','dumpsys','package',v.PKG);out={}
  for k in ('userId','appId','firstInstallTime','dataDir','versionCode'):
-  m=re.search(r'(?:^|\s)'+k+r'=([^\n]+)',a);out[k]=m[1].strip().split(' ')[0] if m else None
+  m=re.search(r'(?:^|\s)'+k+r'=([^\n]+)',a);out[k]=(m[1].strip() if k=='firstInstallTime' else m[1].strip().split(' ')[0]) if m else None
  assert out['firstInstallTime'] and (out['userId'] or out['appId']) and out['dataDir'];return out
 def ready():
  end=time.monotonic()+14

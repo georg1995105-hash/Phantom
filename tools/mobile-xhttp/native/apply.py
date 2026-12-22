@@ -26,7 +26,7 @@ rep(p,'conn, found := u.udpConns[src]\n\tif found {','''conn, found := u.udpConn
   ep:=currentPhysicalEpoch.Load()
   if ep!=nil && ep!=conn.mobile.born && ep!=conn.mobile.passed.Load() && conn.mobile.eligible.Load() && conn.mobile.claim(ep,time.Now()){
    u.RUnlock()
-   u.retireStale(src,conn,ep)
+   if u.retireStale(src,conn,ep,data) { return }
    u.RLock();conn,found=u.udpConns[src]
   }
  }
@@ -34,11 +34,19 @@ rep(p,'conn, found := u.udpConns[src]\n\tif found {','''conn, found := u.udpConn
 rep(p,'conn, found = u.udpConns[src]\n\tif !found {','conn, found = u.udpConns[src]\n if found && dst!=conn.dst {conn.mobile.multi.Store(true)}\n if !found {')
 rep(p,'c.handler.writePacket(b.Bytes(), dst, c.src)','c.mobileWrite(b.Bytes(),dst,c.src)')
 rep(p,'c.handler.writePacket(p, c.dst, c.src)','c.mobileWrite(p,c.dst,c.src)')
+rep(p,'if u.udpConns[conn.src] == conn {\n\t\tdelete(u.udpConns, conn.src)','''conn.mobile.mu.Lock()
+ conn.mobile.retired.Store(true);conn.mobile.cancel=nil
+ conn.mobile.mu.Unlock()
+ if u.udpConns[conn.src] == conn {
+  delete(u.udpConns, conn.src)''')
 p='proxy/tun/handler.go'
 rep(p,'ctx, cancel := context.WithCancel(t.ctx)\n\tdefer cancel()','''ctx,cancel:=context.WithCancel(t.ctx)
  defer cancel()
  if udp,ok:=conn.(*udpConn);ok { udp.setMobileCancel(cancel);ctx=session.ContextWithMobileXHTTPUDP(ctx,udp) }''')
 p='transport/internet/splithttp/dialer.go'
 rep(p,'"github.com/xtls/xray-core/common/signal/done"','"github.com/xtls/xray-core/common/signal/done"\n "github.com/xtls/xray-core/common/session"')
-rep(p,'httpVersion := decideHTTPVersion(tlsConfig, realityConfig)\n\tif httpVersion == "3" {\n\t\tdest.Network = net.Network_UDP\n\t}', '''httpVersion := decideHTTPVersion(tlsConfig, realityConfig)
- if httpVersion == "3" {dest.Network=net.Network_UDP} else {session.MarkMobileXHTTPUDP(ctx)}''')
+rep(p,'transportConfiguration := streamSettings.ProtocolSettings.(*Config)\n\tvar requestURL url.URL','''transportConfiguration := streamSettings.ProtocolSettings.(*Config)
+ // A dual-downlink or browser profile may use a different underlying path.
+ // Keep it unchanged unless it has its own separately verified recovery.
+ if httpVersion!="3" && transportConfiguration.DownloadSettings==nil && (!browser_dialer.HasBrowserDialer()||realityConfig!=nil) {session.MarkMobileXHTTPUDP(ctx)}
+ var requestURL url.URL''')
