@@ -9,7 +9,7 @@ def run(args,cwd=None,env=None):sp.run([str(x) for x in args],cwd=cwd,env=env,ch
 def out(args,cwd=None,env=None):return sp.check_output([str(x) for x in args],cwd=cwd,env=env,text=True,timeout=60).strip()
 def fetch(url,p,d):
  run(['curl','-fsSL','--retry','2','--proto','=https','--proto-redir','=https',url,'-o',p]);assert sha(p.read_bytes())==d
-def catalog(p):return {k:sha(z.read(k)) for z in [zipfile.ZipFile(p)] for k in z.namelist() if not k.endswith('/') and not k.startswith('META-INF/')}
+def catalog(p):return {k:sha(z.read(k)) for z in [zipfile.ZipFile(p)] for k in z.namelist() if not k.endswith('/')}
 go3=Path(os.environ['PH_GO3']);go4=Path(os.environ['PH_GO4']);assert out([go3/'bin/go','version']).split()[2]=='go1.27.3' and out([go4/'bin/go','version']).split()[2]=='go1.27.4'
 assert out(['git','rev-parse','HEAD'],prod)=='7df65131f00b121a306e5e4a5e28dc999207aa32'
 stock=base/'upstream.aar';fetch('https://github.com/2dust/AndroidLibXrayLite/releases/download/v26.11.9/libv2ray.aar',stock,'cdfef146218233a31a8b52c8b1016557730d3b63fc121d4c84cacea50e669155')
@@ -22,7 +22,7 @@ asset=prod/'app/src/main/assets';asset.mkdir(exist_ok=True,parents=True)
 for nm,d in [('geoip.dat','304ac8a1cbcc8166e4f5a4f32955e4d0fb77a1bd713583e371b30ee27f3659d8'),('geosite.dat','269f7740e328b592376ea99f2adb12f83d5bc17b024e584c8a7b3706ba5c789d')]:
  fetch('https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/202611152204/'+nm,asset/nm,d)
 key=base/'lab.p12';run(['keytool','-genkeypair','-alias','lab','-keystore',key,'-storetype','PKCS12','-storepass','local-test-only','-keypass','local-test-only','-keyalg','RSA','-keysize','2048','-dname','CN=Ephemeral Performance QA','-validity','2'])
-allcats={};records={};ndk=sdk/'ndk/29.0.14206865';assert ndk.is_dir()
+allcats={};records={};bindings={};ndk=sdk/'ndk/29.0.14206865';assert ndk.is_dir()
 for case,go,patch in [('U3',go3,False),('U4',go4,False),('P4',go4,True)]:
  d=base/case;d.mkdir();c=d/'core';l=d/'lite'
  for dst,sr,rev in [(c,'pinned-core','676eaf66f8f05d4d558ee7a74b4736623d3feeb9'),(l,'pinned-lite','b5a377087e74eaa34e86718710b04c50f4b767f5')]:
@@ -54,6 +54,33 @@ for case,go,patch in [('U3',go3,False),('U4',go4,False),('P4',go4,True)]:
  with zipfile.ZipFile(aar) as z:
   assert [k for k in z.namelist() if k.startswith('jni/') and k.endswith('.so')]==[native];elf=z.read(native);(d/'engine.so').write_bytes(elf);jar=d/'classes.jar';jar.write_bytes(z.read('classes.jar'))
  assert 'physicalXHTTPHandover()' in out(['javap','-classpath',jar,'libv2ray.CoreController'])
+ # Generated Java debug line tables may differ between the no-op Go stub and real Go method.
+ # Require *executable* Java, descriptors, native method set and JNI exports to match before reusing one JAR.
+ with zipfile.ZipFile(jar) as z:
+  classes=sorted(k[:-6].replace('/','.') for k in z.namelist() if k.endswith('.class'))
+  assert classes
+ code=out(['javap','-classpath',jar,'-p','-s','-c','-constants',*classes])
+ def bytecode_line(x):
+  lhs,sep,rhs=x.strip().partition('//')
+  return ' '.join(re.sub(r'#\d+','#N',lhs).split())+sep+rhs.strip()
+ code='\n'.join(bytecode_line(x) for x in code.splitlines() if x.strip() and not x.startswith('Compiled from '))
+ nm=ndk/'toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm'
+ syms=sorted(t.split()[-1] for t in out([nm,'-D','--defined-only',d/'engine.so']).splitlines() if t.split() and (t.split()[-1].startswith('Java_') or t.split()[-1]=='JNI_OnLoad'));assert syms and classes
+ bindings[case]=(classes,code,syms)
+ if case=='U3':
+  commonaar=base/'common.aar';shutil.copyfile(aar,commonaar)
+ else:
+  cc,xc,nc=bindings['U3']
+  if (classes,code,syms)!=(cc,xc,nc):
+   from difflib import unified_diff
+   print('PH_FACTOR_BINDING_MISMATCH','classlist',classes==cc,'JNI symbols',syms==nc,'Java code',code==xc,'first opcode/descriptor diffs',[l[:180] for l in unified_diff(xc.splitlines(),code.splitlines()) if l.startswith(('+','-'))][:12],flush=True)
+   raise RuntimeError('Cannot make a faithful single-ELF comparison using these generated wrappers')
+  # The AAR is locally freshly compiled, not an official signed APK. Source APK is assembled normally after this.
+  with zipfile.ZipFile(commonaar) as zin,zipfile.ZipFile(aar,'w') as zout:
+   for item in zin.infolist():zout.writestr(item,elf if item.filename==native else zin.read(item.filename))
+ with zipfile.ZipFile(aar) as zz,zipfile.ZipFile(commonaar) as cz:
+  assert zz.namelist()==cz.namelist() and all(zz.read(k)==cz.read(k) for k in cz.namelist() if k!=native) and zz.read(native)==elf
+ print('PH_FACTOR_BINDINGS',case,'same class/bytecode/API and JNI exports',len(classes),len(syms),flush=True)
  run(['bash','gradlew','-PnativeSmoke=true','--no-daemon','--max-workers=1',':app:assembleRelease'],prod)
  unsigned=prod/'app/build/outputs/apk/release/app-release-unsigned.apk';built=base/(case+'.apk')
  with zipfile.ZipFile(unsigned) as z:
