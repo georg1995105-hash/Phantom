@@ -200,6 +200,10 @@ def prepare(directory, xray, singbox):
                        {"type": "field", "inboundTag": probe_tags, "network": "tcp",
                         "port": "443", "domain": ["full:" + name for name in CHECK_HOSTS], "outboundTag": "connectivity"},
                    ]}}
+    # Synthetic voice sink: closed except for one documentation-only origin, one port and one loopback peer.
+    xray_server["outbounds"].append({"tag":"voice-echo","protocol":"freedom","settings":{
+        "redirect":"127.0.0.1:34306","finalRules":[{"action":"allow","ip":["127.0.0.1/32"],"port":"34306","network":"udp"},{"action":"block"}]}})
+    xray_server["routing"]["rules"].insert(0,{"type":"field","inboundTag":["provider-xhttp"],"network":"udp","ip":["198.18.0.1"],"port":"34306","outboundTag":"voice-echo"})
     for file, config in (("x.json", xray_server),
                          ("s.json", {"inbounds": s_in, "outbounds": [{"type": "direct"}],
                                      "route": {"rules": [
@@ -444,6 +448,13 @@ if __name__ == "__main__":
             if os.environ.get("PHANTOM_ENDPOINT_FIXTURE") == "1":
                 server = socketserver.UDPServer(("192.0.2.201", 34204), EndpointBlackhole)
                 threading.Thread(target=server.serve_forever, daemon=True).start()
+            class VoiceProbe(socketserver.BaseRequestHandler):
+                def handle(self):
+                    data,sock=self.request
+                    if 24 <= len(data) <= 180 and data.startswith(b"PH-AUD1!"):
+                        sock.sendto(data,self.client_address)
+            voice=socketserver.UDPServer(("127.0.0.1",34306),VoiceProbe)
+            threading.Thread(target=voice.serve_forever,daemon=True).start()
             for server in (socketserver.UDPServer(("127.0.0.1", 34303), DnsPeer),
                            socketserver.UDPServer(("127.0.0.1", 34305), BridgeUdpPeer),
                            socketserver.ThreadingTCPServer(("127.0.0.1", 34304), TcpEntry)):

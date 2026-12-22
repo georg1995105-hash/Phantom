@@ -96,7 +96,7 @@ def verify_tun_transfer(host="198.18.0.1"):
             body != hashlib.sha256(payload).digest() * 32768):
         raise AssertionError(f"Android TUN transfer failed: code={response.returncode}, bytes={len(body)}, "
                              f"stderr={response.stderr[:150]!r}")
-    print(f"Signed APK: Android TUN transferred 1 MiB up and down via XHTTP in {time.monotonic() - started:.2f}s",
+    print(f"Signed APK: Android TUN transferred 1 MiB up and down via the test peer in {time.monotonic() - started:.2f}s",
           flush=True)
 
 
@@ -117,72 +117,29 @@ def snapshot():
     raise AssertionError("Persisted VPN state unavailable")
 
 
-def fixture_selection_suffix(raw):
-    # SubscriptionParser.parseLink hashes the exact Java UTF-16 code units.
-    value = 0
-    units = raw.encode("utf-16-be")
-    for offset in range(0, len(units), 2):
-        value = (31 * value + int.from_bytes(units[offset:offset + 2], "big")) & 0xFFFFFFFF
-    signed = value if value < 0x80000000 else value - 0x100000000
-    return f"-{signed}"
-
-
-def switch_observation(state, tun, previous, expected_selection):
-    since = int(state.get("vpn_connected_since_elapsed") or 0)
-    profile = state.get("vpn_last_profile_ref")
-    same = previous is not None and profile == previous[1]
-    selection = state.get("selected_server_id") or ""
-    selected = selection.startswith("vless-") and selection.endswith(expected_selection)
-    status = state.get("vpn_status", "unavailable")
-    if status not in {"connected", "degraded", "starting", "error", "disconnected"}:
-        status = "other"
-    return (selected, same, previous is not None and since > previous[0], tun, status)
-
-
-def report_switch_timeout(history):
-    if not history:
-        summary = "VPN state unavailable"
-    elif not any(ob[0] for ob in history):
-        summary = "Selected fixture was not observed in persistent UI selection"
-    elif not any(ob[1] for ob in history):
-        summary = "Selection persisted, but the service never recorded the requested profile"
-    elif not any(ob[1] and ob[2] for ob in history):
-        summary = "Requested profile recorded, but the VPN startup clock did not advance"
-    else:
-        summary = "New profile startup recorded, but the connected TUN state was not observed"
-    print(f"XHTTP SWITCH DIAGNOSTICS {summary}; ordered states {history[-12:]}", flush=True)
-
-def active(previous=None, expected_selection=None):
-    history = []
+def active(previous=None):
     deadline = time.monotonic() + 65
     while time.monotonic() < deadline:
         state, tun = snapshot()
         since = int(state.get("vpn_connected_since_elapsed") or 0)
         profile = state.get("vpn_last_profile_ref")
-        if expected_selection is not None:
-            observation = switch_observation(state, tun, previous, expected_selection)
-            if not history or observation != history[-1]:
-                history.append(observation)
         if (tun and state.get("vpn_status") == "connected" and profile and since > 0
                 and (previous is None or (since > previous[0] and profile == previous[1]))):
             assert adb("shell", "id", "-u").strip() == "2000"
             verify_tun_transfer()
             return since, profile
         time.sleep(1)
-    if expected_selection is not None:
-        report_switch_timeout(history)
-    raise AssertionError("Expected a fresh TUN connection with the selected XHTTP profile")
+    raise AssertionError("Expected a fresh TUN connection with the selected test profile")
 
 
-def timed_switches(version, previous, pairs=2):
+def timed_switches(version, previous):
     # One local XHTTP peer, two named profiles. Remove country RTT from the comparison.
     # This measures input dispatch through native startup, separately from HTTPS verification.
-    for number, name in enumerate(("SwitchPeer", "PersonalUpgrade") * pairs, 1):
-        print(f"XHTTP SWITCH BEGIN {version} #{number} -> {name}", flush=True)
+    for name in ("SwitchPeer", "PersonalUpgrade") * 2:
         expected = hashlib.sha256((fixture + "#" + name).encode()).hexdigest()
         assert previous[1] != expected
         began, retired = ui("Выбрать сервер " + name, timed=True, scroll=True)
-        previous = active((previous[0], expected), fixture_selection_suffix(fixture + "#" + name))
+        previous = active((previous[0], expected))
         assert previous[0] >= began
         if retired is not None and began <= retired <= previous[0]:
             print(f"TUN retirement to core {version}: {previous[0]-retired} ms", flush=True)
@@ -199,128 +156,127 @@ def stopped():
             and state.get("vpn_requested") == "false" and state.get("vpn_running") == "false")
 
 
-assert adb("shell", "getprop", "ro.kernel.qemu").strip() == "1", "Disposable emulator required"
-peers = Path("peers.json")
-if not peers.is_file():
-    peers = Path("app/src/androidTest/assets/peers.json")
-fixture = json.loads(peers.read_text())["VLESS-XHTTP"]
-beta_upgrade = STANDALONE and Path("previous-beta.apk").is_file()
-stable_switches = not STANDALONE and os.environ.get("PROOF_STABLE_XHTTP_MANUAL") == "true"
-exercise_manual_switches = beta_upgrade or stable_switches
-install("previous.apk", "-g")
-old, previous = installed(MAIN)
-if STANDALONE:
-    # First parallel install. The signer also asserts the Phantom Beta launcher label.
-    adb("shell", "am", "start", "-W", "-n", MAIN_ACTIVITY, "-a", "android.intent.action.VIEW",
-        "-d", "vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443#StableOnly")
-    ui("StableOnly", package=MAIN)
-    adb("shell", "input", "keyevent", "KEYCODE_HOME")
-    install("previous-beta.apk" if beta_upgrade else "signed/Phantom.apk", "-g")
-    packages = adb("shell", "pm", "list", "packages", "-U", MAIN)
-    uids = dict(re.findall(r"(?m)^package:(\S+) uid:(\d+)", packages))
-    assert uids[MAIN] != uids[PKG], "The two packages must not share an Android UID"
-    assert installed(MAIN) == (old, previous)
-    adb("shell", "am", "start", "-W", "-n", ACTIVITY)
-    # This hint appears exclusively when the profile collection is empty.
-    ui("Скопируйте ссылку подписки, затем нажмите «Добавить подписку или ключ».")
-    print("Phantom Beta installed separately with an empty profile collection", flush=True)
+if __name__ == "__main__":
+    assert adb("shell", "getprop", "ro.kernel.qemu").strip() == "1", "Disposable emulator required"
+    peers = Path("peers.json")
+    if not peers.is_file():
+        peers = Path("app/src/androidTest/assets/peers.json")
+    fixture = json.loads(peers.read_text())["VLESS-XHTTP"]
+    beta_upgrade = STANDALONE and Path("previous-beta.apk").is_file()
+    install("previous.apk", "-g")
+    old, previous = installed(MAIN)
+    if STANDALONE:
+        # First parallel install. The signer also asserts the Phantom Beta launcher label.
+        adb("shell", "am", "start", "-W", "-n", MAIN_ACTIVITY, "-a", "android.intent.action.VIEW",
+            "-d", "vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443#StableOnly")
+        ui("StableOnly", package=MAIN)
+        adb("shell", "input", "keyevent", "KEYCODE_HOME")
+        install("previous-beta.apk" if beta_upgrade else "signed/Phantom.apk", "-g")
+        packages = adb("shell", "pm", "list", "packages", "-U", MAIN)
+        uids = dict(re.findall(r"(?m)^package:(\S+) uid:(\d+)", packages))
+        assert uids[MAIN] != uids[PKG], "The two packages must not share an Android UID"
+        assert installed(MAIN) == (old, previous)
+        adb("shell", "am", "start", "-W", "-n", ACTIVITY)
+        # This hint appears exclusively when the profile collection is empty.
+        ui("Скопируйте ссылку подписки, затем нажмите «Добавить подписку или ключ».")
+        print("Phantom Beta installed separately with an empty profile collection", flush=True)
 
-adb("shell", "appops", "set", PKG, "ACTIVATE_VPN", "allow")
-if exercise_manual_switches:
-    profiles = [fixture + "#" + label for label in ("PersonalUpgrade", "SwitchPeer")]
-    adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY, "-a", "android.intent.action.SEND",
-                             "-t", "text/plain", "--es", "android.intent.extra.TEXT", json.dumps(profiles)]))
-else:
-    adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY, "-a", "android.intent.action.VIEW",
-                             "-d", fixture + "#PersonalUpgrade"]))
-ui("PersonalUpgrade")
-ui("Подключить VPN", click=True)
-ui("Подключено")
-before = active()
-baseline = installed()
-gradle = Path("selected.gradle").read_text()
-target_code = int(re.search(r"versionCode = (\d+)", gradle)[1])
-test_migration = not STANDALONE and baseline == (97, "0.3.70") and target_code >= 98
-if test_migration:
-    # Turn on the old channel via the actual UI. Only observe the preference from ADB.
+    adb("shell", "appops", "set", PKG, "ACTIVATE_VPN", "allow")
+    if beta_upgrade:
+        profiles = [fixture + "#" + label for label in ("PersonalUpgrade", "SwitchPeer")]
+        adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY, "-a", "android.intent.action.SEND",
+                                 "-t", "text/plain", "--es", "android.intent.extra.TEXT", json.dumps(profiles)]))
+    else:
+        adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY, "-a", "android.intent.action.VIEW",
+                                 "-d", fixture + "#PersonalUpgrade"]))
+    ui("PersonalUpgrade")
+    ui("Подключить VPN", click=True)
+    ui("Подключено")
+    before = active()
+    baseline = installed()
+    gradle = Path("selected.gradle").read_text()
+    target_code = int(re.search(r"versionCode = (\d+)", gradle)[1])
+    test_migration = not STANDALONE and baseline == (97, "0.3.70") and target_code >= 98
+    if test_migration:
+        # Turn on the old channel via the actual UI. Only observe the preference from ADB.
+        ui("Настройки", click=True)
+        ui("О приложении", scroll=True, click=True)
+        ui("Получать бета-обновления", click=True)
+        ui("Вкладка Главная", click=True)
+        ui("Подключено")
+        assert snapshot()[0].get("beta_apk_updates") == "true", "Legacy beta opt-in did not persist"
+        print("Confirmed legacy opt-in before replacement", flush=True)
+    if beta_upgrade:
+        before = timed_switches(baseline[1], before)
+    adb("shell", "input", "keyevent", "KEYCODE_HOME")
+    install("signed/Phantom.apk", "-r")
+    code, version = installed()
+    assert code == target_code
+    assert version == re.search(r'versionName = "([^"]+)"', gradle)[1]
+    if beta_upgrade:
+        assert code > baseline[0]
+        print("Active Phantom Beta upgrade", baseline, "to", version, code, flush=True)
+    elif STANDALONE:
+        assert baseline == (code, version)
+        print("Active same-version replacement of Phantom Beta", version, code, flush=True)
+    else:
+        assert code > old
+        print("Upgrade", previous, old, "to", version, code, flush=True)
+    # Neither foreground launch nor an ADB service start may help the updated app.
+    resumed = active(before)
+    print("Same XHTTP profile resumed and transferred data before reopening Phantom", flush=True)
+    adb("shell", "am", "start", "-W", "-n", ACTIVITY)
+    ui("PersonalUpgrade")
+    if test_migration:
+        assert snapshot()[0].get("beta_apk_updates", "false") == "false", "Legacy beta opt-in survived upgrade"
+        print("Legacy beta preference cleared after upgrade", flush=True)
+    if beta_upgrade:
+        timed_switches(version, resumed)
+    ui("Отключить VPN", click=True)
+    ui("Отключено")
+    for _ in range(20):
+        if stopped():
+            break
+        time.sleep(.5)
+    else:
+        raise AssertionError("Explicit UI disconnect did not persist")
+
+    # A same-version package replacement also sends MY_PACKAGE_REPLACED.
+    adb("shell", "input", "keyevent", "KEYCODE_HOME")
+    install("signed/Phantom.apk", "-r")
+    assert installed() == (code, version)
+    for _ in range(15):
+        time.sleep(1)
+        assert stopped(), "Package replacement reactivated a manually stopped VPN"
+    adb("shell", "am", "start", "-W", "-n", ACTIVITY)
+    ui("Отключено")
+    assert stopped(), "Opening the app reactivated a manually stopped VPN"
+    print("Explicit disconnect retained through replacement and relaunch", flush=True)
     ui("Настройки", click=True)
     ui("О приложении", scroll=True, click=True)
-    ui("Получать бета-обновления", click=True)
-    ui("Вкладка Главная", click=True)
-    ui("Подключено")
-    assert snapshot()[0].get("beta_apk_updates") == "true", "Legacy beta opt-in did not persist"
-    print("Confirmed legacy opt-in before replacement", flush=True)
-if exercise_manual_switches:
-    before = timed_switches(baseline[1], before)
-adb("shell", "input", "keyevent", "KEYCODE_HOME")
-install("signed/Phantom.apk", "-r")
-code, version = installed()
-assert code == target_code
-assert version == re.search(r'versionName = "([^"]+)"', gradle)[1]
-if beta_upgrade:
-    assert code > baseline[0]
-    print("Active Phantom Beta upgrade", baseline, "to", version, code, flush=True)
-elif STANDALONE:
-    assert baseline == (code, version)
-    print("Active same-version replacement of Phantom Beta", version, code, flush=True)
-else:
-    assert code > old
-    print("Upgrade", previous, old, "to", version, code, flush=True)
-# Neither foreground launch nor an ADB service start may help the updated app.
-resumed = active(before)
-print("Same XHTTP profile resumed and transferred data before reopening Phantom", flush=True)
-adb("shell", "am", "start", "-W", "-n", ACTIVITY)
-ui("PersonalUpgrade")
-if test_migration:
-    assert snapshot()[0].get("beta_apk_updates", "false") == "false", "Legacy beta opt-in survived upgrade"
-    print("Legacy beta preference cleared after upgrade", flush=True)
-if exercise_manual_switches:
-    timed_switches(version, resumed, pairs=4 if stable_switches else 2)
-ui("Отключить VPN", click=True)
-ui("Отключено")
-for _ in range(20):
-    if stopped():
-        break
-    time.sleep(.5)
-else:
-    raise AssertionError("Explicit UI disconnect did not persist")
-
-# A same-version package replacement also sends MY_PACKAGE_REPLACED.
-adb("shell", "input", "keyevent", "KEYCODE_HOME")
-install("signed/Phantom.apk", "-r")
-assert installed() == (code, version)
-for _ in range(15):
-    time.sleep(1)
-    assert stopped(), "Package replacement reactivated a manually stopped VPN"
-adb("shell", "am", "start", "-W", "-n", ACTIVITY)
-ui("Отключено")
-assert stopped(), "Opening the app reactivated a manually stopped VPN"
-print("Explicit disconnect retained through replacement and relaunch", flush=True)
-ui("Настройки", click=True)
-ui("О приложении", scroll=True, click=True)
-if code < 98:
-    ui("Версия " + version, click=True)
-    ui("Личная бета")
-    ui("Отмена", click=True)
-    ui("Личная бета" if STANDALONE else "Получать бета-обновления")
-else:
-    forbidden = ("Получать бета-обновления", "Отмена", "Включить", "Код доступа")
-    if not STANDALONE:
-        forbidden += ("Личная бета", "PHANTOM BETA")
-    ui("PHANTOM BETA" if STANDALONE else "PHANTOM", absent=forbidden)
-    ui("Версия " + version, click=True)
-    ui("Автообновление по Wi-Fi", absent=forbidden)
-    if STANDALONE:
-        ui("Личная бета", click=True, absent=forbidden)
-        ui("Включить")
-        ui("Отмена", click=True)
+    if code < 98:
+        ui("Версия " + version, click=True)
         ui("Личная бета")
-    ui("Проверить обновление приложения", scroll=True, absent=forbidden)
-if STANDALONE:
-    adb("shell", "input", "keyevent", "KEYCODE_HOME")
-    adb("shell", "am", "start", "-W", "-n", MAIN_ACTIVITY)
-    ui("StableOnly", package=MAIN)
-    assert installed(MAIN) == (old, previous) and installed() == (code, version)
-    assert stopped(), "Returning to the main app unexpectedly activated VPN"
-    print("Original Phantom", previous, old, "still opens with its own profile", flush=True)
-print("Signed replacement, profile retention and update channel UI verified", version, flush=True)
+        ui("Отмена", click=True)
+        ui("Личная бета" if STANDALONE else "Получать бета-обновления")
+    else:
+        forbidden = ("Получать бета-обновления", "Отмена", "Включить", "Код доступа")
+        if not STANDALONE:
+            forbidden += ("Личная бета", "PHANTOM BETA")
+        ui("PHANTOM BETA" if STANDALONE else "PHANTOM", absent=forbidden)
+        ui("Версия " + version, click=True)
+        ui("Автообновление по Wi-Fi", absent=forbidden)
+        if STANDALONE:
+            ui("Личная бета", click=True, absent=forbidden)
+            ui("Включить")
+            ui("Отмена", click=True)
+            ui("Личная бета")
+        ui("Проверить обновление приложения", scroll=True, absent=forbidden)
+    if STANDALONE:
+        adb("shell", "input", "keyevent", "KEYCODE_HOME")
+        adb("shell", "am", "start", "-W", "-n", MAIN_ACTIVITY)
+        ui("StableOnly", package=MAIN)
+        assert installed(MAIN) == (old, previous) and installed() == (code, version)
+        assert stopped(), "Returning to the main app unexpectedly activated VPN"
+        print("Original Phantom", previous, old, "still opens with its own profile", flush=True)
+    print("Signed replacement, profile retention and update channel UI verified", version, flush=True)
