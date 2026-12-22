@@ -1,0 +1,43 @@
+name: Verify published ordinary .75 to .76 in-app OTA over genuine HTTPS
+'on':
+  push:
+    branches:
+    - qa/real-stable-076-from-075-20261222
+    paths:
+    - .github/workflows/genuine-stable-ota-076.yml
+permissions:
+  contents: read
+jobs:
+  public-ota:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 23
+    steps:
+    - name: Checkout the narrowly scoped public proof without persisted credentials
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        persist-credentials: false
+    - name: Verify exact published baseline for a new disposable GitHub-hosted AVD
+      env:
+        HOST_KIND: ${{ runner.environment }}
+      run: 'set -euo pipefail
+
+        test "$HOST_KIND" = "github-hosted"
+
+        test -c /dev/kvm
+
+        if ! test -r /dev/kvm || ! test -w /dev/kvm; then sudo setfacl -m "u:$(id -un):rw" /dev/kvm; fi
+
+        test -r /dev/kvm && test -w /dev/kvm
+
+        curl --retry 2 -fSL --proto "=https" --proto-redir "=https" https://github.com/georg1995105-hash/Phantom/releases/download/v0.3.75/phantom-universal-release.apk -o previous-075.apk
+
+        echo "140a2e80876c9ab462c76cad95ef528ab5c54ac44e5618a1fcf2d9d7670d277d  previous-075.apk" | sha256sum -c -'
+    - name: Use installed 0.3.75 updater, genuine public HTTPS, Android installer and retained profile
+      uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+      with:
+        api-level: '33'
+        arch: x86_64
+        target: google_apis
+        disable-animations: true
+        emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
+        script: python3 -I scripts/qa/genuine_stable_ota_076.py
