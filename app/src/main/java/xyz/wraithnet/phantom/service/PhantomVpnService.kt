@@ -64,6 +64,7 @@ class PhantomVpnService : VpnService() {
     private val commandIntentLock = Any()
     @Volatile private var pendingExplicitStartEpoch = 0L
     // Only the default UI process owns and writes phantom_preferences.
+    @Volatile private var requestStateKnown = false
     @Volatile private var requested = false
     @Volatile private var lastProfile = ""
     @Volatile private var connectedSince = 0L
@@ -155,7 +156,12 @@ class PhantomVpnService : VpnService() {
         VpnRuntimeBridge.publish(STATUS_DISCONNECTED)
         ioScope.launch {
             try {
-                runCatching { VpnSettingsBridge.persisted(this@PhantomVpnService, forResume = true) }.onSuccess {
+                readColdVpnIntent(
+                    read = { VpnSettingsBridge.persisted(this@PhantomVpnService, forResume = true) },
+                    current = { !destroyed && !revokedByAndroid && commandEpoch.get() == 0L },
+                    wait = { delay(it) },
+                ).onSuccess {
+                    requestStateKnown = true
                     synchronized(commandIntentLock) { if (commandEpoch.get() == 0L) requested = it.requested }
                     if (lastProfile.isBlank()) lastProfile = it.lastProfile
                 }.onFailure {
@@ -401,6 +407,7 @@ class PhantomVpnService : VpnService() {
         when (action) {
             ACTION_STOP -> {
                 val epoch = synchronized(commandIntentLock) {
+                    requestStateKnown = true
                     requested = false
                     pendingExplicitStartEpoch = 0L
                     commandEpoch.incrementAndGet()
@@ -470,6 +477,7 @@ class PhantomVpnService : VpnService() {
                 val testDelayMs = if (BuildConfig.DEBUG) (intent?.getLongExtra(EXTRA_TEST_XRAY_START_DELAY_MS, 0L) ?: 0L)
                     .coerceIn(0L, 60_000L) else 0L
                 val epoch = synchronized(commandIntentLock) {
+                    requestStateKnown = true
                     requested = true
                     commandEpoch.incrementAndGet().also { pendingExplicitStartEpoch = it }
                 }
@@ -1719,7 +1727,7 @@ class PhantomVpnService : VpnService() {
                 stopLocked(report = false)
                 if (liveService === this@PhantomVpnService) {
                     val deferred = updateStartDeferred && commandEpoch.get() == 1L
-                    persist(requested = if (revokedByAndroid || (!requested && !deferred)) false else null,
+                    persist(requested = requestedOnTeardown(revokedByAndroid, requested, deferred, requestStateKnown),
                         running = false, status = STATUS_DISCONNECTED, since = 0L)
                 }
             }
