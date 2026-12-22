@@ -25,6 +25,26 @@ a.initial(h.WIFI);a.install('signed/Phantom.apk',False);a.install('qa-uid.apk',F
 assert a.identity()['versionCode']=='102'
 v.adb('shell','appops','set',v.PKG,'ACTIVATE_VPN','allow')
 t.import_profile('VLESS-XHTTP-H3','StockH3')
+# The release's 'connected' status can precede its H3 peer being able to carry
+# an application transfer. Record that interval explicitly; do not measure an
+# existing-flow handover until a real initial 1 MiB BOTH ways actually passed.
+start=time.monotonic();attempts=small=0;last='not_started'
+while time.monotonic()-start<70:
+ attempts+=1
+ if h.short_probe():
+  small+=1
+  try:
+   v.verify_tun_transfer();last='verified';break
+  except (AssertionError,subprocess.TimeoutExpired):last='full_transfer_failed'
+ else:last='small_request_failed'
+ time.sleep(1)
+print('PH_STOCK_H3_COLD_DATAPATH',last,'attempts',attempts,'small_ok',small,'ms',round(1000*(time.monotonic()-start)),flush=True)
+if last!='verified':
+ raw=v.adb('logcat','-d','-t','1500')
+ for key in ('handshake','certificate','timeout','refused','reset','quic','unreachable'):
+  print('PH_H3_DIAG',key,sum(key in l.lower() for l in raw.splitlines()),flush=True)
+ raise AssertionError('Stock H3 never became ready for the long-flow measurement; not a handover result')
+
 for dest in (h.CELL,h.WIFI):
  src=h.WIFI if dest==h.CELL else h.CELL
  r=a.check('stock_H3',src,dest)
