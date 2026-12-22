@@ -1,10 +1,11 @@
-name: Phantom signed 0.3.76 Doze and VPN service lifetime QA
+name: Phantom 0.3.76 targeted local provider-failure regression proof (debug QA only)
 on: workflow_dispatch
 permissions:
   contents: read
+  actions: read
 jobs:
   compare:
-    if: github.repository == 'georg1995105-hash/Phantom' && github.actor == github.repository_owner && github.ref == 'refs/heads/qa/lifetime-idle-service-076-20261222'
+    if: github.repository == 'georg1995105-hash/Phantom' && github.actor == github.repository_owner && github.ref == 'refs/heads/qa/lifetime-076-transient-profile-20261222'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     env:
@@ -95,7 +96,58 @@ jobs:
           done
           exit 1
 
-      - name: Observe same profile after isolated VPN-service process loss in deep idle; verify explicit stop
+      - name: Checkout the exact shipping .76 source in a separate disposable directory
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 7df65131f00b121a306e5e4a5e28dc999207aa32
+          path: product
+          persist-credentials: false
+      - name: Use reviewed release-native input, unchanged and without release signing
+        id: xray_076
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: 7df65131f00b121a306e5e4a5e28dc999207aa32
+        working-directory: product
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          gh api --method GET "repos/$GITHUB_REPOSITORY/contents/scripts/release_xray_076.py?ref=a5ea2d13726d5db49d930dd820c40745f34be519" --jq .content | base64 -d > "$RUNNER_TEMP/qa-reviewed-xray.py"
+          /usr/bin/python3 -I "$RUNNER_TEMP/qa-reviewed-xray.py" select "$RUNNER_TEMP/qa-public-076-native.zip"
+          /usr/bin/python3 -I "$RUNNER_TEMP/qa-reviewed-xray.py" verify-aar app/libs/libv2ray.aar
+      - name: Restore only the existing native input cache (no saving)
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            app/libs/libbox-minimal.aar
+            app/build/generated/nativeAssets/native-provenance.json
+          key: libbox-minimal-linux-v1-${{ hashFiles('product/scripts/build_libbox_minimal.sh', 'product/scripts/isolate_libbox_aar.py', 'product/scripts/patch_sing_android_386.py') }}
+      - name: Build a debug-only .76 with exactly one opt-in provider fault on a disposable emulator
+        run: |
+          set -euo pipefail
+          python3 qa/steady076/fault_once.py
+          test "$(git -C product diff --name-only)" = app/src/main/java/xyz/wraithnet/phantom/service/VpnSettingsProvider.kt
+          if test -f app/libs/libbox-minimal.aar && test -f app/build/generated/nativeAssets/native-provenance.json; then
+            mkdir -p product/app/build/generated/nativeAssets
+            cp app/libs/libbox-minimal.aar product/app/libs/
+            cp app/build/generated/nativeAssets/native-provenance.json product/app/build/generated/nativeAssets/
+          fi
+          cd product
+          mkdir -p app/src/main/assets
+          unzip -p ../new.apk assets/geoip.dat > app/src/main/assets/geoip.dat
+          unzip -p ../new.apk assets/geosite.dat > app/src/main/assets/geosite.dat
+          echo "304ac8a1cbcc8166e4f5a4f32955e4d0fb77a1bd713583e371b30ee27f3659d8  app/src/main/assets/geoip.dat" | sha256sum -c -
+          echo "269f7740e328b592376ea99f2adb12f83d5bc17b024e584c8a7b3706ba5c789d  app/src/main/assets/geosite.dat" | sha256sum -c -
+          bash scripts/build_libbox_minimal.sh
+          bash gradlew --no-daemon --max-workers=2 :app:assembleDebug
+          mapfile -t apks < <(find app/build/outputs/apk -type f -name '*.apk')
+          test "${#apks[@]}" -eq 1
+          cp "${apks[0]}" ../ipc-debug.apk
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging ../ipc-debug.apk > "$RUNNER_TEMP/ipc-qa-package.txt"
+          grep -Fq "package: name='xyz.wraithnet.phantom' versionCode='103' versionName='0.3.76'" "$RUNNER_TEMP/ipc-qa-package.txt"
+          grep -Fq application-debuggable "$RUNNER_TEMP/ipc-qa-package.txt"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs ../ipc-debug.apk > "$RUNNER_TEMP/ipc-qa-signer.txt"
+          if grep -Fq '86bc0b32349dec451d94ed402a1addc1ad3ec6084439' "$RUNNER_TEMP/ipc-qa-signer.txt"; then exit 1; fi
+      - name: Test one failed local settings read on the exact shipping source plus a single QA-only injection
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: "37.0"

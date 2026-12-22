@@ -90,7 +90,7 @@ def background():
 for pkg in (v.PKG,base):
  assert sh('pm','list','packages',pkg)!='package:'+pkg,'fresh QA-only emulator required'
 a.initial(h.WIFI);assert not h.short_probe()
-a.install(str(root/'new.apk'),False);a.install('qa-uid.apk',False);assert a.identity()['versionCode']=='103'
+a.install(str(root/'ipc-debug.apk'),False);a.install('qa-uid.apk',False);assert a.identity()['versionCode']=='103'
 off()
 # Ordinary Android VPN consent, only for this fresh AVD using the signed APK.
 # Inherited fixtures import the single disposable loopback-backed test profile.
@@ -99,43 +99,33 @@ uri=h.fixture_uri(json.loads(Path('app/src/androidTest/assets/peers.json').read_
 v.adb('shell',shlex.join(['am','start','-W','-n',v.ACTIVITY,'-a','android.intent.action.VIEW','-d',uri+'#PersonalUpgrade']))
 dashboard(True);first=v.active();transferred('before');orig=vpn_pid();assert orig and first[1]
 sh('input','keyevent','KEYCODE_HOME');time.sleep(1);background()
-try:
- idle();assert sh('dumpsys','deviceidle','get','deep')=='IDLE' and vpn_pid()==orig
- # Only the already-available test UID 0 on this disposable userdebug emulator;
- # no adb root, no SELinux change, no grant, no force-stop or package restart.
- procname=sh('su','0','cat','/proc/'+orig+'/cmdline').strip(chr(0))
- assert procname==v.PKG+':vpn' and re.fullmatch('[1-9][0-9]*',orig)
- sh('su','0','kill','-KILL',orig);t0=time.monotonic()
- for _ in range(25):
-  if vpn_pid()!=orig:break
-  time.sleep(.2)
- assert vpn_pid()!=orig,'ENV: target process did not exit'
- time.sleep(8);assert sh('dumpsys','deviceidle','get','deep')=='IDLE','ENV: not idle during observed interval'
- print('PH_LIFE_LOSS confirmed_synthetic_process_death=true deep_idle=true no_force_stop=true',flush=True)
-finally:wake()
-background()
-# Read-only observation until a new service process and data path appear, no start or launch.
-end=time.monotonic()+90;last=(False,'unknown','unknown');recovered=False
+assert sh('run-as',v.PKG,'id','-u').isdigit(),'Test-only debuggable process required'
+sh('run-as',v.PKG,'touch','files/qa_once_076_resume')
+def seen():
+ c=sp.run(['adb','shell','run-as',v.PKG,'ls','files/qa_seen_076_resume'],stdout=sp.DEVNULL,stderr=sp.DEVNULL,timeout=8)
+ return c.returncode==0
+assert not seen()
+# Only the disposable existing userdebug emulator. No appops, shell grant, force-stop, permission change or signing key.
+assert re.fullmatch('[1-9][0-9]*',orig) and sh('su','0','cat','/proc/'+orig+'/cmdline').strip(chr(0))==v.PKG+':vpn'
+sh('su','0','kill','-KILL',orig)
+end=time.monotonic()+80;lost=False;last=('',False,'','');since_missing=None
 while time.monotonic()<end:
- pid=vpn_pid();st,tun=v.snapshot();last=(tun,st.get('vpn_status'),st.get('vpn_requested'))
- if pid and pid!=orig and tun and st.get('vpn_status')=='connected' and st.get('vpn_last_profile_ref')==first[1]:
-  recovered=True;break
- time.sleep(1)
-if not recovered:
- print('PH_LIFE_NOT_RECOVERED_90S',last,'new_process',bool(vpn_pid() and vpn_pid()!=orig),flush=True)
- raise AssertionError('NOT_CONFIRMED: service, profile or connected state did not recover within 90s; inspect lifecycle evidence before any repeat')
-background();_,ref=v.active();assert ref==first[1];transferred('after');background()
-print('PH_LIFE_RESUMED new_pid=true same_profile=true no_UI_restart=true recovery_and_probe_s',round(time.monotonic()-t0,1),flush=True)
-v.adb('shell','am','start','-W','-n',v.ACTIVITY);dashboard(False);sh('input','keyevent','KEYCODE_HOME')
-def stopped():
- st,tun=v.snapshot();return not tun and st.get('vpn_status')=='disconnected' and st.get('vpn_requested')=='false' and st.get('vpn_running')=='false'
+ pid=vpn_pid();lost=lost or pid!=orig
+ st,tun=v.snapshot();last=(st.get('vpn_status'),tun,st.get('vpn_requested'),st.get('vpn_running'))
+ if seen() and last==('disconnected',False,'false','false') and st.get('vpn_last_profile_ref')==first[1]:
+  if since_missing is None:since_missing=time.monotonic()
+  if time.monotonic()-since_missing>=5:break
+ else:since_missing=None
+ time.sleep(.5)
+assert lost and seen(),'ENV: one-time provider fault was not reached during cold reconstruction'
+assert since_missing is not None and time.monotonic()-since_missing>=5,'NOT_REPRODUCED: request was not durably erased '+str(last)
+background();print('PH_IPC_BASELINE confirmed=.76-source synthetic_faults=1 profile_intact=true previously_requested=true persisted_request_now=false without_STOP_or_revoke=true no_UI_restart=true',flush=True)
+# Demonstrate this is NOT a permanent storage outage: real UI can read the original profile and connect again.
+v.adb('shell','am','start','-W','-n',v.ACTIVITY);dashboard(True);second=v.active()
+assert second[1]==first[1];transferred('reconnected_manually');dashboard(False)
 end=time.monotonic()+20
-while not stopped():
- assert time.monotonic()<end,'Explicit stop was not committed';time.sleep(.5)
-try:
- idle();time.sleep(5);assert sh('dumpsys','deviceidle','get','deep')=='IDLE'
-finally:wake()
-for _ in range(6):
- assert stopped(),'VPN resumed after explicit STOP';time.sleep(1)
-off();background()
-print('PH_LIFE_PASS explicitly_stopped_remained_off=true synthetic_A17_no_physical_handset_or_overnight_soak',flush=True)
+while True:
+ st,tun=v.snapshot()
+ if not tun and st.get('vpn_requested')=='false' and st.get('vpn_running')=='false':break
+ assert time.monotonic()<end,'Explicit stop did not persist';time.sleep(.4)
+print('PH_IPC_BASELINE_PASS provider_healthy_after_fault=true same_profile_manual_reconnect=true explicit_stop=true controlled_debug_binary_not_release_APK',flush=True)
