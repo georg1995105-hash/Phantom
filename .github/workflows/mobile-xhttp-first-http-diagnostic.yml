@@ -1,4 +1,4 @@
-name: First HTTP after physical route change - two emulator cases (QA only)
+name: First HTTP while two networks coexist (QA only)
 on:
   push:
     branches: [qa/phantom-076-first-http-20261222]
@@ -106,14 +106,12 @@ jobs:
         run: |
           set -euo pipefail
           python3 tools/mobile-xhttp/acceptance/build_two_lab.py package
-          python3 tools/mobile-xhttp/acceptance/cross_build.py
       - name: Prepare ordinary application fixture and free disposable compilation caches
         run: |
           set -euo pipefail
           python3 tools/mobile-xhttp/universal/prepare_fixture.py
           python3 tools/mobile-xhttp/acceptance/prepare_local_reality.py
           cp tools/mobile-xhttp/acceptance/{signed_overlap,tv_system}.py fixture/scripts/
-          bash tools/mobile-xhttp/acceptance/tv-system/build.sh
           cp tools/mobile-xhttp/universal/transport.py fixture/scripts/universal_transport.py
           python3 -m py_compile fixture/scripts/app_ab_probe.py
           go clean -cache -modcache
@@ -140,7 +138,7 @@ jobs:
           python3 -m py_compile scripts/qa_voice_handover.py scripts/ci_protocol_peers.py
           test -c /dev/kvm; sudo chmod 666 /dev/kvm
       - name: Re-sign both inputs using a single temporary isolated test certificate
-        run: python3 tools/mobile-xhttp/acceptance/lab_three.py
+        run: bash tools/mobile-xhttp/lab_resign.sh
       - name: Build ephemeral ordinary application UID fixture (no production keys)
         working-directory: fixture
         run: |
@@ -157,37 +155,55 @@ jobs:
           PY
           bash scripts/qa_android_uid/build.sh
           cat >"$RUNNER_TEMP/phantom_first_http_diagnostic.py" <<'PY'
-          import os,re,sys,subprocess
+          import os,sys,subprocess,time
           from pathlib import Path
+          import re
+          def safe_result(raw,code,labels):
+           details=[];good=(code==0)
+           files={'lab_overlap.py','signed_overlap.py','app_ab_probe.py','ci_network_handover.py','private_upgrade.py','qa_android_uid_handover.py','universal_transport.py','subprocess.py'}
+           kinds={'AssertionError','KeyError','NameError','FileNotFoundError','SyntaxError','PermissionError','TimeoutExpired','CalledProcessError','RuntimeError','OSError','ValueError','IndexError','ImportError','ModuleNotFoundError'}
+           for line in raw.splitlines():
+            sm=re.match(r'^\s*File "([^"]+)", line ([0-9]+)(?:, in [^\s]+)?\s*$',line)
+            if sm:
+             f=sm[1].replace('\\','/').rsplit('/',1)[-1]
+             if f in files:details.append('PH_DRIVER_SITE '+f+':'+sm[2])
+            ex=re.match(r'^(?:[\w]+\.)*([A-Za-z]+)(?::.*)?$',line)
+            if ex and ex[1] in kinds:details.append('PH_DRIVER_EXCEPTION '+ex[1])
+            if line.startswith('AssertionError:'):
+             reasons={'OVERLAP_PRECONDITION: old Network disappeared':'OLD_NETWORK_GONE','OVERLAP_PRECONDITION: did not retain both networks':'DID_NOT_RETAIN_OVERLAP','Known overlap retained but original ordinary socket did not keep receiving':'STREAM_OR_FRESH_HTTP_GATE','Require fresh disposable AVD':'NONEMPTY_FIXTURE','fresh disposable AVD only':'NONEMPTY_FIXTURE','Must be the same ephemeral lab signer':'SIGNER_MISMATCH','A physical route did not emerge':'MISSING_INITIAL_ROUTE','Physical route did not converge':'ROUTE_NOT_CONVERGED'}
+             for prefix,kind in reasons.items():
+              if line.startswith('AssertionError: '+prefix):details.append('PH_DRIVER_REASON '+kind);break
+           for line in raw.splitlines():
+            ov=re.fullmatch(r'PH_OVERLAP (old_overlap|new_overlap) old_net [0-9]+ dropped_old_packets ([0-9]+) new_default (True|False) old_presence_samples ([0-9]+) old_lost (True|False)',line)
+            if ov:details.append('PH_OVERLAP_FLAGS '+' '.join(ov.groups()))
+           for label in labels:
+            rows=[x for x in raw.splitlines() if x.startswith('PH_AB_FRESH '+label+' ')]
+            if len(rows)!=1:details.append('PH_FIRST_HTTP '+label+' no_unique_observation '+str(len(rows)));good=False;continue
+            m=re.fullmatch(r'PH_AB_FRESH '+re.escape(label)+r' http=(ok|failed_(?:eof_before_status|malformed_status|status_[0-9]{3}|(?:connect|write|read)_(?:SocketTimeoutException|SocketException|InterruptedIOException|ConnectException|EOFException|IOException|UnknownHostException|NoRouteToHostException)):start_after_gate_ms=-?[0-9]+:duration_ms=[0-9]+) udp=(?:ok:[0-9]+|[^ ]+)',rows[0])
+            if not m:details.append('PH_FIRST_HTTP '+label+' unclassified_failure');good=False
+            else:details.append('PH_FIRST_HTTP '+label+' '+m[1]);good=good and m[1]=='ok'
+            rows=[x for x in raw.splitlines() if x.startswith('PH_AB_UDP '+label+' ')]
+            if len(rows)==1:
+             nums=re.search(r'ack=(\d+) post=(\d+) gap_ms=(\d+) first_after_gate_ms=(-?\d+)',rows[0])
+             if nums:details.append('PH_FIRST_UDP '+label+' '+' '.join(nums.groups()))
+           return good,details
+
           assert os.environ.get('RUNNER_ENVIRONMENT')=='github-hosted'
           assert subprocess.check_output(['adb','shell','getprop','ro.kernel.qemu'],text=True).strip()=='1'
           assert subprocess.check_output(['adb','shell','getprop','ro.build.version.sdk'],text=True).strip()=='37'
           acc=Path('../tools/mobile-xhttp/acceptance')
-          def run_case(name,args,source,labels):
-           p=subprocess.run(args,input=source,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=1400)
-           success=(p.returncode==0)
-           print('PH_DIAG_CASE',name,'driver_exit',p.returncode,flush=True)
-           for label in labels:
-            rows=[x for x in p.stdout.splitlines() if x.startswith('PH_AB_FRESH '+label+' ')]
-            if len(rows)!=1:
-             print('PH_FIRST_HTTP',label,'no_unique_observation',len(rows),flush=True);success=False;continue
-            # Only allowlisted classes or numeric status/times: never publish response text or an endpoint.
-            m=re.fullmatch(r'PH_AB_FRESH '+re.escape(label)+r' http=(ok|failed_(?:eof_before_status|malformed_status|status_[0-9]{3}|(?:connect|write|read)_(?:SocketTimeoutException|SocketException|InterruptedIOException|ConnectException|EOFException|IOException|UnknownHostException|NoRouteToHostException)):start_after_gate_ms=-?[0-9]+:duration_ms=[0-9]+) udp=(?:ok:[0-9]+|[^ ]+)',rows[0])
-            if not m:print('PH_FIRST_HTTP',label,'unclassified_failure',flush=True);success=False
-            else:
-             print('PH_FIRST_HTTP',label,m[1],flush=True);success=success and m[1]=='ok'
-            rows=[x for x in p.stdout.splitlines() if x.startswith('PH_AB_UDP '+label+' ')]
-            if len(rows)==1:
-             nums=re.search(r'ack=(\d+) post=(\d+) gap_ms=(\d+) first_after_gate_ms=(-?\d+)',rows[0])
-             if nums:print('PH_FIRST_UDP',label,*nums.groups(),flush=True)
-           return success
-          overlap=run_case('coexisting_underlays',[sys.executable,'-u',str(acc/'lab_overlap.py')],None,('old_overlap','new_overlap'))
-          # Keep the acceptance source unchanged. Select only the requested direction in this disposable process.
-          s=(acc/'remaining.py').read_text();old="for d in ('cell-wifi','wifi-cell'):"
-          assert s.count(old)==1
-          reality=run_case('authenticated_cell_to_wifi',[sys.executable,'-u','-','reality'],s.replace(old,"for d in ('cell-wifi',):"),('old102','new103'))
-          print('PH_FIRST_HTTP_DIAG_END strict_204',overlap,reality,'emulator_only no_PUBLISH',flush=True)
-          sys.exit(0 if overlap and reality else 1)
+          now=time.monotonic()
+          try:
+           child=subprocess.run([sys.executable,'-u',str(acc/'lab_overlap.py')],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=1400)
+           code=child.returncode;raw=child.stdout
+          except subprocess.TimeoutExpired as e:
+           code=124;raw=e.stdout or b'';raw=raw.decode('utf-8','replace') if isinstance(raw,bytes) else raw
+          print('PH_DIAG_CASE coexisting_underlays driver_exit',code,flush=True)
+          print('PH_OVERLAP_ELAPSED_MS',int((time.monotonic()-now)*1000),flush=True)
+          ok,details=safe_result(raw,code,('old_overlap','new_overlap'))
+          for detail in details:print(detail,flush=True)
+          print('PH_OVERLAP_ONLY_END strict_204',ok,'emulator_only no_PUBLISH',flush=True)
+          sys.exit(0 if ok else 1)
           PY
       - name: Pin Android command-line tools for valid API37 AVD metadata
         working-directory: fixture
@@ -240,7 +256,7 @@ jobs:
         run: |
           test -s app/src/androidTest/assets/peers.json
           python3 -c 'import json; d=json.load(open("app/src/androidTest/assets/peers.json")); assert "VLESS-XHTTP" in d'
-      - name: First HTTP on overlap and authenticated cell-to-WiFi (same-install comparison)
+      - name: First HTTP on overlap only (same-install comparison)
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: "37.0"
