@@ -5,6 +5,7 @@ name: Verify published ordinary .75 to .76 in-app OTA over genuine HTTPS
     - qa/real-stable-076-from-075-20261222
     paths:
     - .github/workflows/genuine-stable-ota-076.yml
+    - scripts/qa/genuine_stable_ota_076.py
 permissions:
   contents: read
 jobs:

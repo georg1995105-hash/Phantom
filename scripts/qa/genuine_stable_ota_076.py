@@ -83,7 +83,7 @@ def main():
   time.sleep(.6)
  else:raise RuntimeError("Synthetic profile not visible before update")
  sh("am","force-stop",P);launch();time.sleep(2);assert profile(),"Profile did not persist before update"
- target("Вкладка Настройки");target("Тема оформления",move=True);target("Светлая",move=True);target("Светлая",click=False)
+ target("Вкладка Настройки");target("Тема оформления",move=True);target("Светлая",move=True);sh("input","keyevent","KEYCODE_BACK");target("Светлая",click=False)
  target("О приложении",move=True);target("Проверить обновление приложения","Проверить обновления",move=True)
  target("Версия 0.3.76","Доступна версия 0.3.76",timeout=75,click=False);target("Обновить")
  end=time.monotonic()+360
