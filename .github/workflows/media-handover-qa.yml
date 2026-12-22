@@ -13,7 +13,12 @@ jobs:
     if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/qa/voice-network-switch-20261222' && github.repository == 'georg1995105-hash/Phantom'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        transport: [VLESS-XHTTP, hysteria2, VLESS-XHTTP-H3]
     env:
+      PHANTOM_QA_TRANSPORT: ${{ matrix.transport }}
       STANDALONE_BETA: 'false'
       PROOF_AVD_NAME: phantom-voice-api37
       PROOF_API_LEVEL: '37.0'

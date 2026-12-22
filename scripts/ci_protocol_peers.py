@@ -203,7 +203,7 @@ def prepare(directory, xray, singbox):
     # Synthetic voice sink: closed except for one documentation-only origin, one port and one loopback peer.
     xray_server["outbounds"].append({"tag":"voice-echo","protocol":"freedom","settings":{
         "redirect":"127.0.0.1:34306","finalRules":[{"action":"allow","ip":["127.0.0.1/32"],"port":"34306","network":"udp"},{"action":"block"}]}})
-    xray_server["routing"]["rules"].insert(0,{"type":"field","inboundTag":["provider-xhttp"],"network":"udp","ip":["198.18.0.1"],"port":"34306","outboundTag":"voice-echo"})
+    xray_server["routing"]["rules"].insert(0,{"type":"field","inboundTag":["provider-xhttp","provider-hy2","provider-xhttp-h3"],"network":"udp","ip":["198.18.0.1"],"port":"34306","outboundTag":"voice-echo"})
     for file, config in (("x.json", xray_server),
                          ("s.json", {"inbounds": s_in, "outbounds": [{"type": "direct"}],
                                      "route": {"rules": [
