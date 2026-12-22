@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        transport: [hysteria2]
+        transport: [VLESS-XHTTP]
     env:
       PHANTOM_QA_TRANSPORT: ${{ matrix.transport }}
       STANDALONE_BETA: 'false'
@@ -92,7 +92,7 @@ jobs:
           done
           exit 1
 
-      - name: True bidirectional media UDP on the same socket across both Android physical network changes
+      - name: XHTTP ordinary Android app: switch actual underlying network; old and new HTTP and UDP on each route
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: "37.0"
