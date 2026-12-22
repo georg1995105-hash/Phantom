@@ -29,8 +29,13 @@ jobs:
           url='https://github.com/georg1995105-hash/Phantom/releases/download/v0.3.75/phantom-universal-release.apk'
           curl --http1.1 --proto '=https' --proto-redir '=https' --retry 4 -fsSL "$url" -o signed/Phantom.apk
           echo "140a2e80876c9ab462c76cad95ef528ab5c54ac44e5618a1fcf2d9d7670d277d  signed/Phantom.apk" | sha256sum -c -
-          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
-          "$tools/apksigner" verify --print-certs signed/Phantom.apk | grep -Fx 'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;35.0.0"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          echo "Pinned Android build tools: 35.0.0"
+          "$tools/apksigner" version
+          "$tools/apksigner" verify --print-certs signed/Phantom.apk > /tmp/qa-certs
+          grep -E '^Signer #[0-9]+ certificate SHA-256 digest:' /tmp/qa-certs
+          grep -Fx 'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca' /tmp/qa-certs
           "$tools/aapt" dump badging signed/Phantom.apk > /tmp/qa-badging
           grep -F "package: name='xyz.wraithnet.phantom' versionCode='102' versionName='0.3.75'" /tmp/qa-badging
           compiler=$(find "$ANDROID_HOME/ndk" -name 'x86_64-linux-android29-clang' | sort -V | tail -1)
