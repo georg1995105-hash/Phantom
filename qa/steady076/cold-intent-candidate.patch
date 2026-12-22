@@ -1,0 +1,132 @@
+--- a/app/src/main/java/xyz/wraithnet/phantom/service/PhantomVpnService.kt
++++ b/app/src/main/java/xyz/wraithnet/phantom/service/PhantomVpnService.kt
+@@ -64,6 +64,7 @@
+     private val commandIntentLock = Any()
+     @Volatile private var pendingExplicitStartEpoch = 0L
+     // Only the default UI process owns and writes phantom_preferences.
++    @Volatile private var requestStateKnown = false
+     @Volatile private var requested = false
+     @Volatile private var lastProfile = ""
+     @Volatile private var connectedSince = 0L
+@@ -155,7 +156,12 @@
+         VpnRuntimeBridge.publish(STATUS_DISCONNECTED)
+         ioScope.launch {
+             try {
+-                runCatching { VpnSettingsBridge.persisted(this@PhantomVpnService, forResume = true) }.onSuccess {
++                readColdVpnIntent(
++                    read = { VpnSettingsBridge.persisted(this@PhantomVpnService, forResume = true) },
++                    current = { !destroyed && !revokedByAndroid && commandEpoch.get() == 0L },
++                    wait = { delay(it) },
++                ).onSuccess {
++                    requestStateKnown = true
+                     synchronized(commandIntentLock) { if (commandEpoch.get() == 0L) requested = it.requested }
+                     if (lastProfile.isBlank()) lastProfile = it.lastProfile
+                 }.onFailure {
+@@ -401,6 +407,7 @@
+         when (action) {
+             ACTION_STOP -> {
+                 val epoch = synchronized(commandIntentLock) {
++                    requestStateKnown = true
+                     requested = false
+                     pendingExplicitStartEpoch = 0L
+                     commandEpoch.incrementAndGet()
+@@ -470,6 +477,7 @@
+                 val testDelayMs = if (BuildConfig.DEBUG) (intent?.getLongExtra(EXTRA_TEST_XRAY_START_DELAY_MS, 0L) ?: 0L)
+                     .coerceIn(0L, 60_000L) else 0L
+                 val epoch = synchronized(commandIntentLock) {
++                    requestStateKnown = true
+                     requested = true
+                     commandEpoch.incrementAndGet().also { pendingExplicitStartEpoch = it }
+                 }
+@@ -1719,7 +1727,7 @@
+                 stopLocked(report = false)
+                 if (liveService === this@PhantomVpnService) {
+                     val deferred = updateStartDeferred && commandEpoch.get() == 1L
+-                    persist(requested = if (revokedByAndroid || (!requested && !deferred)) false else null,
++                    persist(requested = requestedOnTeardown(revokedByAndroid, requested, deferred, requestStateKnown),
+                         running = false, status = STATUS_DISCONNECTED, since = 0L)
+                 }
+             }
+--- /dev/null
++++ b/app/src/main/java/xyz/wraithnet/phantom/service/ColdVpnIntent.kt
+@@ -0,0 +1,28 @@
++package xyz.wraithnet.phantom.service
++
++/** A transient failure reading a saved request is not an explicit user stop. */
++internal suspend fun <T> readColdVpnIntent(
++    read: () -> T, current: () -> Boolean, wait: suspend (Long) -> Unit,
++): Result<T> {
++    fun attempt(): Result<T> = try {
++        Result.success(read())
++    } catch (e: java.util.concurrent.CancellationException) {
++        throw e
++    } catch (e: Exception) {
++        Result.failure(e)
++    }
++    var loaded = attempt()
++    for (pause in longArrayOf(200L, 600L)) {
++        if (loaded.isSuccess || loaded.exceptionOrNull() is SecurityException || !current()) break
++        wait(pause)
++        if (!current()) break
++        loaded = attempt()
++    }
++    return loaded
++}
++
++/** null preserves the owner's earlier on/off choice in the provider. */
++internal fun requestedOnTeardown(
++    revoked: Boolean, requested: Boolean, deferred: Boolean,
++    known: Boolean,
++): Boolean? = if (revoked || (!requested && !deferred && known)) false else null
+--- /dev/null
++++ b/app/src/test/java/xyz/wraithnet/phantom/service/ColdVpnIntentTest.kt
+@@ -0,0 +1,49 @@
++package xyz.wraithnet.phantom.service
++
++import kotlinx.coroutines.runBlocking
++import org.junit.Assert.*
++import org.junit.Test
++
++class ColdVpnIntentTest {
++    @Test fun oneUnavailableReadRecoversWithoutErasingTheOwnerChoice() = runBlocking {
++        var calls = 0
++        val pauses = mutableListOf<Long>()
++        val r = readColdVpnIntent({ if (++calls == 1) error("temporary IPC") else "same-profile" },
++            { true }, { pauses += it })
++        assertEquals("same-profile", r.getOrThrow()); assertEquals(listOf(200L), pauses)
++        assertEquals(2, calls)
++    }
++
++    @Test fun stoppedOrRevokedDuringWaitCannotBeRevived() = runBlocking {
++        for (event in listOf("stop", "revoke")) {
++            var stop = false; var revoke = false; var calls = 0
++            val r = readColdVpnIntent<String>({ calls++; error("temporary IPC") },
++                { !stop && !revoke }, { if (event == "stop") stop = true else revoke = true })
++            assertTrue(r.isFailure); assertEquals(1, calls)
++            assertEquals(false, requestedOnTeardown(revoke,false,false,known = stop))
++        }
++    }
++
++    @Test fun persistentFailureIsBoundedAndNotUserStop() = runBlocking {
++        var calls = 0; val waits = mutableListOf<Long>()
++        val r = readColdVpnIntent<String>({ calls++; error("provider unavailable") }, { true }, { waits += it })
++        assertTrue(r.isFailure); assertEquals(3, calls); assertEquals(listOf(200L,600L), waits)
++        assertNull(requestedOnTeardown(false,false,false,false))
++        assertEquals(false, requestedOnTeardown(false,false,false,true))
++        assertNull(requestedOnTeardown(false,false,true,true))
++        assertNull(requestedOnTeardown(false,true,false,true))
++    }
++
++    @Test fun authorizationFailureNeverRetries() = runBlocking {
++        var calls = 0
++        val r = readColdVpnIntent<String>({ calls++; throw SecurityException("not authorized") },
++            { true }, { error("unexpected sleep") })
++        assertTrue(r.exceptionOrNull() is SecurityException); assertEquals(1, calls)
++    }
++
++    @Test fun successfulFirstLookupNeverWaitsOrRetries() = runBlocking {
++        var calls = 0
++        val r = readColdVpnIntent({ calls++; false }, { true }, { error("unexpected sleep") })
++        assertFalse(r.getOrThrow()); assertEquals(1, calls)
++    }
++}

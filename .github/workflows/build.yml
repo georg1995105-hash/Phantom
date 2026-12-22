@@ -1,11 +1,11 @@
-name: Phantom 0.3.76 targeted local provider-failure regression proof (debug QA only)
+name: Phantom 0.3.76 cold intent candidate on same installation (QA only)
 on: workflow_dispatch
 permissions:
   contents: read
   actions: read
 jobs:
   compare:
-    if: github.repository == 'georg1995105-hash/Phantom' && github.actor == github.repository_owner && github.ref == 'refs/heads/qa/lifetime-076-transient-profile-20261222'
+    if: github.repository == 'georg1995105-hash/Phantom' && github.actor == github.repository_owner && github.ref == 'refs/heads/qa/lifetime-076-cold-intent-candidate-20261222'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     env:
@@ -147,7 +147,35 @@ jobs:
           grep -Fq application-debuggable "$RUNNER_TEMP/ipc-qa-package.txt"
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs ../ipc-debug.apk > "$RUNNER_TEMP/ipc-qa-signer.txt"
           if grep -Fq '86bc0b32349dec451d94ed402a1addc1ad3ec6084439' "$RUNNER_TEMP/ipc-qa-signer.txt"; then exit 1; fi
-      - name: Test one failed local settings read on the exact shipping source plus a single QA-only injection
+      - name: Apply only the reviewed cold-intent patch, build the same debug app and run its five targeted state tests
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git -C product rev-parse HEAD)" = 7df65131f00b121a306e5e4a5e28dc999207aa32
+          test "$(git -C product diff --name-only)" = app/src/main/java/xyz/wraithnet/phantom/service/VpnSettingsProvider.kt
+          git -C product restore --worktree -- app/src/main/java/xyz/wraithnet/phantom/service/VpnSettingsProvider.kt
+          git -C product apply --check ../qa/steady076/cold-intent-candidate.patch
+          git -C product apply ../qa/steady076/cold-intent-candidate.patch
+          # Marker hooks are isolated to the CI-only clone. Never part of the production patch.
+          python3 qa/steady076/candidate_qa_fault.py
+          git -C product diff --check
+          cd product
+          bash gradlew --no-daemon --max-workers=2 :app:assembleDebug :app:testDebugUnitTest --tests xyz.wraithnet.phantom.service.ColdVpnIntentTest
+          python3 - <<'PYTEST'
+          from pathlib import Path
+          from xml.etree import ElementTree as E
+          xl=list(Path('app/build/test-results/testDebugUnitTest').glob('*ColdVpnIntentTest*.xml'))
+          assert len(xl)==1
+          e=E.parse(xl[0]).getroot()
+          assert e.get('tests')=='5' and e.get('errors')=='0' and e.get('failures')=='0' and e.get('skipped','0')=='0'
+          print('PH_IPC_STATE_UNIT five_of_five true')
+          PYTEST
+          mapfile -t apks < <(find app/build/outputs/apk -type f -name '*.apk')
+          test "${#apks[@]}" -eq 1
+          cp "${apks[0]}" ../ipc-candidate.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs ../ipc-candidate.apk > "$RUNNER_TEMP/ipc-cand-signer.txt"
+          diff <(grep -F 'Signer #1 certificate SHA-256 digest:' "$RUNNER_TEMP/ipc-qa-signer.txt") <(grep -F 'Signer #1 certificate SHA-256 digest:' "$RUNNER_TEMP/ipc-cand-signer.txt")
+      - name: Compare one-time failures on same installation, including explicit STOP and synthetic revoke precedence
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: "37.0"

@@ -129,3 +129,46 @@ while True:
  if not tun and st.get('vpn_requested')=='false' and st.get('vpn_running')=='false':break
  assert time.monotonic()<end,'Explicit stop did not persist';time.sleep(.4)
 print('PH_IPC_BASELINE_PASS provider_healthy_after_fault=true same_profile_manual_reconnect=true explicit_stop=true controlled_debug_binary_not_release_APK',flush=True)
+
+# The previous baseline on THIS installation lost vpn_requested above. It was explicitly stopped after manual recovery.
+def identity():
+ ids=sh('pm','list','packages','-U',v.PKG);idline=next((x for x in ids.splitlines() if x.startswith('package:'+v.PKG+' uid:')),None)
+ ts=re.search(r'(?m)^\s*firstInstallTime=(.+)$',sh('dumpsys','package',v.PKG))
+ assert idline and ts,'missing UID/firstInstallTime'
+ return idline,ts[1].strip()
+ident=identity()
+v.adb('install','-r',str(root/'ipc-candidate.apk'))
+assert ident==identity() and v.snapshot()[0].get('vpn_last_profile_ref')==first[1]
+def connect_from_ui():
+ v.adb('shell','am','start','-W','-n',v.ACTIVITY);dashboard(True)
+ state=v.active();assert state[1]==first[1];sh('input','keyevent','KEYCODE_HOME');time.sleep(1);background();return state
+def exists(name):
+ return sp.run(['adb','shell','run-as',v.PKG,'ls','files/qa_'+name],stdout=sp.DEVNULL,stderr=sp.DEVNULL,timeout=8).returncode==0
+def one(mode,expect_online):
+ old=vpn_pid();assert old and sh('su','0','cat','/proc/'+old+'/cmdline').strip(chr(0))==v.PKG+':vpn'
+ assert not exists('seen_076_'+mode)
+ sh('run-as',v.PKG,'touch','files/qa_arm_076_'+mode)
+ sh('su','0','kill','-KILL',old)
+ end=time.monotonic()+80;consistent_since=None;lost=False;last=('',False,'','');matched=False
+ while time.monotonic()<end:
+  n=vpn_pid();lost=lost or n!=old;st,tun=v.snapshot()
+  last=(st.get('vpn_status'),tun,st.get('vpn_requested'),st.get('vpn_running'))
+  if expect_online:
+   match=bool(n and n!=old and last==('connected',True,'true','true'))
+  else:
+   match=exists('handled_076_'+mode) and last==('disconnected',False,'false','false')
+  if lost and exists('seen_076_'+mode) and st.get('vpn_last_profile_ref')==first[1] and match:
+   if consistent_since is None:consistent_since=time.monotonic()
+   if time.monotonic()-consistent_since>=(1 if expect_online else 6):matched=True;break
+  else:consistent_since=None
+  time.sleep(.45)
+ assert matched,'Target outcome not observed mode='+mode+' observed='+str(last)
+ background()
+ if expect_online:
+  _,ref=v.active();assert ref==first[1];transferred('candidate_autorecovered');background()
+ else:off()
+ print('PH_IPC_CANDIDATE_EVENT',mode,'real_provider_fault=1 same_profile=true no_UI_restart=true expected_online='+str(expect_online).lower(),flush=True)
+connect_from_ui();one('auto',True)
+one('stop',False)
+connect_from_ui();one('revoke',False)
+print('PH_IPC_CANDIDATE_PASS same_install=true same_UID=true no_clear_data=true synthetic_revoke_callback_no_OS_permission_changes=true',flush=True)
