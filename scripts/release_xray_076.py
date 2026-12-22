@@ -11,6 +11,7 @@ import sys
 import zipfile
 
 SOURCE = "7df65131f00b121a306e5e4a5e28dc999207aa32"
+SOURCE_077 = "1368cbbeb6928dfee23d8a5d30138b1add8d3672"
 AAR = "a7e4965a79b65cd4160f822b6cc8d82162a02faba44027b27372d2e44eb9a4d7"
 SIZE = 164375146
 ELF = {
@@ -128,16 +129,21 @@ def main(argv):
                     re.match(r"package: name='xyz\.wraithnet\.phantom(?:\.beta)?' versionCode='103' versionName='0\.3\.76'(?: |$)", line),
                     "Release source, package, or version mismatch")
             verify(apk, "apk")
+        elif " versionName='0.3.77'" in line or os.environ["SOURCE_SHA"] == SOURCE_077:
+            require(os.environ["SOURCE_SHA"] == SOURCE_077 and
+                    re.match(r"package: name='xyz\.wraithnet\.phantom(?:\.beta)?' versionCode='104' versionName='0\.3\.77'(?: |$)", line),
+                    "Release source, package, or version mismatch")
+            verify(apk, "apk")
     elif mode == "select":
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
         require(os.environ["SOURCE_SHA"] == head, "Source checkout mismatch")
-        if head == SOURCE:
+        if head in (SOURCE, SOURCE_077):
             Path("app/libs").mkdir(parents=True, exist_ok=True)
             selected = fetch(Path(arg))
         else:
             gradle = Path("app/build.gradle.kts").read_text()
             require(not Path("tools/mobile-xhttp/native/apply.py").exists() and
-                    not re.search(r'^\s*versionName\s*=\s*"0\.3\.76"\s*$', gradle, re.M),
+                    not re.search(r'^\s*versionName\s*=\s*"0\.3\.(?:76|77)"\s*$', gradle, re.M),
                     "This source requires an explicit reviewed Xray engine lock")
             selected = "upstream"
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
