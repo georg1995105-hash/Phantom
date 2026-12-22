@@ -1,0 +1,40 @@
+name: Targeted XHTTP UDP handover on pinned core (no APK publication)
+on:
+  push:
+    branches: [fix/physical-xhttp-udp-20261222]
+    paths: ['tools/mobile-xhttp/native/**', '.github/workflows/isolated-mobile-xhttp-flow.yml']
+permissions:
+  contents: read
+jobs:
+  native-proof:
+    if: github.repository == 'georg1995105-hash/Phantom' && github.actor == github.repository_owner && github.ref == 'refs/heads/fix/physical-xhttp-udp-20261222'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - name: Read candidate without storing credentials
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Fetch exact published dependency source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: XTLS/Xray-core
+          ref: 676eaf66f8f05d4d558ee7a74b4736623d3feeb9
+          path: pinned-core
+          persist-credentials: false
+      - name: Go version from pinned source
+        uses: actions/setup-go@0a12ed9d6a96ab950c8f026ed9f722fe0da7ef32
+        with:
+          go-version-file: pinned-core/go.mod
+          cache: false
+      - name: Verify exact baseline and apply checked overlay
+        run: python3 tools/mobile-xhttp/native/apply.py pinned-core
+      - name: Preserve healthy flows and retire only one old silent XHTTP UDP attachment
+        working-directory: pinned-core
+        env:
+          GOTOOLCHAIN: auto
+          GOFLAGS: -mod=readonly
+        run: |
+          set -euo pipefail
+          go test -p=2 -race -ldflags=-checklinkname=0 -count=1 -timeout=90s -v -run '^TestPhantomPhysical' ./proxy/tun
+          go test -p=2 -ldflags=-checklinkname=0 -run '^$' ./transport/internet/splithttp
