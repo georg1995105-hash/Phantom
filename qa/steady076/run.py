@@ -52,30 +52,58 @@ def dashboard(connecting):
   time.sleep(.65)
  raise RuntimeError('No verified dashboard state at end: '+str(last))
 
-def attach(arm,init):
- v.adb('shell','am','start','-W','-n',v.ACTIVITY) if not init else None
+
+def cpu():
+ try:
+  ps=v.adb('shell','ps','-A','-o','PID,NAME')
+  pids=[int(a[0]) for l in ps.splitlines() if len(a:=l.split())==2 and a[0].isdigit() and (a[1]==v.PKG or a[1].startswith(v.PKG+':'))]
+  if not pids:return {}
+  counts={}
+  for p in pids:
+   raw=v.adb('shell','cat','/proc/'+str(p)+'/stat').strip()
+   if ')' not in raw:return {}
+   t=raw.split(')')[-1].split()
+   counts[(p,int(t[19]))]=int(t[11])+int(t[12])
+  return counts
+ except Exception:return {}
+def take(arm):
  dashboard(True)
  active=v.active()[1];assert active
  v.adb('shell','input','keyevent','KEYCODE_HOME')
- route=h.wait_route(h.WIFI);tun=h.tunnels();assert len(tun)==1 and h.short_probe(),'missing lab route'
- vals=[probe(arm+'_set'+str(n+1)) for n in range(3)]
+ h.wait_route(h.WIFI);tun=h.tunnels();assert len(tun)==1 and h.short_probe()
+ r=[];c=cpu();start=time.monotonic()
+ for n in range(3):r.append(probe(arm+'_set'+str(n+1)))
+ dur=time.monotonic()-start;end=cpu()
+ if c and end.keys()==c.keys():
+  print('PH_STREAM_CPU',arm,'delta_app_cpu_ticks',sum(end[k]-c[k] for k in c),'wall_s',round(dur,2),'includes TCP/UDP/measurement driver waits; not pure datapath',flush=True)
+ else:print('PH_STREAM_CPU',arm,'unavailable',flush=True)
  assert h.route() and h.route()[0]==h.WIFI and h.tunnels()==tun and v.active()[1]==active,'route/profile changed'
- return active,vals
-def disconnect():
- v.adb('shell','am','start','-W','-n',v.ACTIVITY);dashboard(False)
+ return r
+assert re.fullmatch(r'emulator-[0-9]+',v.adb('get-serialno').strip()) and os.getenv('RUNNER_ENVIRONMENT')=='github-hosted'
 for p in (v.PKG,base):
  assert v.adb('shell','pm','list','packages',p).strip()!='package:'+p,'expected blank disposable AVD'
 a.initial(h.WIFI);assert not h.short_probe()
-a.install(str(root/'old.apk'),False);a.install('qa-uid.apk',False);probe('off')
-oldid=a.identity();assert oldid['versionCode']=='102'
-v.adb('shell','appops','set',v.PKG,'ACTIVATE_VPN','allow')
+a.install('qa-uid.apk',False)
 name='VLESS-XHTTP-REALITY';h.PEER_PATTERNS[name]=r'vless://[0-9a-fA-F-]{36}@10\.0\.2\.2:34107\?type=xhttp&security=reality&path=%2Fphantom&sni=localhost&pbk=[a-zA-Z0-9_-]{43}=?&sid=[a-f0-9]{8}&fp=chrome'
 uri=h.fixture_uri(json.loads(Path('app/src/androidTest/assets/peers.json').read_text()),name)
-v.adb('shell',shlex.join(['am','start','-W','-n',v.ACTIVITY,'-a','android.intent.action.VIEW','-d',uri+'#PersonalUpgrade']))
-oldprofile,old=attach('v075',True);disconnect();probe('off')
-a.install(str(root/'new.apk'));nid=a.identity();assert nid['versionCode']=='103' and all(nid[k]==oldid[k] for k in ('appId','userId','firstInstallTime','dataDir'))
-nprofile,new=attach('v076',False);assert nprofile==oldprofile
-for field in ('goodput_Mbps','seg_p50_ms','seg_p95_ms','seg_max_ms','read_gap_max_ms','over_1s'):
- a1=statistics.median(float(v[field]) for v in old);a2=statistics.median(float(v[field]) for v in new)
- print('PH_STREAM_COMPARE',field,'old',a1,'new',a2,'new_over_old',round(a2/a1,3) if a1 else None)
-print('PH_STREAM_END completed three independent measurement sets per version on same active WiFi, same saved profile, local authenticated peer, repeated requests on each connection. NO handset, CDN, actual HLS player, real SIM or bitrate adaptation.')
+
+periods=[('A1',75),('B1',76),('B2',76),('A2',75)]
+res={75:[],76:[]}
+for step,ver in periods:
+ assert v.adb('shell','pm','list','packages',v.PKG).strip()!='package:'+v.PKG,'expected fresh arm'
+ assert not h.tunnels()
+ a.install(str(root/('old.apk' if ver==75 else 'new.apk')),False);assert a.identity()['versionCode']==str(ver+27)
+ probe('off')
+ v.adb('shell','appops','set',v.PKG,'ACTIVATE_VPN','allow')
+ v.adb('shell',shlex.join(['am','start','-W','-n',v.ACTIVITY,'-a','android.intent.action.VIEW','-d',uri+'#PersonalUpgrade']))
+ arm=step+'_v0'+str(ver);res[ver].extend(take(arm))
+ v.adb('shell','am','start','-W','-n',v.ACTIVITY);dashboard(False);probe('off')
+ # Blank AVD established before first install. This package was installed solely by this loop.
+ assert v.PKG=='xyz.wraithnet.phantom' and re.fullmatch(r'emulator-[0-9]+',v.adb('get-serialno').strip()) and v.adb('shell','getprop','ro.kernel.qemu').strip()=='1' and os.environ['RUNNER_ENVIRONMENT']=='github-hosted'
+ assert 'Success' in v.adb('uninstall',v.PKG)
+for name in ('goodput_Mbps','seg_p50_ms','seg_p95_ms','seg_max_ms','read_gap_max_ms','over_1s','udp_tx','udp_rx','udp_lost','udp_p50_ms','udp_p95_ms','udp_max_ms','udp_late_250ms'):
+ old=[float(x[name]) for x in res[75]];new=[float(x[name]) for x in res[76]]
+ if name not in ('udp_tx','udp_rx','udp_lost','udp_late_250ms','over_1s'):old=[v for v in old if v>=0];new=[v for v in new if v>=0]
+ g=(sum if name in ('udp_tx','udp_rx','udp_lost','udp_late_250ms','over_1s') else statistics.median)
+ x=g(old) if old else None;y=g(new) if new else None;print('PH_STREAM_COMPARE',name,'old',x,'new',y,'new_over_old',round(y/x,3) if x and y is not None else None,flush=True)
+print('PH_STREAM_END ABBA completed. Four equivalent clean installations on one disposable Android 17 emulator, identical test profile/slotted WiFi/peer. No physical handset, CDN, video service or transport changes.')
