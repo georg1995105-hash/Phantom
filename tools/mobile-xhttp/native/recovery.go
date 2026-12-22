@@ -25,6 +25,7 @@ type mobileFlow struct {
  born *physicalEpoch
  passed atomic.Pointer[physicalEpoch]
  firstReply atomic.Pointer[time.Time]
+ multi atomic.Bool
  eligible atomic.Bool
  replies atomic.Uint64
  retired atomic.Bool
@@ -44,7 +45,7 @@ func (c *udpConn) afterRx(){ if c.mobile.firstReply.Load()==nil {t:=time.Now();c
 // Called while holding the handler's read lock; mutex is used only for a
 // previously proven bidirectional flow during the bounded transition window.
 func (m *mobileFlow) claim(ep *physicalEpoch, now time.Time) bool {
- if ep==nil || ep==m.born || ep==m.passed.Load() || !m.eligible.Load() || m.retired.Load(){return false}
+ if ep==nil || ep==m.born || ep==m.passed.Load() || m.multi.Load() || !m.eligible.Load() || m.retired.Load(){return false}
  n:=m.replies.Load()
  first:=m.firstReply.Load();if n==0 || first==nil || !first.Before(ep.when) {return false}; if now.Sub(ep.when)>watchWindow {m.passed.Store(ep);return false}
  m.mu.Lock();defer m.mu.Unlock()
@@ -62,7 +63,7 @@ func (m *mobileFlow) claim(ep *physicalEpoch, now time.Time) bool {
 // A NEW triggering packet stays in HandlePacket and is queued exactly once.
 func (u *udpConnectionHandler) retireStale(src net.Destination, c *udpConn, ep *physicalEpoch) bool {
  u.Lock()
- if u.udpConns[src]!=c || currentPhysicalEpoch.Load()!=ep || c.mobile.retired.Load(){u.Unlock();return false}
+ if u.udpConns[src]!=c || currentPhysicalEpoch.Load()!=ep || c.mobile.multi.Load() || c.mobile.retired.Load(){u.Unlock();return false}
  c.mobile.mu.Lock()
  if c.mobile.watching!=ep || c.mobile.replies.Load()!=c.mobile.lastReplyCount || time.Since(ep.when)>watchWindow{
   c.mobile.mu.Unlock();u.Unlock();return false
@@ -82,6 +83,7 @@ func (c *udpConn) mobileWrite(data []byte, src, dst net.Destination) error {
  // Serialize the validity check + local TUN injection with replacement. Never
  // inject a late reply from an old association into a new source-port owner.
  u:=c.handler
+ if src!=c.dst {c.mobile.multi.Store(true)}
  if !c.mobile.eligible.Load(){return u.writePacket(data,src,dst)}
  c.mobile.mu.Lock();defer c.mobile.mu.Unlock()
  if c.mobile.retired.Load(){return io.ErrClosedPipe}

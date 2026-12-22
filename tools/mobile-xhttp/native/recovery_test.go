@@ -66,3 +66,20 @@ func TestPhantomPhysicalLateAckAndEpochRace(t *testing.T){
  c.mobile.lastReplyCount=3;NotifyPhysicalXHTTPHandover();if u.retireStale(src,c,ep){t.Fatal("superseded generation")}
  u.connectionFinished(c)
 }
+
+// A source port can be full-cone and address multiple outcomes, including the
+// user's split routes. Never reclassify that mapping using whichever packet
+// happened to trigger recovery; the existing native route remains authoritative.
+func TestPhantomPhysicalMixedDestinationRetainsOriginalRoute(t *testing.T){
+ currentPhysicalEpoch.Store(nil);t.Cleanup(func(){currentPhysicalEpoch.Store(nil)})
+ src:=net.UDPDestination(net.IPAddress([]byte{10,0,0,9}),3348)
+ dst:=net.UDPDestination(net.IPAddress([]byte{198,18,0,1}),9000)
+ other:=net.UDPDestination(net.IPAddress([]byte{192,0,2,1}),10000)
+ u:=newUdpConnectionHandler(nil,nil);ep:=&physicalEpoch{time.Now().Add(-3*time.Second)};currentPhysicalEpoch.Store(ep)
+ c:=&udpConn{src:src,dst:dst,handler:u,queue:newPacketQueue(8)};u.udpConns[src]=c
+ c.MarkPhysicalXHTTPUDP();first:=ep.when.Add(-time.Second);c.mobile.firstReply.Store(&first);c.mobile.replies.Store(2)
+ c.mobile.watching=ep;c.mobile.first=ep.when;c.mobile.lastReplyCount=2;c.mobile.sends=20
+ d:=buf.New();_,_=d.Write([]byte{7});u.HandlePacket(src,other,d)
+ if !c.mobile.multi.Load() || c.mobile.claim(ep,time.Now()) || u.retireStale(src,c,ep) || u.udpConns[src]!=c{t.Fatal("mixed destinations must keep original routing")}
+ c.queue.abortMobileQueue();u.connectionFinished(c)
+}

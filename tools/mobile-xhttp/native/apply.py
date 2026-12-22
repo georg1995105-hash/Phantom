@@ -22,6 +22,7 @@ rep(p,'type udpConn struct {','type udpConn struct {\n mobile mobileFlow')
 rep(p,'conn = &udpConn{handler: u,','conn = &udpConn{mobile: mobileFlow{born:currentPhysicalEpoch.Load()}, handler: u,')
 rep(p,'conn, found := u.udpConns[src]\n\tif found {','''conn, found := u.udpConns[src]
  if found {
+  if dst!=conn.dst {conn.mobile.multi.Store(true)}
   ep:=currentPhysicalEpoch.Load()
   if ep!=nil && ep!=conn.mobile.born && ep!=conn.mobile.passed.Load() && conn.mobile.eligible.Load() && conn.mobile.claim(ep,time.Now()){
    u.RUnlock()
@@ -30,6 +31,7 @@ rep(p,'conn, found := u.udpConns[src]\n\tif found {','''conn, found := u.udpConn
   }
  }
  if found {''')
+rep(p,'conn, found = u.udpConns[src]\n\tif !found {','conn, found = u.udpConns[src]\n if found && dst!=conn.dst {conn.mobile.multi.Store(true)}\n if !found {')
 rep(p,'c.handler.writePacket(b.Bytes(), dst, c.src)','c.mobileWrite(b.Bytes(),dst,c.src)')
 rep(p,'c.handler.writePacket(p, c.dst, c.src)','c.mobileWrite(p,c.dst,c.src)')
 p='proxy/tun/handler.go'
