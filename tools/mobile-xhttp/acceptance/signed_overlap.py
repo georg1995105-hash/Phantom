@@ -66,6 +66,8 @@ def main():
   assert sp.check_output(['sha256sum',str(apk)],text=True).split()[0]==want
   cert=sp.check_output([os.environ['ANDROID_HOME']+'/build-tools/35.0.0/apksigner','verify','--print-certs',str(apk)],text=True)
   assert 'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca' in cert
+ return retained_pair(old,new)
+def retained_pair(old,new):
  previous=shell('settings','get','global','mobile_data_always_on').stdout.strip()
  assert previous in ('0','1','null','')
  try:
