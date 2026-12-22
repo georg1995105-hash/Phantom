@@ -6,14 +6,6 @@ import private_upgrade as v,ci_network_handover as h,app_ab_probe as a
 assert v.adb('shell','getprop','ro.kernel.qemu').strip()=='1' and v.adb('shell','getprop','ro.build.version.sdk').strip()=='37' and v.PKG=='xyz.wraithnet.phantom'
 root=Path(os.environ['GITHUB_WORKSPACE'])
 base='pro.veor.qa.mobility'
-def probe(mode):
- r=sp.run(['adb','shell','am','instrument','-w','-r','-e','mode',mode,base+'/.Probe'],capture_output=True,timeout=140,text=True)
- assert r.returncode==0 and 'INSTRUMENTATION_CODE: -1' in r.stdout,'UID QA failed: '+str([x[:150]for x in r.stdout.splitlines() if 'fail=' in x or 'INSTRUMENTATION_CODE:' in x])
- if mode=='off': assert 'negative=pass' in r.stdout;return
- m=re.search(r'INSTRUMENTATION_RESULT: metric=([^\r\n]+)',r.stdout);assert m,'no measures';print('PH_STREAM',mode,m[1],flush=True);return dict(x.split('=') for x in m[1].split())
-# Navigate by the *current* .75/.76 dashboard state, not the mere presence
-# of the imported name (which can also be present in a list or dialog).
-# See baseline Home dashboard semantics and the already successful official .75 path.
 from xml.etree import ElementTree as ET
 def uirows():
  path='/sdcard/qa-steady-ui.xml'  # disposable GitHub-hosted AVD only
@@ -53,57 +45,72 @@ def dashboard(connecting):
  raise RuntimeError('No verified dashboard state at end: '+str(last))
 
 
-def cpu():
- try:
-  ps=v.adb('shell','ps','-A','-o','PID,NAME')
-  pids=[int(a[0]) for l in ps.splitlines() if len(a:=l.split())==2 and a[0].isdigit() and (a[1]==v.PKG or a[1].startswith(v.PKG+':'))]
-  if not pids:return {}
-  counts={}
-  for p in pids:
-   raw=v.adb('shell','cat','/proc/'+str(p)+'/stat').strip()
-   if ')' not in raw:return {}
-   t=raw.split(')')[-1].split()
-   counts[(p,int(t[19]))]=int(t[11])+int(t[12])
-  return counts
- except Exception:return {}
-def take(arm):
- dashboard(True)
- active=v.active()[1];assert active
- v.adb('shell','input','keyevent','KEYCODE_HOME')
- h.wait_route(h.WIFI);tun=h.tunnels();assert len(tun)==1 and h.short_probe()
- r=[];c=cpu();start=time.monotonic()
- for n in range(3):r.append(probe(arm+'_set'+str(n+1)))
- dur=time.monotonic()-start;end=cpu()
- if c and end.keys()==c.keys():
-  print('PH_STREAM_CPU',arm,'delta_app_cpu_ticks',sum(end[k]-c[k] for k in c),'wall_s',round(dur,2),'includes TCP/UDP/measurement driver waits; not pure datapath',flush=True)
- else:print('PH_STREAM_CPU',arm,'unavailable',flush=True)
- assert h.route() and h.route()[0]==h.WIFI and h.tunnels()==tun and v.active()[1]==active,'route/profile changed'
- return r
-assert re.fullmatch(r'emulator-[0-9]+',v.adb('get-serialno').strip()) and os.getenv('RUNNER_ENVIRONMENT')=='github-hosted'
-for p in (v.PKG,base):
- assert v.adb('shell','pm','list','packages',p).strip()!='package:'+p,'expected blank disposable AVD'
-a.initial(h.WIFI);assert not h.short_probe()
-a.install('qa-uid.apk',False)
-name='VLESS-XHTTP-REALITY';h.PEER_PATTERNS[name]=r'vless://[0-9a-fA-F-]{36}@10\.0\.2\.2:34107\?type=xhttp&security=reality&path=%2Fphantom&sni=localhost&pbk=[a-zA-Z0-9_-]{43}=?&sid=[a-f0-9]{8}&fp=chrome'
-uri=h.fixture_uri(json.loads(Path('app/src/androidTest/assets/peers.json').read_text()),name)
 
-periods=[('A1',75),('B1',76),('B2',76),('A2',75)]
-res={75:[],76:[]}
-for step,ver in periods:
- assert v.adb('shell','pm','list','packages',v.PKG).strip()!='package:'+v.PKG,'expected fresh arm'
- assert not h.tunnels()
- a.install(str(root/('old.apk' if ver==75 else 'new.apk')),False);assert a.identity()['versionCode']==str(ver+27)
- probe('off')
- v.adb('shell','appops','set',v.PKG,'ACTIVATE_VPN','allow')
+assert re.fullmatch(r'emulator-[0-9]+',v.adb('get-serialno').strip()) and os.getenv('RUNNER_ENVIRONMENT')=='github-hosted'
+for nm in (v.PKG,base):
+ assert v.adb('shell','pm','list','packages',nm).strip()!='package:'+nm,'fresh QA-only AVD required'
+def shell(*args):return sp.check_output(['adb','shell',*args],text=True,timeout=10).strip()
+def flag(n):return sp.run(['adb','shell','run-as',base,'ls','files/late_'+n],stdout=sp.DEVNULL,stderr=sp.DEVNULL,timeout=5).returncode==0
+def mark(n):shell('run-as',base,'touch','files/late_'+n)
+def alive(n):
+ ls=[x for x in v.adb('shell','dumpsys','connectivity').splitlines() if x.lstrip().startswith('NetworkAgentInfo{') and 'network{'+str(n)+'}' in x]
+ return len(ls)==1
+def ins(mode):return ['adb','shell','am','instrument','-w','-r','-e','mode',mode,base+'/.Probe']
+prev=shell('settings','get','global','mobile_data_always_on');assert prev in ('0','1','null','')
+job=None
+try:
+ shell('settings','put','global','mobile_data_always_on','1')
+ a.initial(h.CELL);assert not h.short_probe()
+ a.install(str(root/'new.apk'),False);a.install('qa-uid.apk',False);assert a.identity()['versionCode']=='103'
+ off=sp.run(ins('off'),capture_output=True,timeout=30,text=True);assert 'negative=pass' in off.stdout and 'INSTRUMENTATION_CODE: -1' in off.stdout,'negative control failed'
+ shell('appops','set',v.PKG,'ACTIVATE_VPN','allow')
+ name='VLESS-XHTTP-REALITY';h.PEER_PATTERNS[name]=r'vless://[0-9a-fA-F-]{36}@10\.0\.2\.2:34107\?type=xhttp&security=reality&path=%2Fphantom&sni=localhost&pbk=[a-zA-Z0-9_-]{43}=?&sid=[a-f0-9]{8}&fp=chrome'
+ uri=h.fixture_uri(json.loads(Path('app/src/androidTest/assets/peers.json').read_text()),name)
  v.adb('shell',shlex.join(['am','start','-W','-n',v.ACTIVITY,'-a','android.intent.action.VIEW','-d',uri+'#PersonalUpgrade']))
- arm=step+'_v0'+str(ver);res[ver].extend(take(arm))
- v.adb('shell','am','start','-W','-n',v.ACTIVITY);dashboard(False);probe('off')
- # Blank AVD established before first install. This package was installed solely by this loop.
- assert v.PKG=='xyz.wraithnet.phantom' and re.fullmatch(r'emulator-[0-9]+',v.adb('get-serialno').strip()) and v.adb('shell','getprop','ro.kernel.qemu').strip()=='1' and os.environ['RUNNER_ENVIRONMENT']=='github-hosted'
- assert 'Success' in v.adb('uninstall',v.PKG)
-for name in ('goodput_Mbps','seg_p50_ms','seg_p95_ms','seg_max_ms','read_gap_max_ms','over_1s','udp_tx','udp_rx','udp_lost','udp_p50_ms','udp_p95_ms','udp_max_ms','udp_late_250ms'):
- old=[float(x[name]) for x in res[75]];new=[float(x[name]) for x in res[76]]
- if name not in ('udp_tx','udp_rx','udp_lost','udp_late_250ms','over_1s'):old=[v for v in old if v>=0];new=[v for v in new if v>=0]
- g=(sum if name in ('udp_tx','udp_rx','udp_lost','udp_late_250ms','over_1s') else statistics.median)
- x=g(old) if old else None;y=g(new) if new else None;print('PH_STREAM_COMPARE',name,'old',x,'new',y,'new_over_old',round(y/x,3) if x and y is not None else None,flush=True)
-print('PH_STREAM_END ABBA completed. Four equivalent clean installations on one disposable Android 17 emulator, identical test profile/slotted WiFi/peer. No physical handset, CDN, video service or transport changes.')
+ dashboard(True);profile=v.active()[1];assert profile;shell('input','keyevent','KEYCODE_HOME')
+ tun=h.tunnels();assert len(tun)==1 and h.short_probe(),'no synthetic XHTTP route';old=h.wait_route(h.CELL,tun)
+ job=sp.Popen(ins('retained'),stdout=sp.PIPE,stderr=sp.STDOUT,text=True)
+ end=time.monotonic()+26
+ while not flag('seed'):
+  if job.poll() is not None:raise AssertionError('instrumentation ended before existing UDP/TCP became healthy: '+str([x[:120] for x in job.stdout.read().splitlines() if 'fail=' in x]))
+  assert time.monotonic()<end,'did not get six echoed datagrams and existing TCP';time.sleep(.4)
+ assert h.route()==old and alive(old[1])
+ h.toggle('wifi',True);new=h.wait_route(h.WIFI,tun)
+ assert new[1]!=old[1] and alive(old[1]),'ENVIRONMENT: old network disappeared at switch'
+ mark('overlap');t0=time.monotonic();nobs=0;last=t0;max_gap=0
+ def observe(retained):
+  global nobs,last,max_gap
+  assert h.route()==new and h.tunnels()==tun,'ENVIRONMENT: default network/TUN changed again'
+  there=alive(old[1])
+  if retained:assert there,'ENVIRONMENT: old network not retained'
+  t=time.monotonic();max_gap=max(max_gap,t-last);last=t;nobs+=1;return there
+ while time.monotonic()-t0<27:
+  observe(True);time.sleep(.45)
+ mark('pre');end=time.monotonic()+8
+ while not flag('predone'):
+  observe(True);assert time.monotonic()<end,'late pre-loss sample not observed';time.sleep(.3)
+ observe(True);held=time.monotonic()-t0
+ assert held>=27 and nobs>=10 and max_gap<=6,'ENVIRONMENT: late hold proof incomplete'
+ print('PH_LATE_OLD_RETAINED seconds',round(held,2),'samples',nobs,'worst_sample_gap_s',round(max_gap,2),flush=True)
+ shell('svc','data','disable');end=time.monotonic()+25
+ while observe(False):
+  assert time.monotonic()<end,'ENVIRONMENT: AVD did not remove the old Network';time.sleep(.3)
+ mark('lost');post=time.monotonic();print('PH_LATE_LOSS_VERIFIED unchanged_default true unchanged_TUN true',flush=True)
+ while job.poll() is None:
+  assert not observe(False),'ENVIRONMENT: old Network returned';assert time.monotonic()-post<40,'instrumentation timeout';time.sleep(.55)
+ out=job.communicate(timeout=5)[0]
+ assert 'INSTRUMENTATION_CODE: -1' in out,'UID measurement failed '+str([x[:180] for x in out.splitlines() if 'fail=' in x])
+ m=re.search(r'INSTRUMENTATION_RESULT: metric=([^\r\n]+)',out);assert m,'no UDP evidence';print('PH_LATE_RESULT',m[1],flush=True)
+ vmap=dict(x.split('=',1) for x in m[1].split());mtr=lambda k:tuple(map(int,vmap[k].split('/')))
+ assert h.tunnels()==tun and h.route()==new and v.active()[1]==profile,'VPN/profile changed'
+ assert mtr('pre')[0]>=6 and mtr('overlap')[1]>=40 and mtr('preloss')[1]>=8 and mtr('post5to15')[1]>=40 and vmap['same_socket']=='true','insufficient samples'
+ assert mtr('fresh')[0]>=3 and vmap['http']=='true','INCONCLUSIVE: fresh controls do not establish a working path'
+ if mtr('preloss')[0]>=6 and mtr('post5to15')[0]==0:
+  raise AssertionError('PRODUCT_REPRO: previously responsive ordinary UDP stayed dead after late old-Network loss although fresh UDP and HTTP worked')
+ if mtr('post5to15')[0]==0:raise AssertionError('UNRESOLVED: original UDP was already impaired during retained overlap and did not recover')
+ if mtr('post5to15')[0]<.8*mtr('post5to15')[1]:raise AssertionError('UNRESOLVED: old UDP partially responsive, inspect bins')
+ print('PH_LATE_PASS original socket recovered or stayed healthy; late-loss failure not reproduced in this environment',flush=True)
+finally:
+ if job is not None and job.poll() is None:job.terminate()
+ if prev in ('','null'):shell('settings','delete','global','mobile_data_always_on')
+ else:shell('settings','put','global','mobile_data_always_on',prev)

@@ -22,42 +22,48 @@ public final class Probe extends Instrumentation {
   String l;boolean n=false,fixture=false;while(!(l=line(in)).isEmpty()){if(l.equalsIgnoreCase("Content-Length: "+len))n=true;if(l.equalsIgnoreCase("X-Test-Peer: synthetic-076"))fixture=true;}req(n&&fixture,"wrong endpoint or length");
   byte[] b=new byte[32768];long prev=now();for(int total=0;total<len;){int k=in.read(b,0,Math.min(b.length,len-total));if(k<=0)throw new EOFException();req(b[0]==90&&b[k-1]==90,"wrong payload");long ts=now();gaps.add(ms(ts-prev));prev=ts;total+=k;}
  }
- double pct(List<Double> a,double p){List<Double> v=new ArrayList<>(a);Collections.sort(v);return v.get((int)Math.ceil(p*v.size())-1);}
 
- static class U {int tx,rx,late,warm;ArrayList<Double> r=new ArrayList<>();}
- U echo(boolean negative)throws Exception{
-  final int warm=negative?0:4,count=negative?1:96,n=warm+count; final long cadence=20000000L,drain=negative?400000000L:900000000L;
-  long[] sent=new long[n];boolean[] got=new boolean[n];U u=new U();u.tx=count;
-  long nonce=new java.security.SecureRandom().nextLong();
-  byte[] b=new byte[120],r=new byte[180];new java.security.SecureRandom().nextBytes(b);
-  System.arraycopy("PH-AUD1!".getBytes(StandardCharsets.US_ASCII),0,b,0,8);java.nio.ByteBuffer.wrap(b).putLong(8,nonce);
-  try(DatagramSocket s=new DatagramSocket()){
-   s.connect(InetAddress.getByName(host),34306);int issued=0;long next=now();
-   DatagramPacket out=new DatagramPacket(b,b.length),answer=new DatagramPacket(r,r.length);
-   while(true){
-    long t=now();
-    if(issued<n && t>=next){java.nio.ByteBuffer.wrap(b).putInt(16,issued);sent[issued]=now();s.send(out);next=sent[issued]+cadence;issued++;}
-    if(issued==n && (u.rx+u.warm==n || now()>=sent[n-1]+drain))break;
-    long limit=issued<n?next:sent[n-1]+drain;
-    s.setSoTimeout((int)Math.max(1,Math.min(40,(limit-now()+999999)/1000000)));
-    try{answer.setLength(r.length);s.receive(answer);}catch(SocketTimeoutException e){continue;}catch(PortUnreachableException e){if(negative)return u;throw e;}
-    if(answer.getLength()!=b.length || java.nio.ByteBuffer.wrap(r).getLong(8)!=nonce)continue;
-    int seq=java.nio.ByteBuffer.wrap(r).getInt(16);if(seq<0||seq>=issued||got[seq])continue;
-    boolean valid=true;for(int k=0;k<b.length;k++)if((k<16||k>=20)&&b[k]!=r[k]){valid=false;break;}if(!valid)continue;
-    got[seq]=true;if(seq<warm){u.warm++;continue;}double rtt=ms(now()-sent[seq]);u.rx++;u.r.add(rtt);if(rtt>250)u.late++;
-   }
-  }return u;
+ final java.security.SecureRandom rng=new java.security.SecureRandom();
+ File dir;
+ long ms(){return SystemClock.elapsedRealtime();}
+ File f(String n){return new File(dir,"late_"+n);}
+ void mark(String n)throws IOException{try(FileOutputStream s=new FileOutputStream(f(n))){s.write(49);}}
+ byte[] payload(long nonce,int seq){byte[] b=new byte[80];System.arraycopy("PH-AUD1!".getBytes(StandardCharsets.US_ASCII),0,b,0,8);java.nio.ByteBuffer.wrap(b).putLong(8,nonce).putInt(16,seq);return b;}
+ DatagramSocket ds()throws Exception{DatagramSocket s=new DatagramSocket();s.connect(InetAddress.getByName(host),34306);s.setSoTimeout(90);return s;}
+ boolean hit(DatagramSocket s,long nonce,int seq)throws Exception{byte[] b=payload(nonce,seq),r=new byte[180];s.send(new DatagramPacket(b,b.length));long until=ms()+90;while(ms()<until){s.setSoTimeout((int)Math.max(1,until-ms()));DatagramPacket a=new DatagramPacket(r,r.length);try{s.receive(a);}catch(SocketTimeoutException e){return false;}if(a.getLength()==b.length && Arrays.equals(b,Arrays.copyOf(r,b.length)))return true;}return false;}
+ static final class Controls {volatile int freshRx=0,freshTx=0;volatile boolean freshHttp=false,persistAfter=false;volatile String err="none";}
+ void request(Socket s)throws Exception{segment(s.getInputStream(),s.getOutputStream(),new ArrayList<Double>());}
+ public void onStart(){Bundle z=new Bundle();Socket keep=null;
+ try{dir=getTargetContext().getFilesDir();ConnectivityManager cm=(ConnectivityManager)getTargetContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+ if(mode.equals("off")){boolean http=false,udp=false;try(Socket q=socket()){request(q);http=true;}catch(Exception expected){}try(DatagramSocket w=ds()){udp=hit(w,rng.nextLong(),1);}catch(Exception expected){}req(!http&&!udp,"fixture reachable without VPN");z.putString("negative","pass");finish(Activity.RESULT_OK,z);return;}
+ Network v=cm.getActiveNetwork();NetworkCapabilities cap=cm.getNetworkCapabilities(v);req(cap!=null&&cap.hasTransport(NetworkCapabilities.TRANSPORT_VPN)&&android.os.Process.myUid()>=10000,"not ordinary UID over VPN");
+ req(mode.equals("retained")&&!f("seed").exists(),"not fresh fixture");
+ keep=socket();request(keep);final Socket keepSock=keep;final Controls c=new Controls();
+ int[] tx=new int[5],rx=new int[5];long last=0,maxGap=0,postFirst=-1,preSince=0,lostAt=0;boolean freshStarted=false;
+ long start=ms();int seq=0,local=-1,localEnd=-2;Thread worker=null;
+ try(DatagramSocket w=ds()){local=w.getLocalPort();long nonce=rng.nextLong();
+  while(ms()-start<140000){
+   long n=ms();boolean overlap=f("overlap").isFile(),pre=f("pre").isFile(),loss=f("lost").isFile();
+   if(pre&&preSince==0)preSince=n;
+   if(loss&&lostAt==0)lostAt=n;
+   int slot=loss?(n-lostAt<5000?3:4):pre?2:overlap?1:0;
+   if(loss&&!freshStarted){freshStarted=true;worker=new Thread(()->{
+    try(DatagramSocket t=ds()){long nn=rng.nextLong();for(int k=1;k<=15;k++){c.freshTx++;try{if(hit(t,nn,k))c.freshRx++;}catch(IOException ignored){}SystemClock.sleep(45);}}catch(Exception e){c.err=e.getClass().getSimpleName();}
+    try(Socket fresh=socket()){request(fresh);c.freshHttp=true;}catch(Exception e){c.err=e.getClass().getSimpleName();}
+    try{request(keepSock);c.persistAfter=true;}catch(Exception e){c.err=e.getClass().getSimpleName();}
+   });worker.setDaemon(true);worker.start();}
+   tx[slot]++;boolean ok=false;try{ok=hit(w,nonce,++seq);}catch(IOException ignored){}if(ok){long at=ms();rx[slot]++;if(last!=0)maxGap=Math.max(maxGap,at-last);last=at;if(loss&&postFirst<0)postFirst=at-lostAt;}
+   if(rx[0]>=6&&!f("seed").exists())mark("seed");
+   if(pre&&ms()-preSince>=2200&&!f("predone").exists())mark("predone");
+   if(loss&&ms()-lostAt>15000)break;
+   SystemClock.sleep(45);
+  } localEnd=w.getLocalPort();
  }
- String udpMetrics(U x){return String.format(Locale.US," udp_tx=%d udp_rx=%d udp_lost=%d udp_p50_ms=%.2f udp_p95_ms=%.2f udp_max_ms=%.2f udp_late_250ms=%d warm_udp_rx=%d",x.tx,x.rx,x.tx-x.rx,x.rx>0?pct(x.r,.50):-1.0,x.rx>0?pct(x.r,.95):-1.0,x.rx>0?Collections.max(x.r):-1.0,x.late,x.warm);}
- public void onStart(){Bundle z=new Bundle();try{
-   ConnectivityManager cm=(ConnectivityManager)getTargetContext().getSystemService(Context.CONNECTIVITY_SERVICE);
-   if(mode.equals("off")){boolean usable=false;try(Socket s=socket()){segment(new BufferedInputStream(s.getInputStream()),s.getOutputStream(),new ArrayList<Double>());usable=true;}catch(Exception expected){}req(!usable,"TCP endpoint reachable without VPN");boolean uOn=false;try{uOn=echo(true).rx>0;}catch(SocketException noRoute){}req(!uOn,"UDP endpoint reachable without VPN");z.putString("negative","pass");finish(Activity.RESULT_OK,z);return;}
-   Network vpn=cm.getActiveNetwork();NetworkCapabilities caps=cm.getNetworkCapabilities(vpn);req(vpn!=null&&caps!=null&&caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),"not ordinary UID's active VPN");
-   ArrayList<Double> segs=new ArrayList<>(),gaps=new ArrayList<>();double total=0,stalls=0,stallMs=0,worst=0;int pauses=0,connections=0;
-   try(Socket s=socket()){segment(new BufferedInputStream(s.getInputStream()),s.getOutputStream(),new ArrayList<Double>());}
-   for(int burst=0;burst<3;burst++){long conn=now();try(Socket s=socket()){connections++;BufferedInputStream in=new BufferedInputStream(s.getInputStream());OutputStream out=s.getOutputStream();
-    for(int k=0;k<4;k++){long t= k==0 ? conn : now();req(vpn.equals(cm.getActiveNetwork()),"default changed");segment(in,out,gaps);double v=ms(now()-t);segs.add(v);total+=v;worst=Math.max(worst,v);if(v>1000){stalls++;stallMs+=v-1000;}}
-   }if(burst<2){SystemClock.sleep(350);pauses++;}}
-   U ux=echo(false);req(vpn.equals(cm.getActiveNetwork()),"default changed at finish");z.putString("metric",String.format(Locale.US,"goodput_Mbps=%.3f seg_p50_ms=%.2f seg_p95_ms=%.2f seg_max_ms=%.2f read_gap_p95_ms=%.2f read_gap_max_ms=%.2f over_1s=%d over_1s_ms=%.2f bytes=%d requests=%d planned_tcp=%d retries=0 pauses=%d",12.0*len*8/(total*1000),pct(segs,.5),pct(segs,.95),worst,pct(gaps,.95),Collections.max(gaps),(int)stalls,stallMs,12*len,segs.size(),connections,pauses)+udpMetrics(ux));finish(Activity.RESULT_OK,z);
- }catch(Exception e){z.putString("fail",e.getClass().getSimpleName()+":"+e.getMessage());finish(Activity.RESULT_CANCELED,z);}}
+ if(worker!=null)worker.join(14500);
+ req(lostAt>0&&freshStarted&&worker!=null&&!worker.isAlive(),"no valid loss/unfinished controls");
+ req(local==localEnd,"socket identity changed");
+ String metric=String.format(Locale.ROOT,"pre=%d/%d overlap=%d/%d preloss=%d/%d post0to5=%d/%d post5to15=%d/%d first_ms=%d maxgap_ms=%d fresh=%d/%d http=%s oldtcp=%s same_socket=true",rx[0],tx[0],rx[1],tx[1],rx[2],tx[2],rx[3],tx[3],rx[4],tx[4],postFirst,maxGap,c.freshRx,c.freshTx,c.freshHttp,c.persistAfter);
+ z.putString("metric",metric);finish(Activity.RESULT_OK,z);
+ }catch(Exception e){z.putString("fail",e.getClass().getSimpleName()+":"+e.getMessage());finish(Activity.RESULT_CANCELED,z);}finally{if(keep!=null)try{keep.close();}catch(IOException ignored){}}
+ }
 }

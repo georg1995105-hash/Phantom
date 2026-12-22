@@ -1,10 +1,10 @@
-name: Phantom signed 0.3.75 vs 0.3.76 steady segment A/B
+name: Phantom signed 0.3.76 late loss of old physical network (QA only)
 on: workflow_dispatch
 permissions:
   contents: read
 jobs:
   compare:
-    if: github.repository == 'georg1995105-hash/Phantom' && github.actor == github.repository_owner && github.ref == 'refs/heads/qa/steady-stream-075-076-20261222'
+    if: github.repository == 'georg1995105-hash/Phantom' && github.actor == github.repository_owner && github.ref == 'refs/heads/qa/late-old-network-removal-076-20261222'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     env:
@@ -33,14 +33,13 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           mkdir -p "$RUNNER_TEMP/peers"
-          for ver in 75 76; do
+          for ver in 76; do
             dst=old.apk; [ "$ver" = 75 ] || dst=new.apk
             curl -fsSL --retry 2 -o "$dst" "https://github.com/georg1995105-hash/Phantom/releases/download/v0.3.$ver/phantom-universal-release.apk"
           done
-          echo '140a2e80876c9ab462c76cad95ef528ab5c54ac44e5618a1fcf2d9d7670d277d  old.apk' | sha256sum -c -
           echo 'da87dcc7ae2bddde643cf8bf81e7bd2a9d99713d407e84aab23e42a1d101a965  new.apk' | sha256sum -c -
           if ! test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"; then "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'build-tools;35.0.0'; fi
-          for p in old.apk new.apk; do
+          for p in new.apk; do
             "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$p" | grep -Fx 'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
           done
           python3 tools/mobile-xhttp/acceptance/prepare_local_reality.py
