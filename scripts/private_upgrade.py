@@ -82,6 +82,16 @@ def installed(package=PKG):
     return int(re.search(r"versionCode=(\d+)", info)[1]), re.search(r"versionName=(\S+)", info)[1]
 
 
+def same_install_identity(package):
+    # PackageManager metadata only; do not print the UID or timestamp.
+    rows = adb("shell", "pm", "list", "packages", "-U", package)
+    uid = re.findall(r"(?m)^package:" + re.escape(package) + r" uid:(\d+)\s*$", rows)
+    stamp = re.findall(r"(?m)^[ \t]*firstInstallTime=([^\r\n]+)$", adb("shell", "dumpsys", "package", package))
+    if len(uid) != 1 or len(set(v.strip() for v in stamp)) != 1 or not stamp[0].strip():
+        raise AssertionError("Unambiguous package UID and firstInstallTime required")
+    return uid[0], stamp[0].strip()
+
+
 def verify_tun_transfer(host="198.18.0.1"):
     # A separate Android UID enters TUN. This synthetic address exists only
     # behind the XHTTP peer, so a direct request cannot pass the check.
@@ -195,6 +205,17 @@ before = active()
 baseline = installed()
 gradle = Path("selected.gradle").read_text()
 target_code = int(re.search(r"versionCode = (\d+)", gradle)[1])
+ipc_upgrade = not STANDALONE and target_code == 104
+if ipc_upgrade:
+    assert baseline == (103, "0.3.76"), "Official .76 must already be installed"
+    before_identity = same_install_identity(PKG)
+    ui("Вкладка Настройки", click=True)
+    ui("Тема оформления", scroll=True, click=True)
+    ui("Светлая", scroll=True, click=True)
+    adb("shell", "input", "keyevent", "KEYCODE_BACK")
+    ui("Светлая", scroll=True)
+    ui("Вкладка Главная", click=True)
+    ui("Подключено")
 test_migration = not STANDALONE and baseline == (97, "0.3.70") and target_code >= 98
 if test_migration:
     # Turn on the old channel via the actual UI. Only observe the preference from ADB.
@@ -226,6 +247,14 @@ resumed = active(before)
 print("Same XHTTP profile resumed and transferred data before reopening Phantom", flush=True)
 adb("shell", "am", "start", "-W", "-n", ACTIVITY)
 ui("PersonalUpgrade")
+if ipc_upgrade:
+    assert (code, version) == (104, "0.3.77")
+    assert same_install_identity(PKG) == before_identity, "UID/firstInstallTime changed on replacement"
+    ui("Вкладка Настройки", click=True)
+    ui("Светлая", scroll=True)
+    ui("Вкладка Главная", click=True)
+    ui("Подключено")
+    print("IPC_077_SIGNED_IDENTITY same_UID=true same_firstInstallTime=true retained_light_theme=true", flush=True)
 if test_migration:
     assert snapshot()[0].get("beta_apk_updates", "false") == "false", "Legacy beta opt-in survived upgrade"
     print("Legacy beta preference cleared after upgrade", flush=True)
