@@ -6,6 +6,9 @@ s=s.replace(old,old+'''        if self.path == "/qa-tcp-frames":
             self.protocol_version = "HTTP/1.1"
             self.close_connection = True
             self.send_response(200)
+            from pathlib import Path as QPath
+            here = QPath.cwd()
+            (here / "qa_trace_port").write_text(str(self.client_address[1]))
             self.send_header("Content-Length", str(8192 * 420))
             self.send_header("X-Test-Peer", "numbered-v1")
             self.send_header("Connection", "close")
