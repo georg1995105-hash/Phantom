@@ -29,6 +29,7 @@ open class XrayWorkerService : Service() {
     private val statsInFlight = AtomicBoolean(false)
     private val leases = ConcurrentHashMap<String, Int>()
     private val main = Handler(Looper.getMainLooper())
+    @Volatile private var newestPathSerial = 0L
     @Volatile private var owner: String? = null
     @Volatile private var bound = false
     @Volatile private var destroyed = false
@@ -151,6 +152,17 @@ open class XrayWorkerService : Service() {
                     reply(recipient, STOPPED)
                     if (session.isNotBlank()) release(session)
                 }
+                PHYSICAL_XHTTP_HANDOVER -> {
+                    val serial = message.data.getLong(PATH_SERIAL, -1L)
+                    if (session.isNotBlank() && owner == session && !destroyed && serial > newestPathSerial) {
+                        newestPathSerial = serial
+                        submit {
+                            if (owner == session && !destroyed && newestPathSerial == serial) {
+                                core?.physicalXHTTPHandover()
+                            }
+                        }
+                    }
+                }
                 STATS -> {
                     if (owner != session || destroyed || !statsInFlight.compareAndSet(false, true)) {
                         reply(recipient, ERROR)
@@ -224,6 +236,8 @@ open class XrayWorkerService : Service() {
         const val STOPPED = 6
         const val STATS = 7
         const val STATS_RESULT = 8
+        const val PHYSICAL_XHTTP_HANDOVER = 11
+        const val PATH_SERIAL = "physical_path_serial"
         const val SESSION = "session"
         const val CONFIG = "config_fd"
         const val TUN = "tun_fd"

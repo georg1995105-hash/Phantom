@@ -38,6 +38,16 @@ internal class XrayBridge(private val context: Context, val alternate: Boolean =
         data = Bundle().apply { putString(XrayWorkerService.SESSION, session) }
     }
 
+    fun physicalXhttpHandover(serial: Long) {
+        if (cancelled || stopping || serial <= 0L) return
+        // Only a private Messenger for this lease; no external broadcasts or data.
+        runCatching {
+            peer?.send(command(XrayWorkerService.PHYSICAL_XHTTP_HANDOVER).apply {
+                data.putLong(XrayWorkerService.PATH_SERIAL, serial)
+            })
+        }
+    }
+
     fun cancelStartup() {
         cancelled = true
         waiting.forEach(CountDownLatch::countDown)

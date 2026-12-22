@@ -174,6 +174,56 @@ class PhantomVpnService : VpnService() {
      * The app's UID is excluded from TUN. Its Android default network is the
      * same route that the core's outbound sockets use.
      */
+    // Android can report losing default before the old Network is actually gone.
+    // Keep an overlapping path and all TCP sessions; never treat a DNS refresh
+    // or a poor ping as a reason to interrupt an application's UDP association.
+    private var mobileFlowJob: Job? = null
+    private var missingPhysical: Pair<XrayBridge, String>? = null
+
+    @Suppress("DEPRECATION")
+    private fun scheduleMobileFlowHandover(oldId: String?, newId: String?) {
+        if (oldId == null || newId == null || oldId == newId) return
+        val engine = controller ?: return
+        val epoch = commandEpoch.get()
+        val serial = SystemClock.elapsedRealtimeNanos()
+        mobileFlowJob?.cancel()
+        mobileFlowJob = ioScope.launch {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            val signals = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onLost(network: Network) {
+                    if (network.toString() == oldId) signals.trySend(Unit)
+                }
+            }
+            val request = android.net.NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
+            // Passive callback, not requestNetwork: no radio is brought up or kept alive.
+            val registered = runCatching { cm.registerNetworkCallback(request, cb) }.isSuccess
+            try {
+                val deadline = SystemClock.elapsedRealtime() + 20_000L
+                while (isActive && SystemClock.elapsedRealtime() < deadline) {
+                    val finished = mutex.withLock {
+                        if (!running || !requested || destroyed || revokedByAndroid || engine !== controller ||
+                            commandEpoch.get() != epoch || lastPhysicalRoute?.substringBefore('|') != newId ||
+                            runCatching { physicalRoute()?.substringBefore('|') }.getOrNull() != newId) {
+                            true
+                        } else {
+                            val gone = runCatching { cm.allNetworks.none { it.toString() == oldId } }.getOrDefault(false)
+                            if (gone) engine.physicalXhttpHandover(serial)
+                            gone
+                        }
+                    }
+                    if (finished) return@launch
+                    withTimeoutOrNull(if (registered) 2_000L else 500L) { signals.receive() }
+                }
+            } finally {
+                if (registered) runCatching { cm.unregisterNetworkCallback(cb) }
+                signals.close()
+            }
+        }
+    }
+
     private fun physicalRoute(): String? {
         val cm = getSystemService(ConnectivityManager::class.java)
         val network = cm.activeNetwork ?: return null
@@ -236,6 +286,8 @@ class PhantomVpnService : VpnService() {
                                 scheduleReconciliation()
                         }
                         PhysicalHandoverPolicy.Decision.NETWORK_LOST -> {
+                            mobileFlowJob?.cancel()
+                            controller?.let { active -> lastPhysicalRoute?.substringBefore('|')?.let { missingPhysical = active to it } }
                             // Fail closed: retain TUN while the physical route is unavailable.
                             interruptHealthyPeriod(SystemClock.elapsedRealtime())
                             lastPhysicalRoute = null
@@ -249,6 +301,10 @@ class PhantomVpnService : VpnService() {
                             updateNotification("VPN · ожидание сети")
                         }
                         PhysicalHandoverPolicy.Decision.PRESERVE_TUN -> {
+                            val oldNetworkId = lastPhysicalRoute?.substringBefore('|')
+                                ?: missingPhysical?.takeIf { it.first === controller }?.second
+                            missingPhysical = null
+                            scheduleMobileFlowHandover(oldNetworkId, route?.substringBefore('|'))
                             interruptHealthyPeriod(SystemClock.elapsedRealtime())
                             val fast = PhysicalHandoverPolicy.changedNetwork(lastPhysicalRoute, route)
                             lastPhysicalRoute = route
