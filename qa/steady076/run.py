@@ -93,41 +93,29 @@ a.install('qa-uid.apk',False)
 name='VLESS-XHTTP-REALITY';h.PEER_PATTERNS[name]=r'vless://[0-9a-fA-F-]{36}@10\.0\.2\.2:34107\?type=xhttp&security=reality&path=%2Fphantom&sni=localhost&pbk=[a-zA-Z0-9_-]{43}=?&sid=[a-f0-9]{8}&fp=chrome'
 uri=h.fixture_uri(json.loads(Path('app/src/androidTest/assets/peers.json').read_text()),name)
 
-periods=[('A1',75),('B1',76),('B2',76),('A2',75)]
-res={75:[],76:[]}
-for step,ver in periods:
+
+periods=[('A1','U3'),('B1','P4'),('C1','U4'),('C2','U4'),('B2','P4'),('A2','U3')]
+res={k:[] for k in ('U3','U4','P4')}
+for step,case in periods:
  assert v.adb('shell','pm','list','packages',v.PKG).strip()!='package:'+v.PKG,'expected fresh arm'
  assert not h.tunnels()
- a.install(str(root/('old.apk' if ver==75 else 'new.apk')),False);assert a.identity()['versionCode']==str(ver+27)
+ a.install(str(Path(os.environ['RUNNER_TEMP'])/'factor-qa'/(case+'.apk')),False);assert a.identity()['versionCode']=='103'
  probe('off')
  v.adb('shell','appops','set',v.PKG,'ACTIVATE_VPN','allow')
  v.adb('shell',shlex.join(['am','start','-W','-n',v.ACTIVITY,'-a','android.intent.action.VIEW','-d',uri+'#PersonalUpgrade']))
- arm=step+'_v0'+str(ver);res[ver].extend(take(arm))
+ arm=step+'_'+case;res[case].extend(take(arm))
  v.adb('shell','am','start','-W','-n',v.ACTIVITY);dashboard(False);probe('off')
  # Blank AVD established before first install. This package was installed solely by this loop.
  assert v.PKG=='xyz.wraithnet.phantom' and re.fullmatch(r'emulator-[0-9]+',v.adb('get-serialno').strip()) and v.adb('shell','getprop','ro.kernel.qemu').strip()=='1' and os.environ['RUNNER_ENVIRONMENT']=='github-hosted'
  assert 'Success' in v.adb('uninstall',v.PKG)
-for name in ('goodput_Mbps','seg_p50_ms','seg_p95_ms','seg_max_ms','read_gap_max_ms','over_1s','udp_tx','udp_rx','udp_lost','udp_p50_ms','udp_p95_ms','udp_max_ms','udp_late_250ms'):
- old=[float(x[name]) for x in res[75]];new=[float(x[name]) for x in res[76]]
- if name not in ('udp_tx','udp_rx','udp_lost','udp_late_250ms','over_1s'):old=[v for v in old if v>=0];new=[v for v in new if v>=0]
- g=(sum if name in ('udp_tx','udp_rx','udp_lost','udp_late_250ms','over_1s') else statistics.median)
- x=g(old) if old else None;y=g(new) if new else None;print('PH_STREAM_COMPARE',name,'old',x,'new',y,'new_over_old',round(y/x,3) if x and y is not None else None,flush=True)
-print('PH_STREAM_END ABBA completed. Four equivalent clean installations on one disposable Android 17 emulator, identical test profile/slotted WiFi/peer. No physical handset, CDN, video service or transport changes.')
-
 import math
-names=('connect','guard','send','ttfb','headers','body','other','total')
-def q95(x):
- return sorted(x)[int(math.ceil(len(x)*.95))-1]
-for vno in (75,76):
- vrows=[(n,x) for n,x in phase if '_v0'+str(vno)+'_' in n]
- assert len(vrows)==72
- for period in ('all',('A1' if vno==75 else 'B1'),('A2' if vno==75 else 'B2')):
+qs=lambda x,p:sorted(x)[math.ceil(len(x)*p)-1]
+for case in res:
+ rows=[(n,x) for n,x in phase if '_'+case+'_set' in n];assert len(rows)==72
+ for period in ('all','1','2'):
   for kind in ('fresh','reuse'):
-   ls=[(n,x) for n,x in vrows if (period=='all' or n.startswith(period+'_')) and (x[1]==0)==(kind=='fresh')]
-   vals=[]
-   for i,z in enumerate(names,2):
-    vs=[x[i] for n,x in ls];vals.append('%s=%.2f/%.2f'%(z,statistics.median(vs),q95(vs)))
-   print('PH_PHASE_GROUP',vno,period,kind,'n',len(ls),'median/p95 ms',' '.join(vals),flush=True)
- slow=sorted(vrows,key=lambda e:e[1][-1],reverse=True)[:3]
- for n,x in slow:print('PH_PHASE_WORST',vno,n,'fresh' if x[1]==0 else 'reuse','burst/pos',int(x[0]),int(x[1]),' '.join('%s=%.2f'%(z,x[i]) for i,z in enumerate(names,2)),flush=True)
-print('PH_PHASE_END phase measured at ordinary Android app socket, not visibility into outer connection/TLS/server. Guard is QA getActiveNetwork, included in former total; no browsing or real player traffic.',flush=True)
+   pts=[x for n,x in rows if (period=='all' or n.split('_')[0][-1]==period) and (x[1]==0)==(kind=='fresh')]
+   assert len(pts) and all(0<=x[7]<=x[9] for x in pts)
+   print('PH_FACTOR_PHASE',case,period,kind,'n',len(pts),'p50/p95_body_ms',round(statistics.median(x[7] for x in pts),2),round(qs([x[7] for x in pts],.95),2),'p50_ttfb_ms',round(statistics.median(x[5] for x in pts),2),'p50_total_ms',round(statistics.median(x[9] for x in pts),2),flush=True)
+ a=res[case];print('PH_FACTOR_SUM',case,'median_goodput_Mbps',round(statistics.median(float(x['goodput_Mbps']) for x in a),3),'segments_over1s',sum(int(x['over_1s']) for x in a),'udp_loss',sum(int(x['udp_lost']) for x in a),flush=True)
+print('PH_FACTOR_END U3 vs U4 holds overlay OFF, U4 vs P4 holds Go 1.27.4. No inference about unmeasured interaction, per-user network, official product safety, or ARM.',flush=True)

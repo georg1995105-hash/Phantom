@@ -1,12 +1,12 @@
-name: Phantom signed 0.3.75 vs 0.3.76 steady segment A/B
+name: Phantom QA native factors on identical Android shell
 on: workflow_dispatch
 permissions:
   contents: read
 jobs:
   compare:
-    if: github.repository == 'georg1995105-hash/Phantom' && github.actor == github.repository_owner && github.ref == 'refs/heads/qa/steady-stream-075-076-20261222'
+    if: github.repository == 'georg1995105-hash/Phantom' && github.actor == github.repository_owner && github.ref == 'refs/heads/qa/phantom-076-core-factors-20261222'
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 100
     env:
       STANDALONE_BETA: 'false'
       PHANTOM_QA_TRANSPORT: VLESS-XHTTP
@@ -28,21 +28,55 @@ jobs:
         with:
           distribution: temurin
           java-version: '21.0.13+2'
-      - name: Verify the two already published signed APKs (no signing keys)
+      - name: Checkout the identical production Android source (no signing access)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 7df65131f00b121a306e5e4a5e28dc999207aa32
+          path: shell-src
+          persist-credentials: false
+      - name: Checkout pinned Go binding upstream
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: 2dust/AndroidLibXrayLite
+          ref: b5a377087e74eaa34e86718710b04c50f4b767f5
+          path: pinned-lite
+          persist-credentials: false
+      - name: Checkout pinned Xray upstream
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: XTLS/Xray-core
+          ref: 676eaf66f8f05d4d558ee7a74b4736623d3feeb9
+          path: pinned-core
+          persist-credentials: false
+      - name: Pin Go 1.27.3 for the first native control
+        uses: actions/setup-go@0a12ed9d6a96ab950c8f026ed9f722fe0da7ef32
+        with:
+          go-version: '1.27.3'
+          cache: false
+      - run: echo "PH_GO3=$(go env GOROOT)" >> "$GITHUB_ENV"
+      - name: Pin Go 1.27.4 for matched native controls
+        uses: actions/setup-go@0a12ed9d6a96ab950c8f026ed9f722fe0da7ef32
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - run: echo "PH_GO4=$(go env GOROOT)" >> "$GITHUB_ENV"
+      - name: Restore only the known shared sing-box dependency (never build an unrelated engine)
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            app/libs/libbox-minimal.aar
+            app/build/generated/nativeAssets/native-provenance.json
+          key: libbox-minimal-linux-v1-${{ hashFiles('shell-src/scripts/build_libbox_minimal.sh', 'shell-src/scripts/isolate_libbox_aar.py', 'shell-src/scripts/patch_sing_android_386.py') }}
+          fail-on-cache-miss: true
+      - name: Compile three bounded x86_64 QA cores from source and verify single-payload APK difference
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          mkdir -p "$RUNNER_TEMP/peers"
-          for ver in 75 76; do
-            dst=old.apk; [ "$ver" = 75 ] || dst=new.apk
-            curl -fsSL --retry 2 -o "$dst" "https://github.com/georg1995105-hash/Phantom/releases/download/v0.3.$ver/phantom-universal-release.apk"
-          done
-          echo '140a2e80876c9ab462c76cad95ef528ab5c54ac44e5618a1fcf2d9d7670d277d  old.apk' | sha256sum -c -
-          echo 'da87dcc7ae2bddde643cf8bf81e7bd2a9d99713d407e84aab23e42a1d101a965  new.apk' | sha256sum -c -
-          if ! test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"; then "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'build-tools;35.0.0'; fi
-          for p in old.apk new.apk; do
-            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$p" | grep -Fx 'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
-          done
+          mkdir -p "$RUNNER_TEMP/peers" shell-src/app/libs shell-src/app/build/generated/nativeAssets
+          cp app/libs/libbox-minimal.aar shell-src/app/libs/
+          cp app/build/generated/nativeAssets/native-provenance.json shell-src/app/build/generated/nativeAssets/
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'ndk;29.0.14206865' 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools'
+          python3 -u qa/factor/build.py
           python3 tools/mobile-xhttp/acceptance/prepare_local_reality.py
           python3 qa/steady076/prepare.py
           python3 -m py_compile fixture/scripts/steady076.py fixture/scripts/ci_protocol_peers.py
@@ -96,7 +130,7 @@ jobs:
           done
           exit 1
 
-      - name: Run matched 3 x 12 HTTP video-like segments per signed APK on steady WiFi
+      - name: Measure steady transfers in symmetric three-core order
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: "37.0"
