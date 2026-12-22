@@ -1,0 +1,23 @@
+{
+  "path": "scripts/qa_android_uid/Probe.java",
+  "before": "e32f8d62868a32227cb497c8507b364263fe26a8",
+  "after": "3f00567ccf9052eeac63d3e997a7dbbbe1969c23",
+  "edits": [
+    [
+      " String freshHttp(){",
+      " static String firstHttpStatus(String v){\n  if(v==null)return \"eof_before_status\";\n  if(v.matches(\"HTTP/1[.][01] 204( .*)?\"))return \"ok\";\n  if(v.matches(\"HTTP/1[.][01] [0-9]{3}( .*)?\"))return \"status_\"+v.substring(9,12);\n  return \"malformed_status\";\n }\n String freshHttp(){\n  final long start=SystemClock.elapsedRealtime(),gate=go;String phase=\"connect\",outcome;"
+    ],
+    [
+      "try(Socket s=sock()){s.setSoTimeout(3500);s.getOutputStream().write(",
+      "try(Socket s=sock()){s.setSoTimeout(3500);phase=\"write\";s.getOutputStream().write("
+    ],
+    [
+      "String v=new BufferedReader(new InputStreamReader(s.getInputStream(),StandardCharsets.US_ASCII)).readLine();return v!=null&&v.matches(\"HTTP/1[.][01] 204( .*)?\")?\"ok\":\"failed_code\";",
+      "phase=\"read\";String v=new BufferedReader(new InputStreamReader(s.getInputStream(),StandardCharsets.US_ASCII)).readLine();outcome=firstHttpStatus(v);"
+    ],
+    [
+      "}catch(Exception e){return \"failed_\"+e.getClass().getSimpleName();}}\n String freshUdp(){",
+      "}catch(Exception e){outcome=phase+\"_\"+e.getClass().getSimpleName();}\n  if(\"ok\".equals(outcome))return \"ok\";\n  return \"failed_\"+outcome+\":start_after_gate_ms=\"+(gate<0?-1:start-gate)+\":duration_ms=\"+(SystemClock.elapsedRealtime()-start);\n }\n String freshUdp(){"
+    ]
+  ]
+}
