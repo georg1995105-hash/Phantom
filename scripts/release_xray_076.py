@@ -51,19 +51,48 @@ def verify(path, kind):
                 require(digest(f) == expected, "Incorrect ELF: " + p)
     print("Verified 4 reviewed Xray ELF files in " + kind)
 
+class MissingRecord(Exception):
+    """The API returned an explicit HTTP 404, not a local CLI/transport failure."""
+
+
 def api(path):
-    return json.loads(subprocess.check_output(["gh", "api", "repos/" + REPO + "/" + path]))
+    res = subprocess.run(["gh", "api", "--include", "repos/" + REPO + "/" + path],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    headers, gap, body = res.stdout.partition("\n\n")
+    status = re.fullmatch(r"HTTP/\d+(?:\.\d+)?\s+([0-9]{3})(?:\s+[^\r\n]*)?",
+                          headers.split("\n", 1)[0].strip())
+    require(gap and status, "No authenticated GitHub response status")
+    if res.returncode and status[1] == "404" and json.loads(body).get("message") == "Not Found":
+        raise MissingRecord(path)
+    require(res.returncode == 0 and status[1] == "200", "Unexpected GitHub metadata response")
+    return json.loads(body)
+
+
+def retained(path):
+    try:
+        return api(path)
+    except MissingRecord:
+        # GitHub sometimes masks missing permissions as 404. Demonstrate read access
+        # to this repository's Actions metadata before taking the reconstruction path.
+        listing = api("actions/runs?per_page=1")
+        require(isinstance(listing.get("workflow_runs"), list) and
+                isinstance(listing.get("total_count"), int), "Cannot verify Actions read access")
+        return None
 
 def fetch(path):
     # This function is called only in the unsigned build job; use an Actions-read credential.
     require(os.environ["GITHUB_REPOSITORY"] == REPO, "Unexpected repository")
-    run = api(f"actions/runs/{RUN}")
+    run = retained(f"actions/runs/{RUN}")
+    if run is None:
+        return "rebuild"
     require((run["head_sha"], run["path"], run["event"], run["status"], run["conclusion"],
              run["head_repository"]["full_name"]) ==
             (HEAD, WORKFLOW, "push", "completed", "success", REPO), "Unexpected native build provenance")
     # The reviewed delivery is intentionally short-lived. If it was removed, only
     # a deterministic reconstruction from the approved public source is allowed.
-    data = api(f"actions/runs/{RUN}/artifacts?name={NAME}&per_page=100")
+    data = retained(f"actions/runs/{RUN}/artifacts?name={NAME}&per_page=100")
+    if data is None:
+        return "rebuild"
     require(data["total_count"] == len(data["artifacts"]) <= 1, "Ambiguous delivery")
     if not data["artifacts"]:
         return "rebuild"
