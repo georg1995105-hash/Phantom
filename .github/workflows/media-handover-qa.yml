@@ -92,7 +92,7 @@ jobs:
           done
           exit 1
 
-      - name: XHTTP ordinary Android app: switch actual underlying network; old and new HTTP and UDP on each route
+      - name: XHTTP ordinary Android app - switch actual underlying network; old and new HTTP and UDP on each route
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: "37.0"
