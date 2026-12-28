@@ -36,7 +36,7 @@ def report_crash(kind, error, traceback):
 sys.excepthook = report_crash
 
 
-def node(label, attempts=8, allow_legacy_update_prompt=False, *, forbidden=None):
+def node(label, attempts=8, allow_legacy_update_prompt=False, *, forbidden=None, historical=None):
     launcher_recovered = False
     legacy_prompt_dismissed = False
     root = None
@@ -60,14 +60,15 @@ def node(label, attempts=8, allow_legacy_update_prompt=False, *, forbidden=None)
                 return item
         visible_text = " ".join((item.get("text") or "") for item in root.iter("node"))
         if allow_legacy_update_prompt and not legacy_prompt_dismissed:
+            code, name = historical or (BASELINE_CODE, BASELINE_NAME)
             app_nodes = [item for item in root.iter("node") if item.get("package") == PACKAGE]
             texts = {item.get("text", "") for item in app_nodes}
             required = {"Обновление Phantom", "Позже", "Обновить"}
             versions = [match for text in texts if
                         (match := re.fullmatch(r"Версия (\d{1,3})\.(\d{1,3})\.(\d{1,3})", text))]
             if (required <= texts and len(versions) == 1 and
-                    tuple(map(int, versions[0].groups())) > tuple(map(int, BASELINE_NAME.split(".")))):
-                assert installed_version() == (BASELINE_CODE, BASELINE_NAME), "Historical OTA prompt is only expected on the baseline"
+                    tuple(map(int, versions[0].groups())) > tuple(map(int, name.split(".")))):
+                assert installed_version() == (code, name), "Historical OTA prompt is only expected on the baseline"
                 path = Path("upgrade-screens")
                 path.mkdir(exist_ok=True)
                 (path / "baseline-public-update-prompt.xml").write_text(ET.tostring(root, encoding="unicode"))
@@ -78,7 +79,7 @@ def node(label, attempts=8, allow_legacy_update_prompt=False, *, forbidden=None)
                 adb("shell", "input", "tap", str((left + right) // 2), str((top + bottom) // 2))
                 legacy_prompt_dismissed = True
                 print("Dismissed the observed public " + ".".join(versions[0].groups()) +
-                      f" update offer on baseline {BASELINE_NAME} via Later", flush=True)
+                      f" update offer on baseline {name} via Later", flush=True)
                 continue
         known_launcher = ("Pixel Launcher isn't responding" in visible_text or
                           "Quickstep isn't responding" in visible_text)
@@ -142,8 +143,8 @@ def verify_tun_transfer(host="198.18.0.1"):
           flush=True)
 
 
-def tap(label):
-    left, top, right, bottom = map(int, re.findall(r"\d+", node(label).get("bounds")))
+def tap(label, *, historical=None):
+    left, top, right, bottom = map(int, re.findall(r"\d+", node(label, allow_legacy_update_prompt=historical is not None, historical=historical).get("bounds")))
     adb("shell", "input", "tap", str((left + right) // 2), str((top + bottom) // 2))
 
 
@@ -748,9 +749,10 @@ if os.environ.get("PHANTOM_ACTIVE_UPGRADE"):
     fixture = json.loads(Path("app/src/androidTest/assets/peers.json").read_text())["VLESS-XHTTP"]
     adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY,
                             "-a", "android.intent.action.VIEW", "-d", fixture + "#LiveUpgrade"]))
-    node("LiveUpgrade", attempts=25)
-    tap("Подключить VPN")
-    node("Подключено", attempts=30)
+    baseline = (91, "0.3.64")
+    node("LiveUpgrade", attempts=25, allow_legacy_update_prompt=True, historical=baseline)
+    tap("Подключить VPN", historical=baseline)
+    node("Подключено", attempts=30, allow_legacy_update_prompt=True, historical=baseline)
     verify_tun_transfer()
     before = persisted_state()
     assert before["profile_sha256"] and before["since"] > 0
