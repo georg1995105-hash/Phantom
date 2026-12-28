@@ -11,6 +11,7 @@ import sys
 import zipfile
 
 SOURCE = "7df65131f00b121a306e5e4a5e28dc999207aa32"
+BETA_078 = "5c6f66e49f6f57270c6541c8f4f8973acf365007"
 SOURCE_077 = "1368cbbeb6928dfee23d8a5d30138b1add8d3672"
 AAR = "a7e4965a79b65cd4160f822b6cc8d82162a02faba44027b27372d2e44eb9a4d7"
 SIZE = 164375146
@@ -117,6 +118,16 @@ def fetch(path):
     verify(Path("app/libs/libv2ray.aar"), "aar")
     return "pinned"
 
+def require_private_beta():
+    inputs = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["inputs"]
+    require(inputs.get("source_sha") == BETA_078 and
+            str(inputs.get("standalone_beta")).lower() == "true" and
+            str(inputs.get("private_candidate")).lower() == "true" and
+            str(inputs.get("publish_release")).lower() == "false" and
+            inputs.get("release_channel") == "stable",
+            "Diagnostics source is approved only for standalone private Beta")
+
+
 def main(argv):
     mode, arg = argv[1:]
     if mode == "verify-apk":
@@ -124,7 +135,13 @@ def main(argv):
         # Reuse must not promote an unrelated pre-existing .76 archive from a different source.
         aapt = Path(os.environ["ANDROID_HOME"]) / "build-tools/35.0.0/aapt"
         line = subprocess.check_output([str(aapt), "dump", "badging", str(apk)], text=True).splitlines()[0]
-        if " versionName='0.3.76'" in line or os.environ["SOURCE_SHA"] == SOURCE:
+        if os.environ["SOURCE_SHA"] == BETA_078 or " versionName='0.3.78'" in line:
+            require_private_beta()
+            require(os.environ["SOURCE_SHA"] == BETA_078 and
+                    re.match(r"package: name='xyz\.wraithnet\.phantom\.beta' versionCode='105' versionName='0\.3\.78'(?: |$)", line),
+                    "Unexpected diagnostics Beta package, version or source")
+            verify(apk, "apk")
+        elif " versionName='0.3.76'" in line or os.environ["SOURCE_SHA"] == SOURCE:
             require(os.environ["SOURCE_SHA"] == SOURCE and
                     re.match(r"package: name='xyz\.wraithnet\.phantom(?:\.beta)?' versionCode='103' versionName='0\.3\.76'(?: |$)", line),
                     "Release source, package, or version mismatch")
@@ -137,13 +154,15 @@ def main(argv):
     elif mode == "select":
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
         require(os.environ["SOURCE_SHA"] == head, "Source checkout mismatch")
-        if head in (SOURCE, SOURCE_077):
+        if head == BETA_078:
+            require_private_beta()
+        if head in (SOURCE, SOURCE_077, BETA_078):
             Path("app/libs").mkdir(parents=True, exist_ok=True)
             selected = fetch(Path(arg))
         else:
             gradle = Path("app/build.gradle.kts").read_text()
             require(not Path("tools/mobile-xhttp/native/apply.py").exists() and
-                    not re.search(r'^\s*versionName\s*=\s*"0\.3\.(?:76|77)"\s*$', gradle, re.M),
+                    not re.search(r'^\s*versionName\s*=\s*"0\.3\.(?:76|77|78)"\s*$', gradle, re.M),
                     "This source requires an explicit reviewed Xray engine lock")
             selected = "upstream"
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
