@@ -1419,6 +1419,7 @@ fun HomeScreen(
                     }
                 }
                 Destination.SETTINGS -> PhantomSettings(
+                    vpnStatus = vpnStatus, activeDigest = activeProfileDigest, sessionStart = connectedSinceElapsed,
                     onThemeChange = onThemeChange,
                     openBackupRequest = openBackupFromOta,
                     onBackupRequestHandled = { openBackupFromOta = false },
@@ -2031,6 +2032,7 @@ internal fun dateLabel(seconds: Long): String =
 
 @Composable
 private fun PhantomSettings(
+    vpnStatus: String, activeDigest: String?, sessionStart: Long,
     onThemeChange: (PhantomThemeMode) -> Unit,
     onCheckAppUpdate: () -> Unit,
     onOpenWebsite: () -> Unit,
@@ -2104,6 +2106,7 @@ private fun PhantomSettings(
     var fragment by remember { mutableStateOf(FragmentationOptions.load(context)) }
     var fragmentMessage by remember { mutableStateOf<String?>(null) }
     var showLog by remember { mutableStateOf(false) }
+    var showCheck by remember { mutableStateOf(false) }
     var showPing by remember { mutableStateOf(false) }
     var showApps by remember { mutableStateOf(false) }
     var showDns by remember { mutableStateOf(false) }
@@ -2125,6 +2128,8 @@ private fun PhantomSettings(
     var appsHasFocus by remember { mutableStateOf(false) }
     val connectionFocus = remember { FocusRequester() }
     val dnsFocus = remember { FocusRequester() }
+    val checkFocus = remember { FocusRequester() }
+    var checkHasFocus by remember { mutableStateOf(false) }
     val pingFocus = remember { FocusRequester() }
     val backgroundFocus = remember { FocusRequester() }
     var backgroundHasFocus by remember { mutableStateOf(false) }
@@ -2153,6 +2158,13 @@ private fun PhantomSettings(
         return
     }
     if (showLog) { DiagnosticsScreen(onBack = { showLog = false; restoreAboutFocus = "log" }); return }
+    if (showCheck) {
+        NetworkCheckScreen(vpnStatus, activeDigest, sessionStart) {
+            showCheck = false
+            restoreTvFocus = "check"
+        }
+        return
+    }
     if (showPing) { PingSettingsScreen(onBack = { showPing = false; restoreTvFocus = "ping" }); return }
     if (showApps) { AppRoutingScreen(onBack = { showApps = false; restoreTvFocus = "apps" }); return }
     if (showDns) { DnsSettingsScreen(onBack = { showDns = false; restoreTvFocus = "dns" }); return }
@@ -2254,7 +2266,7 @@ private fun PhantomSettings(
         // BACK may collapse the network group on some TV firmware before the
         // child handler disposes its screen. Without reopening it there is no
         // DNS/ping focus target to restore to.
-        if (destination == "dns" || destination == "ping") {
+        if (destination == "dns" || destination == "ping" || destination == "check") {
             if (group != "network") {
                 group = "network"
                 withFrameNanos { }
@@ -2263,7 +2275,7 @@ private fun PhantomSettings(
         // LazyColumn may not yet have mounted the target item after leaving a
         // child screen. A single request silently fails or targets the TV rail.
         val targetIndex = when (destination) {
-            "network", "dns", "ping" -> 0
+            "network", "dns", "ping", "check" -> 0
             "theme", "apps" -> 1
             "backup", "background" -> 2
             else -> 3
@@ -2276,6 +2288,7 @@ private fun PhantomSettings(
                     "network" -> connectionFocus.requestFocus()
                     "dns" -> dnsFocus.requestFocus()
                     "ping" -> pingFocus.requestFocus()
+                    "check" -> checkFocus.requestFocus()
                     "theme" -> themeFocus.requestFocus()
                     "apps" -> appsFocus.requestFocus()
                     "background" -> backgroundFocus.requestFocus()
@@ -2292,6 +2305,7 @@ private fun PhantomSettings(
                 "network" -> connectionHasFocus
                 "dns" -> dnsHasFocus
                 "ping" -> pingHasFocus
+                "check" -> checkHasFocus
                 "theme" -> themeHasFocus
                 "apps" -> appsHasFocus
                 "background" -> backgroundHasFocus
@@ -2337,6 +2351,12 @@ private fun PhantomSettings(
                             .onFocusChanged { pingHasFocus = it.hasFocus }) {
                         pingHasFocus = false
                         showPing = true
+                    }
+                    funActionRow("Диагностика сети", Icons.Default.NetworkCheck,
+                        modifier = Modifier.focusRequester(checkFocus)
+                            .onFocusChanged { checkHasFocus = it.hasFocus }) {
+                        checkHasFocus = false
+                        showCheck = true
                     }
                     // A normal VPN app cannot enable Android's system lockdown itself.
                     // Open its real controls instead of displaying a misleading switch.
