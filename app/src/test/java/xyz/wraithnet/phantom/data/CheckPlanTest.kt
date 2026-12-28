@@ -2,6 +2,10 @@ package xyz.wraithnet.phantom.data
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.IOException
@@ -58,6 +62,33 @@ class CheckPlanTest {
         } catch (_: CancellationException) {
             assertEquals(1, requests)
         }
+    }
+
+    @Test fun changeDuringProgressDoesNotSend() = runBlocking {
+        var valid = true
+        try {
+            CheckPlan.run(CheckPlan.steps(false, true), { valid }, { _, _ -> valid = false }) {
+                error("route changed")
+            }
+            fail("stale run")
+        } catch (_: CheckInterrupted) {
+            assertFalse(valid)
+        }
+    }
+
+    @Test fun parentCancellationStopsPendingRequest() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        var attempts = 0
+        val job = launch {
+            CheckPlan.run(CheckPlan.steps(true, true), { true }, { _, _ -> }) {
+                attempts++
+                started.complete(Unit)
+                awaitCancellation()
+            }
+        }
+        started.await()
+        job.cancelAndJoin()
+        assertEquals(1, attempts)
     }
 
     @Test fun partialFailureKeepsOtherMeasurements() = runBlocking {

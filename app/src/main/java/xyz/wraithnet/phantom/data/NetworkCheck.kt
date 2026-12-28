@@ -18,6 +18,7 @@ internal object NetworkCheck {
     suspend fun run(
         context: Context,
         digest: String?,
+        since: Long,
         direct: Boolean,
         progress: suspend (CheckStep, List<CheckReading>) -> Unit
     ): List<CheckReading> = withContext(Dispatchers.IO) {
@@ -29,9 +30,10 @@ internal object NetworkCheck {
         fun valid(): Boolean {
             if (cm.activeNetwork != network || cm.getNetworkCapabilities(network)
                     ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) != true) return false
-            if (route == null) return true
             val state = VpnRuntimeBridge.snapshot(context)
-            return state.available && !state.blocking && state.status == "connected" &&
+            if (!state.available || state.blocking) return false
+            if (route == null) return state.status == "disconnected" && state.profileDigest == null
+            return state.status == "connected" && state.connectedSince == since &&
                 state.profileDigest == digest && ActiveVpnSubscriptionProxy.isActive(context, route)
         }
 

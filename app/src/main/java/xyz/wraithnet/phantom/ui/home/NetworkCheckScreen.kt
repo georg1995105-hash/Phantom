@@ -11,6 +11,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.findViewTreeLifecycleOwner
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -29,44 +37,79 @@ internal fun NetworkCheckScreen(status: String, digest: String?, since: Long, on
     val visible = rememberUiVisible()
     // Leaving Settings, switching sessions or backgrounding discards this run and its consent.
     key(status, digest, since, visible) {
-        if (visible) CheckContent(status, digest, onBack)
+        if (visible) CheckContent(status, digest, since, onBack)
     }
 }
 
 @Composable
-private fun CheckContent(status: String, digest: String?, onBack: () -> Unit) {
+private fun CheckContent(status: String, digest: String?, since: Long, onBack: () -> Unit) {
     val context = LocalContext.current.applicationContext
     val profile = status == "connected" && !digest.isNullOrBlank()
     val ready = profile || status == "disconnected"
     var direct by remember { mutableStateOf(false) }
-    var running by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    var job by remember { mutableStateOf<Job?>(null) }
+    val running = job != null
     var readings by remember { mutableStateOf(emptyList<CheckReading>()) }
     var current by remember { mutableStateOf<CheckStep?>(null) }
     var note by remember { mutableStateOf("") }
     val steps = CheckPlan.steps(profile, direct)
 
-    if (running) LaunchedEffect(Unit) {
-        try {
-            val result = NetworkCheck.run(context, digest.takeIf { profile }, direct) { step, partial ->
-                withContext(Dispatchers.Main.immediate) {
-                    readings = partial
-                    current = step
+    fun stop() {
+        job?.cancel()
+        job = null
+        readings = emptyList()
+        current = null
+        note = "Проверка остановлена"
+    }
+    val lifecycle = LocalView.current.findViewTreeLifecycleOwner()?.lifecycle
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                if (job != null) stop()
+                direct = false
+                readings = emptyList()
+                note = ""
+            }
+        }
+        lifecycle?.addObserver(observer)
+        onDispose {
+            lifecycle?.removeObserver(observer)
+            job?.cancel()
+        }
+    }
+    fun start() {
+        if ((!profile && !direct) || !ready || job != null || lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) != true) return
+        val compare = direct
+        val task = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val result = NetworkCheck.run(context, digest.takeIf { profile }, since, compare) { step, partial ->
+                    withContext(Dispatchers.Main.immediate) {
+                        readings = partial
+                        current = step
+                    }
+                }
+                readings = result
+                note = "Ответов HTTPS 204: ${result.count { it.millis != null }} из ${result.size}"
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: CheckInterrupted) {
+                readings = emptyList()
+                note = "Сеть или профиль недоступны либо изменились. Повторите проверку."
+            } catch (_: Exception) {
+                readings = emptyList()
+                note = "Проверка прервана. Попробуйте ещё раз."
+            } finally {
+                if (job === coroutineContext[Job]) {
+                    current = null
+                    job = null
                 }
             }
-            readings = result
-            note = "Ответов HTTPS 204: ${result.count { it.millis != null }} из ${result.size}"
-        } catch (cancel: CancellationException) {
-            throw cancel
-        } catch (_: CheckInterrupted) {
-            readings = emptyList()
-            note = "Сеть или профиль недоступны либо изменились. Повторите проверку."
-        } catch (_: Exception) {
-            readings = emptyList()
-            note = "Проверка прервана. Попробуйте ещё раз."
-        } finally {
-            current = null
-            running = false
         }
+        readings = emptyList()
+        note = ""
+        job = task
+        task.start()
     }
 
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
@@ -96,14 +139,11 @@ private fun CheckContent(status: String, digest: String?, onBack: () -> Unit) {
                     direct = it
                     readings = emptyList()
                     note = ""
-                }, modifier = Modifier.tvFocusRing())
+                }, modifier = Modifier.testTag("check-direct").tvFocusRing())
             }
             Button(enabled = ready && steps.isNotEmpty(), modifier = Modifier.fillMaxWidth().tvFocusRing(),
                 onClick = {
-                    readings = emptyList()
-                    current = null
-                    note = if (running) "Проверка остановлена" else ""
-                    running = !running
+                    if (job != null) stop() else start()
                 }) {
                 Text(when {
                     running -> "Остановить"

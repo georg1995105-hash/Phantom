@@ -40,6 +40,8 @@ internal object CheckPlan {
             currentCoroutineContext().ensureActive()
             if (!valid()) throw CheckInterrupted()
             progress(step, readings.toList())
+            currentCoroutineContext().ensureActive()
+            if (!valid()) throw CheckInterrupted()
             val elapsed = try {
                 withTimeoutOrNull(TIMEOUT_MS.toLong()) { request(step) }
             } catch (cancel: CancellationException) {
