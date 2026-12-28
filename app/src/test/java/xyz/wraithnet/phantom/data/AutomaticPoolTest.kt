@@ -37,6 +37,31 @@ class AutomaticPoolTest {
 
     private val exactPool = pool.replace("""["x"]""", """["x1","x2","x3","x4"]""")
 
+    @Test fun variableReserveIsFirstPartyOnlyAndCannotDropRoutingConditions() {
+        val template = JSONObject(exactPool)
+        val routing = template.getJSONObject("routing")
+        routing.getJSONArray("balancers").getJSONObject(0).put("tag", "auto")
+        routing.put("rules", org.json.JSONArray("""[{"type":"field","network":"tcp,udp","balancerTag":"auto"}]"""))
+        template.getJSONArray("outbounds").remove(3)
+        routing.getJSONArray("balancers").getJSONObject(0).getJSONArray("selector").remove(3)
+        template.getJSONObject("burstObservatory").getJSONArray("subjectSelector").remove(3)
+        val reserve = ServerProfile("b", "Automatic", "xray", raw = template.toString())
+        fun backup(config: JSONObject, source: String = "https://sub2.wraithnet.xyz/testOnlyId016ABC"): ServerProfile? {
+            val manual = ServerProfile("a", "Manual", "xray", raw = config.put("remarks", "Manual").toString())
+            val sub = Subscription("owner", "Example", source, listOf(manual, reserve))
+            return VpnResumeProfile.stallBackup(listOf(sub), manual.raw, sub.id, VpnResumeProfile.key(sub, manual))
+        }
+        assertEquals(reserve, backup(JSONObject(reserve.raw)))
+        assertNull(backup(JSONObject(reserve.raw), "https://example.org/list"))
+        assertNull(backup(JSONObject(reserve.raw).put("dns", JSONObject())))
+        val conditional = JSONObject(reserve.raw)
+        conditional.getJSONObject("routing").getJSONArray("rules").getJSONObject(0).put("port", "443")
+        assertNull(backup(conditional))
+        val different = JSONObject(reserve.raw)
+        different.getJSONObject("routing").put("domainStrategy", "IPIfNonMatch")
+        assertNull(backup(different))
+    }
+
     @Test fun reserveRequiresTheExactCommittedOwnerAndOneDistinctAutomaticProfile() {
         val routed = exactPool.replace(""""balancers":[{""",
             """"rules":[{"type":"field","network":"tcp,udp","balancerTag":"auto"}],"balancers":[{"tag":"auto",""")

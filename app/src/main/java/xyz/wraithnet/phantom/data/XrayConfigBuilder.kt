@@ -413,6 +413,19 @@ object XrayConfigBuilder {
     internal fun tuneAutomaticPool(
         root: JSONObject, autoRates: Map<String, Long> = emptyMap(),
         onAutoPool: ((Set<String>) -> Unit)? = null,
+    ) = inspectAutomaticPool(root, autoRates, 4..4, onAutoPool)
+
+    // Validate a disposable copy. Do not tune the live configuration or change
+    // speed sampling for providers with a different number of endpoints.
+    internal fun acceptsReserve(root: JSONObject, firstParty: Boolean): Boolean {
+        var matched = false
+        inspectAutomaticPool(root, emptyMap(), if (firstParty) 2..16 else 4..4) { matched = true }
+        return matched
+    }
+
+    private fun inspectAutomaticPool(
+        root: JSONObject, autoRates: Map<String, Long>, sizes: IntRange,
+        onAutoPool: ((Set<String>) -> Unit)?,
     ) {
         if (!root.optString("remarks").contains("Автовыбор", ignoreCase = true)) return
         val pool = root.optJSONObject("routing")?.optJSONArray("balancers")
@@ -440,12 +453,12 @@ object XrayConfigBuilder {
                 item.optJSONObject("streamSettings")?.optString("network") != "xhttp") return
             if (!members.add(tag)) return
         }
-        if (!blockedFallback || members.size != 4) return
+        if (!blockedFallback || members.size !in sizes) return
         ping.put("sampling", 3)
         settings.put("tolerance", 0.34)
         // Speed hints are opt-in only for an unambiguous four-selector pool.
         // Match tags exactly and keep arbitrary provider data out of Binder and regexes.
-        if (selectors.length() != 4) return
+        if (selectors.length() != members.size) return
         val safe = Regex("[A-Za-z0-9_-]{1,64}")
         if (members.any { !safe.matches(it) } ||
             (0 until selectors.length()).map { selectors.optString(it) }.toSet() != members) return

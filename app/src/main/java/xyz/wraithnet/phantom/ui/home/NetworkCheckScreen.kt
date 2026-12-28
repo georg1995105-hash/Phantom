@@ -5,7 +5,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -115,7 +115,7 @@ private fun CheckContent(status: String, digest: String?, since: Long, onBack: (
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack, modifier = Modifier.tvFocusRing()) {
-                Icon(Icons.Default.ArrowBack, "Назад")
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, "Назад")
             }
             Text("Диагностика сети", style = MaterialTheme.typography.titleLarge)
         }

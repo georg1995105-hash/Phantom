@@ -42,14 +42,14 @@ internal object VpnResumeProfile {
         val owner = items.singleOrNull { it.id == ownerId } ?: return null
         val active = resolve(items, raw, ownerId, binding) ?: return null
         if (active.raw != raw) return null
+        val firstParty = SubscriptionFetcher.usesProviderJson(owner.source)
         val target = owner.servers.filter { it.scheme.lowercase() in setOf("xray", "json") }
             .singleOrNull { server ->
                 if (!server.raw.contains("Автовыбор", ignoreCase = true)) return@singleOrNull false
                 runCatching {
-                    var matched = false
                     val candidate = org.json.JSONObject(server.raw)
-                    XrayConfigBuilder.tuneAutomaticPool(candidate) { matched = true }
-                    matched && sameRoutingPolicy(org.json.JSONObject(raw), candidate)
+                    XrayConfigBuilder.acceptsReserve(candidate, firstParty) &&
+                        sameRoutingPolicy(org.json.JSONObject(raw), candidate)
                 }.getOrDefault(false)
             } ?: return null
         if (target.id == active.id || target.raw == raw ||
@@ -78,8 +78,14 @@ internal object VpnResumeProfile {
         }
         val routes = policyOutbounds(backup)
         if ("block" !in routes || routes != policyOutbounds(active)) return false
+        val originalRouting = active.getJSONObject("routing")
+        // A DNS or domain-resolution change may redirect exceptions even with identical rules.
+        if (active.opt("dns")?.toString() != backup.opt("dns")?.toString()) return false
+        for (key in listOf("domainStrategy", "domainMatcher")) {
+            if (routing.opt(key) != originalRouting.opt(key)) return false
+        }
         val rules = routing.getJSONArray("rules")
-        val original = active.getJSONObject("routing").getJSONArray("rules")
+        val original = originalRouting.getJSONArray("rules")
         val last = rules.length() - 1
         if (tag.isBlank() || last < 0 || original.length() <= last) return false
         val end = rules.getJSONObject(last)
@@ -91,11 +97,16 @@ internal object VpnResumeProfile {
             if (rule.optString("outboundTag") !in routes ||
                 listOf("ip", "port", "domain", "protocol").none { rule.has(it) }) return false
         }
+        val covered = mutableSetOf<String>()
         for (i in last until original.length()) {
             val rule = original.getJSONObject(i)
-            if (rule.has("outboundTag") || rule.optString("balancerTag").isBlank()) return false
+            // Never drop a conditional exception when replacing the final route.
+            if (rule.length() != 3 || rule.optString("type") != "field" ||
+                rule.optString("network") !in setOf("tcp", "udp", "tcp,udp", "udp,tcp") ||
+                rule.optString("balancerTag").isBlank()) return false
+            covered.addAll(rule.getString("network").split(','))
         }
-        return true
+        return covered.containsAll(listOf("tcp", "udp"))
     }
 
     fun shouldStopOnDelete(deleting: String, activeOwner: String?, activeDigest: String?,
