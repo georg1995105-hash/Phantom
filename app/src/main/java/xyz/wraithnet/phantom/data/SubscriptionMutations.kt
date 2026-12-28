@@ -86,12 +86,13 @@ object SubscriptionMutations {
         val used = retained.filterNotNull().toMutableSet()
         // The same Phantom VPN profiles have identical remarks in the links
         // and Xray JSON responses. Match only unique names within this owner.
-        val oldByName = previous.groupBy { it.name }
-        val incomingByName = incoming.groupingBy { it.name }.eachCount()
+        fun labelKey(item: ServerProfile) = (if (matchProviderNames) "" else item.scheme) to item.name
+        val oldByName = previous.groupBy(::labelKey)
+        val incomingByName = incoming.groupingBy(::labelKey).eachCount()
         val matched = incoming.mapIndexed { index, profile ->
             retained[index]?.let { return@mapIndexed it }
-            val old = oldByName[profile.name]?.singleOrNull() ?: return@mapIndexed null
-            if (incomingByName[profile.name] != 1) return@mapIndexed null
+            val old = oldByName[labelKey(profile)]?.singleOrNull() ?: return@mapIndexed null
+            if (incomingByName[labelKey(profile)] != 1) return@mapIndexed null
             // A rotated link keeps its identity only under the same source and
             // explicit, unambiguous label. Host and positional defaults are not labels.
             if (!matchProviderNames && !(sameSource && old.scheme == profile.scheme &&
@@ -110,7 +111,7 @@ object SubscriptionMutations {
 
     private fun explicitLabel(profile: ServerProfile): Boolean {
         if (profile.name.isBlank() || !profile.raw.startsWith(profile.scheme + "://", ignoreCase = true)) return false
-        val label = ShareLinkCodec.fragment(profile.raw)
+        val label = ShareLinkCodec.fragment(profile.raw)?.takeIf(String::isNotBlank)
             ?: if (profile.scheme == "vmess") runCatching {
                 ShareLinkCodec.vmess(profile.raw).optString("ps")
             }.getOrNull() else null

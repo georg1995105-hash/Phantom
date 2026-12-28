@@ -41,6 +41,20 @@ class LinkRotationTest {
         }
     }
 
+    @Test fun distinctProtocolsAndVmessDisplayNamesRemainIndependent() {
+        val other = old.replace("vless:", "trojan:")
+        val a = parse(old, other)
+        val after = refresh(a, parse(other, rotated))
+        assertEquals(a.servers.map { it.id }.reversed(), after.servers.map { it.id })
+        fun vmess(host: String): String {
+            val json = """{"ps":"DE","add":"$host","port":443}"""
+            return "vmess://" + java.util.Base64.getEncoder().encodeToString(json.toByteArray()) + "#%20"
+        }
+        val before = parse(vmess("one.example"))
+        val next = refresh(before, parse(vmess("two.example")))
+        assertEquals(before.servers.single().id, next.servers.single().id)
+    }
+
     @Test fun collidingNamesDoNotReclaimARemovedProfile() {
         val a = parse(first.replace("#FI", "#Aa"))
         val b = parse(first.replace("#FI", "#BB"))
