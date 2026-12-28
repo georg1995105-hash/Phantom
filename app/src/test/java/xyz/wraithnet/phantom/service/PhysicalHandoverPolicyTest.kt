@@ -6,6 +6,26 @@ import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class PhysicalHandoverPolicyTest {
+    @Test fun losingOldWifiDuringAnUnsettledDefaultDoesNotDiscardTheObserver() {
+        val cell = "17|rmnet0"
+        assertEquals(PhysicalHandoverPolicy.Loss.WAIT,
+            PhysicalHandoverPolicy.observeLoss("17", cell, null) { error("no usable path") })
+        // A short gap ends before the default callback settles, so no replacement job is scheduled.
+        assertEquals(PhysicalHandoverPolicy.Decision.IGNORE,
+            PhysicalHandoverPolicy.decide(true, true, cell, cell))
+        assertEquals(PhysicalHandoverPolicy.Loss.NOTIFY,
+            PhysicalHandoverPolicy.observeLoss("17", cell, cell) { true })
+    }
+
+    @Test fun noSignalForOverlapUnknownPathOrSupersededDestination() {
+        val wait = PhysicalHandoverPolicy.Loss.WAIT
+        assertEquals(wait, PhysicalHandoverPolicy.observeLoss("17", null, "17") { true })
+        assertEquals(wait, PhysicalHandoverPolicy.observeLoss("17", "17", "18") { true })
+        assertEquals(wait, PhysicalHandoverPolicy.observeLoss("17", "17", "17") { false })
+        assertEquals(PhysicalHandoverPolicy.Loss.STALE,
+            PhysicalHandoverPolicy.observeLoss("17", "18", "17") { error("stale") })
+    }
+
     @Test fun oneRetryOnlyForTheObservedCurrentRouteAndCommand() {
         assertTrue(PhysicalHandoverPolicy.shouldRetry(true, "mobile", "mobile", true))
         assertFalse(PhysicalHandoverPolicy.shouldRetry(true, "mobile", null, true))

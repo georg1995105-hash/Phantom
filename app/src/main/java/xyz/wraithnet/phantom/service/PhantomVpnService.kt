@@ -197,6 +197,9 @@ class PhantomVpnService : VpnService() {
             val cm = getSystemService(ConnectivityManager::class.java)
             val signals = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
             val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (network.toString() == newId) signals.trySend(Unit)
+                }
                 override fun onLost(network: Network) {
                     if (network.toString() == oldId) signals.trySend(Unit)
                 }
@@ -207,18 +210,20 @@ class PhantomVpnService : VpnService() {
             // Passive callback, not requestNetwork: no radio is brought up or kept alive.
             val registered = runCatching { cm.registerNetworkCallback(request, cb) }.isSuccess
             try {
-                val deadline = SystemClock.elapsedRealtime() + 20_000L
+                val deadline = SystemClock.elapsedRealtime() + PhysicalHandoverPolicy.WATCH_MS
                 while (isActive && SystemClock.elapsedRealtime() < deadline) {
                     val finished = mutex.withLock {
-                        if (!running || !requested || destroyed || revokedByAndroid || engine !== controller ||
-                            commandEpoch.get() != epoch || lastPhysicalRoute?.substringBefore('|') != newId ||
-                            runCatching { physicalRoute()?.substringBefore('|') }.getOrNull() != newId) {
+                        fun current() = isActive && running && requested && !destroyed && !revokedByAndroid &&
+                            engine === controller && commandEpoch.get() == epoch && SystemClock.elapsedRealtime() < deadline
+                        if (!current()) return@withLock true
+                        val action = PhysicalHandoverPolicy.observeLoss(
+                            newId, lastPhysicalRoute, runCatching { physicalRoute() }.getOrNull()
+                        ) { runCatching { cm.allNetworks.none { it.toString() == oldId } }.getOrDefault(false) }
+                        if (action == PhysicalHandoverPolicy.Loss.NOTIFY && current() &&
+                            runCatching { physicalRoute()?.substringBefore('|') }.getOrNull() == newId) {
+                            engine.physicalXhttpHandover(serial)
                             true
-                        } else {
-                            val gone = runCatching { cm.allNetworks.none { it.toString() == oldId } }.getOrDefault(false)
-                            if (gone) engine.physicalXhttpHandover(serial)
-                            gone
-                        }
+                        } else action == PhysicalHandoverPolicy.Loss.STALE
                     }
                     if (finished) return@launch
                     withTimeoutOrNull(if (registered) 2_000L else 500L) { signals.receive() }
@@ -292,7 +297,7 @@ class PhantomVpnService : VpnService() {
                                 scheduleReconciliation()
                         }
                         PhysicalHandoverPolicy.Decision.NETWORK_LOST -> {
-                            mobileFlowJob?.cancel()
+                            // Keep the bounded observer if this same destination comes back.
                             controller?.let { active -> lastPhysicalRoute?.substringBefore('|')?.let { missingPhysical = active to it } }
                             // Fail closed: retain TUN while the physical route is unavailable.
                             interruptHealthyPeriod(SystemClock.elapsedRealtime())
@@ -1459,6 +1464,9 @@ class PhantomVpnService : VpnService() {
      * The next profile must not begin until the former Go worker has exited.
      */
     private fun stopLocked(report: Boolean = true, preserveBlocking: Boolean = false): Boolean {
+        mobileFlowJob?.cancel()
+        mobileFlowJob = null
+        missingPhysical = null
         automaticRates.clear()
         stallRecovery.cancel()
         handoverProgress = null

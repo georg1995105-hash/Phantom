@@ -15,6 +15,20 @@ import xyz.wraithnet.phantom.data.TrafficBytes
 internal object PhysicalHandoverPolicy {
     enum class Decision { IGNORE, BOOTSTRAP, PRESERVE_TUN, NETWORK_LOST }
 
+    enum class Loss { WAIT, STALE, NOTIFY }
+
+    // Android may report no active network between callbacks, even when the
+    // same destination is about to resume. Only a committed replacement
+    // supersedes the observer. The caller bounds its lifetime by WATCH_MS.
+    inline fun observeLoss(target: String, committed: String?, active: String?, gone: () -> Boolean): Loss =
+        when {
+            committed == null -> Loss.WAIT
+            committed.substringBefore('|') != target -> Loss.STALE
+            active?.substringBefore('|') != target -> Loss.WAIT
+            !gone() -> Loss.WAIT
+            else -> Loss.NOTIFY
+        }
+
     const val SETTLE_MS = 220L
     const val LINK_SETTLE_MS = 1_600L
     const val WATCH_MS = 20_000L
