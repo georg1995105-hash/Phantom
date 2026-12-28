@@ -258,8 +258,14 @@ if ipc_upgrade:
 if test_migration:
     assert snapshot()[0].get("beta_apk_updates", "false") == "false", "Legacy beta opt-in survived upgrade"
     print("Legacy beta preference cleared after upgrade", flush=True)
-if STANDALONE and Path("signed/source-commit.txt").read_text().strip() == "5c6f66e49f6f57270c6541c8f4f8973acf365007":
-    assert (code, version) == (105, "0.3.78")
+diagnostic_versions = {
+    "5c6f66e49f6f57270c6541c8f4f8973acf365007": (105, "0.3.78"),
+    "b6ce5c59c9d8c743cc85eab4effb359bf9d1a79f": (106, "0.3.79"),
+}
+if STANDALONE and (expected_beta := diagnostic_versions.get(Path("signed/source-commit.txt").read_text().strip())):
+    assert (code, version) == expected_beta
+    if code == 106:
+        assert beta_upgrade and baseline == (105, "0.3.78"), "Expected the previous diagnostic Beta"
     ui("Вкладка Настройки", click=True)
     ui("Подключение", scroll=True, click=True)
     ui("Диагностика сети", scroll=True, click=True)
@@ -273,13 +279,13 @@ if STANDALONE and Path("signed/source-commit.txt").read_text().strip() == "5c6f6
     adb("shell", "uiautomator", "dump", report)
     match = re.search(r"Ответов HTTPS 204: ([012]) из 2", adb("shell", "cat", report))
     assert match, "Expected two completed checks without direct fallback"
-    print("BETA_078_DIAGNOSTICS profile HTTPS 204 responses:", match[1], flush=True)
+    print("BETA_DIAGNOSTICS profile HTTPS 204 responses:", match[1], flush=True)
     adb("shell", "input", "keyevent", "KEYCODE_BACK")
     ui("Пинг серверов", scroll=True)
     ui("Вкладка Главная", click=True)
     ui("Подключено")
     assert active() == resumed, "Network check changed the active VPN session"
-    print("BETA_078_DIAGNOSTICS verified profile-only action, return, same session and TUN transfer", flush=True)
+    print("BETA_DIAGNOSTICS verified profile-only action, return, same session and TUN transfer", flush=True)
 if beta_upgrade:
     timed_switches(version, resumed)
 ui("Отключить VPN", click=True)

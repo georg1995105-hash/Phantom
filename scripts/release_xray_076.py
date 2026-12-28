@@ -11,6 +11,7 @@ import sys
 import zipfile
 
 SOURCE = "7df65131f00b121a306e5e4a5e28dc999207aa32"
+BETA_079 = "b6ce5c59c9d8c743cc85eab4effb359bf9d1a79f"
 BETA_078 = "5c6f66e49f6f57270c6541c8f4f8973acf365007"
 SOURCE_077 = "1368cbbeb6928dfee23d8a5d30138b1add8d3672"
 AAR = "a7e4965a79b65cd4160f822b6cc8d82162a02faba44027b27372d2e44eb9a4d7"
@@ -120,7 +121,7 @@ def fetch(path):
 
 def require_private_beta():
     inputs = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["inputs"]
-    require(inputs.get("source_sha") == BETA_078 and
+    require(inputs.get("source_sha") == os.environ["SOURCE_SHA"] in (BETA_078, BETA_079) and
             str(inputs.get("standalone_beta")).lower() == "true" and
             str(inputs.get("private_candidate")).lower() == "true" and
             str(inputs.get("publish_release")).lower() == "false" and
@@ -141,6 +142,12 @@ def main(argv):
                     re.match(r"package: name='xyz\.wraithnet\.phantom\.beta' versionCode='105' versionName='0\.3\.78'(?: |$)", line),
                     "Unexpected diagnostics Beta package, version or source")
             verify(apk, "apk")
+        elif os.environ["SOURCE_SHA"] == BETA_079 or " versionName='0.3.79'" in line:
+            require_private_beta()
+            require(os.environ["SOURCE_SHA"] == BETA_079 and
+                    re.match(r"package: name='xyz\.wraithnet\.phantom\.beta' versionCode='106' versionName='0\.3\.79'(?: |$)", line),
+                    "Unexpected diagnostics Beta package, version or source")
+            verify(apk, "apk")
         elif " versionName='0.3.76'" in line or os.environ["SOURCE_SHA"] == SOURCE:
             require(os.environ["SOURCE_SHA"] == SOURCE and
                     re.match(r"package: name='xyz\.wraithnet\.phantom(?:\.beta)?' versionCode='103' versionName='0\.3\.76'(?: |$)", line),
@@ -154,15 +161,15 @@ def main(argv):
     elif mode == "select":
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
         require(os.environ["SOURCE_SHA"] == head, "Source checkout mismatch")
-        if head == BETA_078:
+        if head in (BETA_078, BETA_079):
             require_private_beta()
-        if head in (SOURCE, SOURCE_077, BETA_078):
+        if head in (SOURCE, SOURCE_077, BETA_078, BETA_079):
             Path("app/libs").mkdir(parents=True, exist_ok=True)
             selected = fetch(Path(arg))
         else:
             gradle = Path("app/build.gradle.kts").read_text()
             require(not Path("tools/mobile-xhttp/native/apply.py").exists() and
-                    not re.search(r'^\s*versionName\s*=\s*"0\.3\.(?:76|77|78)"\s*$', gradle, re.M),
+                    not re.search(r'^\s*versionName\s*=\s*"0\.3\.(?:76|77|78|79)"\s*$', gradle, re.M),
                     "This source requires an explicit reviewed Xray engine lock")
             selected = "upstream"
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
