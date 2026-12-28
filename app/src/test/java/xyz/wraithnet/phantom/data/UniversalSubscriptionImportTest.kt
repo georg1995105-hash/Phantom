@@ -62,6 +62,22 @@ class UniversalSubscriptionImportTest {
         assertTrue(subscription.servers.all { ProtocolSupport.isSupported(it.scheme) })
     }
 
+    @Test fun undecodableVmessAndShadowsocksCannotReplaceAWorkingFeed() {
+        val broken = listOf("vmess://%%%#DE", "ss://broken#DE")
+        for (line in broken) {
+            assertThrows(IllegalArgumentException::class.java) { SubscriptionParser.parse(line) }
+        }
+        fun b64(value: String) = Base64.getEncoder().encodeToString(value.toByteArray())
+        val good = listOf(
+            "vmess://" + b64("""{"add":"vm.example","id":"123","ps":"DE"}"""),
+            "ss://" + b64("aes-256-gcm:secret") + "@ss.example:8388",
+            "ss://" + b64("aes-256-gcm:secret@legacy.example:8388"),
+            vless,
+        )
+        val feed = b64((broken + good).joinToString("\n"))
+        assertEquals(good, SubscriptionParser.parse(feed).servers.map { it.raw })
+    }
+
     @Test fun unknownProtocolsAreNotMisrepresentedAsSupported() {
         val unsupported = "tuic://password@not-supported.example.org:443"
         assertThrows(IllegalArgumentException::class.java) {

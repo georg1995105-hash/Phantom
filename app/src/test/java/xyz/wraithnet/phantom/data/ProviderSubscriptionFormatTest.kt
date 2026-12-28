@@ -89,6 +89,24 @@ class ProviderSubscriptionFormatTest {
         ProviderSubscriptionFormat.requirePreserved(null, links)
     }
 
+    @Test fun mixedRefreshKeepsEachJsonProfileIncludingDuplicateNames() {
+        val link = "vless://id@192.0.2.1:443#FI"
+        fun feed(vararg rows: Any) = SubscriptionParser.parse(
+            rows.fold(JSONArray()) { array, row -> array.put(row) }.toString())
+        val saved = feed(config("DE"), link, config("DE"))
+        ProviderSubscriptionFormat.requirePreserved(saved, saved.servers)
+        val rotated = config("DE").put("dns", JSONObject().put("servers", JSONArray().put("8.8.8.8")))
+        ProviderSubscriptionFormat.requirePreserved(saved, feed(link, rotated, config("DE")).servers)
+        for (next in listOf(feed(link), feed(config("DE"), link), feed(config("DE"), config("US"), link))) {
+            assertThrows(IllegalArgumentException::class.java) {
+                ProviderSubscriptionFormat.requirePreserved(saved, next.servers)
+            }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ProviderSubscriptionFormat.requirePreserved(feed(config("DE")), saved.servers)
+        }
+    }
+
     @Test fun mixedThirdPartyLinksAndBase64RemainUsableWithoutAJsonEndpoint() {
         val text = "vless://id@192.0.2.1:443#A\n" +
             "hysteria2://secret@192.0.2.2:443#B\n" +

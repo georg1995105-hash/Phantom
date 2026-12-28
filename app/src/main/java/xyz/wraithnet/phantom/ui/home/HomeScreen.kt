@@ -76,6 +76,7 @@ import xyz.wraithnet.phantom.data.ActiveVpnSubscriptionProxy
 import xyz.wraithnet.phantom.data.SubscriptionFetcher
 import xyz.wraithnet.phantom.data.SubscriptionDevicesApi
 import xyz.wraithnet.phantom.data.SubscriptionRefreshErrors
+import xyz.wraithnet.phantom.data.SubscriptionRefresh
 import xyz.wraithnet.phantom.data.LatencyProbe
 import xyz.wraithnet.phantom.data.VpnEventLog
 import xyz.wraithnet.phantom.service.physicalNetwork
@@ -744,30 +745,25 @@ fun HomeScreen(
         if (item.id in refreshing) return
         lastAttempt[item.id] = System.currentTimeMillis()
         refreshing = refreshing + item.id
-        // The subscription can belong to ANY provider. The country being tested
-        // is the selected, actually running VPN profile, not the subscription owner.
-        val activeNode = activeMatch?.second
         val checkingNode = !quiet && PhantomVpnService.isTunnelActive(vpnStatus)
         val message = try {
-            if (!quiet && vpnStatus == PhantomVpnService.STATUS_STARTING) {
-                error("Подключение VPN ещё не завершено")
+            // Commit only a fully prepared result. A timeout must not interrupt storage.
+            val updated = SubscriptionRefresh.withBudget(manual = !quiet) {
+                val vpnRoute = if (quiet) null else withContext(Dispatchers.IO) {
+                    SubscriptionRefresh.route(context, vpnStatus, activeProfileDigest, connectedSinceElapsed)
+                }
+                val remote = SubscriptionFetcher.download(
+                    context, item.source, withContext(Dispatchers.IO) { store.deviceId(item.source) }, item,
+                    vpnRoute = vpnRoute, manual = !quiet)
+                val refreshed = withContext(Dispatchers.Default) {
+                    val parsed = SubscriptionParser.parse(remote.body, item.customTitle ?: remote.title ?: item.title)
+                    SubscriptionMutations.downloaded(parsed, remote, item.source, item)
+                }
+                if (vpnRoute != null && !withContext(Dispatchers.IO) {
+                        ActiveVpnSubscriptionProxy.isActive(context, vpnRoute)
+                    }) error("VPN сменился во время обновления")
+                refreshed
             }
-            val vpnRoute = if (checkingNode) {
-                ActiveVpnSubscriptionProxy.forProfile(context, activeNode?.raw.orEmpty())
-                    ?: error("Запущенная нода не соответствует выбранной")
-            } else null
-            // Never silently use the physical network when an active-node
-            // refresh fails. Background refreshes intentionally stay direct.
-            val remote = SubscriptionFetcher.download(
-                context, item.source, withContext(Dispatchers.IO) { store.deviceId(item.source) }, item, vpnRoute = vpnRoute,
-                manual = !quiet)
-            val parsed = withContext(Dispatchers.Default) {
-                SubscriptionParser.parse(remote.body, item.customTitle ?: remote.title ?: item.title)
-            }
-            if (vpnRoute != null && !ActiveVpnSubscriptionProxy.isActive(context, vpnRoute)) {
-                error("VPN сменился во время обновления")
-            }
-            val updated = SubscriptionMutations.downloaded(parsed, remote, item.source, item)
             persist { current ->
                 // Fail the manual action if its owner was deleted or its URL
                 // changed while downloading. Never report a false success.

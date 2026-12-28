@@ -83,6 +83,20 @@ class ActiveVpnRefreshNetworkTest {
                         "VPN process did not publish its authenticated route"
                     }
                     assertTrue(VpnRuntimeBridge.isActive(context, owned))
+                    var live = VpnRuntimeBridge.snapshot(context)
+                    while ((!live.running || live.connectedSince <= 0L) && SystemClock.elapsedRealtime() < deadline) {
+                        Thread.sleep(100)
+                        live = VpnRuntimeBridge.snapshot(context)
+                    }
+                    val refreshedRoute = SubscriptionRefresh.route(context, live.status,
+                        live.profileDigest, live.connectedSince)
+                    assertTrue(refreshedRoute == owned)
+                    assertTrue(runCatching {
+                        SubscriptionRefresh.route(context, live.status, live.profileDigest, live.connectedSince + 1L)
+                    }.isFailure)
+                    assertTrue(runCatching {
+                        SubscriptionRefresh.route(context, PhantomVpnService.STATUS_DISCONNECTED, null, 0L)
+                    }.isFailure)
                     assertNull(ActiveVpnSubscriptionProxy.forProfile(context, "vless://other"))
                     // UI-process credentials must never override the IPC owner.
                     ActiveVpnSubscriptionProxy.publish(destination.port, "fake", profile)

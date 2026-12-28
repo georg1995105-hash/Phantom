@@ -29,9 +29,15 @@ internal object ProviderSubscriptionFormat {
     }
 
     fun requirePreserved(previous: Subscription?, incoming: List<ServerProfile>) {
-        require(previous?.servers?.any { it.scheme == "xray" } != true ||
-            incoming.all { it.scheme == "xray" }) {
-            "Провайдер вернул только ссылки. Сохранённая JSON-конфигурация оставлена без изменений."
+        val saved = previous?.servers ?: return
+        if (saved.none { it.scheme == "xray" } || incoming.all { it.scheme == "xray" }) return
+        // Mixed feeds may rotate endpoints or reorder entries. Keep every saved
+        // JSON label (including duplicates) and never downgrade a JSON-only feed.
+        val counts = incoming.filter { it.scheme == "xray" }.groupingBy { it.name }.eachCount()
+        val required = saved.filter { it.scheme == "xray" }.groupingBy { it.name }.eachCount()
+        require(saved.any { it.scheme != "xray" } &&
+            required.all { (name, count) -> (counts[name] ?: 0) >= count }) {
+            "Провайдер не сохранил формат профилей. Сохранённая JSON-конфигурация оставлена без изменений."
         }
     }
 }

@@ -53,6 +53,9 @@ object SubscriptionParser {
         val fragment = ShareLinkCodec.fragment(line)
         val ss = if (scheme == "ss") runCatching { ShareLinkCodec.shadowsocks(line) }.getOrNull() else null
         val vmess = if (scheme == "vmess") runCatching { ShareLinkCodec.vmess(line) }.getOrNull() else null
+        // A decoded payload is mandatory in both Xray share-link builders.
+        // Skip broken entries without losing the usable siblings of a mixed feed.
+        if ((scheme == "ss" && ss == null) || (scheme == "vmess" && vmess == null)) return null
         val host = ss?.host ?: vmess?.optString("add") ?: uri?.host.orEmpty()
         val name = fragment?.takeIf(String::isNotBlank) ?: vmess?.optString("ps")?.takeIf(String::isNotBlank)
         require(name == null || name.length <= 4096) { "Название сервера слишком длинное" }
