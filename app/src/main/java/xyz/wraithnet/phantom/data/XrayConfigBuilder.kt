@@ -188,7 +188,7 @@ object XrayConfigBuilder {
         val routing = root.optJSONObject("routing") ?: JSONObject().also { root.put("routing", it) }
         routing.requireExactKeys("rules", "balancers")
         routing.requireExactKeys("script")
-        require(routing.optString("script").isEmpty()) { "Scripted routing cannot be attested" }
+        require(routing.isNull("script") || routing.optString("script").isEmpty()) { "Scripted routing cannot be attested" }
         val balancers = routing.optJSONArray("balancers") ?: JSONArray()
         val originalBalancers = (0 until balancers.length()).map(balancers::getJSONObject)
         originalBalancers.forEach { it.requireExactKeys("tag", "selector", "fallbackTag") }
@@ -214,7 +214,7 @@ object XrayConfigBuilder {
         for (rule in providerRules) {
             val owners = rule.xrayStringList("inboundTag")
             if (owners.isEmpty() || tunTag in owners) {
-                rules.put(egressRule(rule, probeTag, proven, proofBalancers, blockTag))
+                rules.put(egressRule(rule, listOf(probeTag), proven, proofBalancers, blockTag))
             }
         }
         rules.put(egressCatchAll(probeTag, if (defaultTag in proven) defaultTag else blockTag))
@@ -282,6 +282,8 @@ object XrayConfigBuilder {
             }
         }
 
+        val precedingOwners = mutableMapOf<JSONObject, MutableList<String>>()
+        val exitRules = mutableListOf<JSONObject>()
         // Grow from verified terminal routes; a cycle or unknown target never
         // enters the queue. The original balancing strategy and candidates stay intact.
         while (ready.isNotEmpty()) {
@@ -296,15 +298,21 @@ object XrayConfigBuilder {
                     .put("fallbackTag", outboundTag))
                 internalTags.add(outboundTag)
                 for (rule in loopback.precedingRules) {
-                    rules.put(egressRule(rule, inboundTag, proven, emptyMap(), blockTag))
+                    precedingOwners.getOrPut(rule) { mutableListOf() }.add(inboundTag)
                 }
-                rules.put(egressRule(loopback.exitRule, inboundTag, proven, accepted, blockTag))
-                rules.put(egressCatchAll(inboundTag, blockTag))
+                exitRules.add(egressRule(loopback.exitRule, listOf(inboundTag), proven, accepted, blockTag))
+                exitRules.add(egressCatchAll(inboundTag, blockTag))
                 val originalTag = source.getString("tag")
                 accepted[originalTag] = balancerTag
                 ready.addLast(originalTag)
             }
         }
+        // Share global predicates across fallback inbounds without changing their order.
+        for (rule in providerRules) {
+            val owners = precedingOwners[rule] ?: continue
+            rules.put(egressRule(rule, owners, proven, emptyMap(), blockTag))
+        }
+        exitRules.forEach { rules.put(it) }
         return accepted
     }
 
@@ -341,12 +349,12 @@ object XrayConfigBuilder {
 
     private fun egressRule(
         original: JSONObject,
-        inboundTag: String,
+        inboundTags: List<String>,
         proven: Set<String>,
         balancers: Map<String, String>,
         blockTag: String,
     ): JSONObject {
-        val copy = JSONObject(original.toString()).put("inboundTag", JSONArray().put(inboundTag))
+        val copy = JSONObject(original.toString()).put("inboundTag", JSONArray(inboundTags))
         copy.remove("ruleTag")
         copy.remove("webhook")
         val outbound = copy.optString("outboundTag")

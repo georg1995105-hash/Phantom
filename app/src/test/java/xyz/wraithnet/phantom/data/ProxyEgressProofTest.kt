@@ -159,7 +159,10 @@ class ProxyEgressProofTest {
         val balancers = routing.getJSONArray("balancers")
         val outbounds = result.getJSONArray("outbounds")
         val proofRules = (0 until rules.length() - providerRules.length()).map(rules::getJSONObject)
-        fun rulesFor(tag: String) = proofRules.filter { it.getJSONArray("inboundTag").getString(0) == tag }
+        fun rulesFor(tag: String) = proofRules.filter { rule ->
+            val owners = rule.getJSONArray("inboundTag")
+            (0 until owners.length()).any { owners.getString(it) == tag }
+        }
         fun balancer(tag: String) = (0 until balancers.length()).map(balancers::getJSONObject)
             .single { it.getString("tag") == tag }
 
