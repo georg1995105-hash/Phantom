@@ -70,7 +70,16 @@ device)
         -e ownerPhase after "$runner" | tee "$evidence/unsafe.txt"
     grep -F 'OK (1 test)' "$evidence/unsafe.txt"
     ! grep -Eq 'FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed' "$evidence/unsafe.txt"
+    adb shell am force-stop com.android.launcher3
+    adb shell am start -W -a android.settings.SETTINGS >/dev/null
+    adb shell am instrument -w -e class "$testclass#verifierOutagePreservesRealUiRefreshAndRecoversSameSession" \
+        -e ownerPhase after "$runner" | tee "$evidence/outage.txt"
+    grep -F 'OK (1 test)' "$evidence/outage.txt"
+    ! grep -Eq 'FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed' "$evidence/outage.txt"
     adb logcat -d -s System.out:I '*:S' > "$evidence/after.log"
+    grep -F 'PH_OWNER_OUTAGE_UI yellow=true refreshPersisted=true greenAfterHttps=true sameSession=true directTrapZero=true' "$evidence/after.log"
+    grep -F 'PH_OWNER_TUN_1MIB phase=outage tx=1048576 rx=1048576' "$evidence/after.log"
+    grep -F 'PH_OWNER_TUN_1MIB phase=restored tx=1048576 rx=1048576' "$evidence/after.log"
     grep -F 'PH_OWNER_FIXED phase=after status=connected subscription=1 https=true sameInstall=true' "$evidence/after.log"
     grep -F 'PH_OWNER_DIRECT_TRAP_ZERO phase=after staleRouteRevoked=true' "$evidence/after.log"
     test "$(grep -c 'PH_OWNER_TUN_1MIB phase=after tx=1048576 rx=1048576' "$evidence/after.log")" = 2

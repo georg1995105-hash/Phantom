@@ -6,6 +6,14 @@ import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isEnabled
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
@@ -14,8 +22,10 @@ import libv2ray.Libv2ray
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import xyz.wraithnet.phantom.MainActivity
 import xyz.wraithnet.phantom.data.ActiveVpnSubscriptionProxy
 import xyz.wraithnet.phantom.data.PhantomHttp
 import xyz.wraithnet.phantom.data.SubscriptionFetcher
@@ -34,6 +44,7 @@ import java.security.MessageDigest
  * production endpoint. Both APKs installed on the SAME disposable emulator. */
 @RunWith(AndroidJUnit4::class)
 class OwnerTransportProofRegressionTest {
+    @get:Rule val compose = createEmptyComposeRule()
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val context get() = instrumentation.targetContext
     private val phase get() = requireNotNull(InstrumentationRegistry.getArguments().getString("ownerPhase"))
@@ -85,7 +96,7 @@ class OwnerTransportProofRegressionTest {
         JSONArray(response.substringAfter("\r\n\r\n")).getInt(1)
     }
 
-    private fun assertRealTunTransfer() {
+    private fun assertRealTunTransfer(label: String = phase) {
         val payload = ByteArray(1_048_576) { (it * 31 + 19).toByte() }
         val header = "POST /VpnTransfer HTTP/1.1\r\nHost: 198.18.0.1:34301\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n".toByteArray()
         val response = ShellSocketProbe.exchange("198.18.0.1", 34301, header + payload,
@@ -99,7 +110,7 @@ class OwnerTransportProofRegressionTest {
         assertEquals(1_048_576, body.size)
         assertTrue("Server SHA-256 acknowledgement must match every downloaded byte",
             body.indices.all { body[it] == digest[it % digest.size] })
-        println("PH_OWNER_TUN_1MIB phase=$phase tx=${payload.size} rx=${body.size}")
+        println("PH_OWNER_TUN_1MIB phase=$label tx=${payload.size} rx=${body.size}")
     }
 
     @Test fun physicalSymptomOn80AndProxiedRefreshOn81() {
@@ -199,6 +210,92 @@ class OwnerTransportProofRegressionTest {
             assertFalse("STOP must revoke strict helper credentials", ActiveVpnSubscriptionProxy.isActive(context, route))
             println("PH_OWNER_DIRECT_TRAP_ZERO phase=$phase staleRouteRevoked=true")
         } finally {
+            stop()
+            prefs.edit().putString("app_route_mode", oldMode).putStringSet("app_route_packages", oldPackages).commit()
+        }
+    }
+
+    private fun fixtureControl(path: String, requestId: String) {
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress("10.0.2.2", 34301), 2_000)
+            socket.soTimeout = 2_000
+            socket.getOutputStream().write(("POST $path HTTP/1.1\r\nHost: fixture\r\nX-Handover: $requestId\r\n" +
+                "Content-Length: 0\r\nConnection: close\r\n\r\n").toByteArray())
+            val status = socket.getInputStream().bufferedReader().readLine().orEmpty()
+            assertTrue("Disposable fixture refused $path: $status", Regex("HTTP/1\\.[01] 204\\b").containsMatchIn(status))
+        }
+    }
+
+    /** Verification sites fail independently of the transport. The actual
+     * user's Home refresh button must still update its owner, and restore
+     * green only after the external verifier works again. */
+    @Test fun verifierOutagePreservesRealUiRefreshAndRecoversSameSession() {
+        assertEquals("after", phase)
+        val store = SubscriptionStore(context)
+        val itemId = "owner-native-probe-subscription"
+        val raw = provider().toString()
+        store.update { current -> current.map {
+            if (it.id == itemId) it.copy(servers = SubscriptionParser.parse(raw).servers) else it
+        } }
+        val saved = store.read().single { it.id == itemId }
+        val prefs = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
+        val oldMode = prefs.getString("app_route_mode", null)
+        val oldPackages = prefs.getStringSet("app_route_packages", null)?.toSet()
+        assertTrue(prefs.edit().putString("app_route_mode", "all").remove("app_route_packages").commit())
+        val requestId = java.util.UUID.randomUUID().toString()
+        stop()
+        fixtureControl("/HandoverStart", requestId)
+        fixtureControl("/HandoverBlock", requestId)
+        var restored = false
+        try {
+            context.startForegroundService(VpnProfileSnapshotStore.startIntent(context, raw))
+            await(40_000, "The real unavailable verifier must leave an active unconfirmed TUN") {
+                val s = VpnRuntimeBridge.snapshot(context)
+                s.running && s.status == PhantomVpnService.STATUS_DEGRADED && s.connectedSince > 0L &&
+                    !s.blocking && s.error.contains("HTTPS через VPN не подтвердился")
+            }
+            val initial = VpnRuntimeBridge.snapshot(context)
+            val route = checkNotNull(SubscriptionRefresh.route(context, initial.status, initial.profileDigest, initial.connectedSince))
+            assertRealTunTransfer("outage")
+            val beforeTrap = entryPayloads()
+            ActivityScenario.launch(MainActivity::class.java).use {
+                val yellow = hasText("Связь не подтверждена")
+                compose.waitUntil(20_000) { compose.onAllNodes(yellow).fetchSemanticsNodes().isNotEmpty() }
+                compose.onNode(yellow).assertExists()
+                val refresh = hasContentDescription("Обновить подписку ${saved.title}")
+                compose.onNode(hasScrollAction()).performScrollToNode(refresh)
+                compose.waitUntil(10_000) {
+                    compose.onAllNodes(refresh and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.onNode(refresh and isEnabled()).performClick()
+                compose.waitUntil(20_000) {
+                    store.read().single { it.id == itemId }.updatedAt > saved.updatedAt
+                }
+                val result = store.read().single { it.id == itemId }
+                assertEquals(saved.customTitle, result.customTitle)
+                assertEquals(saved.source, result.source)
+                assertEquals("Owner regression fixture", result.servers.single().name)
+                assertTrue("Manual UI refresh must not claim verification while HTTPS probes are blocked",
+                    VpnRuntimeBridge.snapshot(context).status == PhantomVpnService.STATUS_DEGRADED)
+                assertEquals("UI refresh must not have used the direct origin", beforeTrap, entryPayloads())
+                fixtureControl("/HandoverRestore", requestId)
+                restored = true
+                await(75_000, "External verifier recovered but the live TUN did not") {
+                    VpnRuntimeBridge.snapshot(context).status == PhantomVpnService.STATUS_CONNECTED
+                }
+                val recovered = VpnRuntimeBridge.snapshot(context)
+                assertEquals("Healthy TUN need not be replaced to recover verifier", initial.connectedSince, recovered.connectedSince)
+                assertEquals(initial.profileDigest, recovered.profileDigest)
+                assertTrue(ActiveVpnSubscriptionProxy.isActive(context, route))
+                val green = hasText("Подключено")
+                compose.onNode(hasScrollAction()).performScrollToNode(green)
+                compose.waitUntil(20_000) { compose.onAllNodes(green).fetchSemanticsNodes().isNotEmpty() }
+                compose.onNode(green).assertExists()
+                assertRealTunTransfer("restored")
+                println("PH_OWNER_OUTAGE_UI yellow=true refreshPersisted=true greenAfterHttps=true sameSession=true directTrapZero=true")
+            }
+        } finally {
+            if (!restored) runCatching { fixtureControl("/HandoverRestore", requestId) }
             stop()
             prefs.edit().putString("app_route_mode", oldMode).putStringSet("app_route_packages", oldPackages).commit()
         }

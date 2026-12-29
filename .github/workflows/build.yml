@@ -37,7 +37,8 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$SOURCE_SHA" = 9cd1cdbd082c2bf1e3a371dfe02098e2b9b432d8
-          test "$(git rev-parse HEAD^)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^)" = "b5926e2f8fc36e7bbc2af9268169b5f11499dfe9"
+          test "$(git rev-parse HEAD^^)" = "$SOURCE_SHA"
           test "$(git rev-parse "$SOURCE_SHA^")" = b486739fe65b072eff43264fc99c823c12683592
           git diff --check HEAD^ HEAD
           test -z "$(git diff --name-only "$SOURCE_SHA" HEAD -- app/src/main app/build.gradle.kts RELEASE_NOTES.md)"
