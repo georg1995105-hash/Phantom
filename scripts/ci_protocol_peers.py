@@ -116,6 +116,8 @@ def prepare(directory, xray, singbox):
         if name == "VLESS-XHTTP":
             inbound["tag"] = "provider-xhttp"
             balance = provider_balance(uid, host, port, stream)
+        elif name == "VLESS-XHTTP-REALITY":
+            inbound["tag"] = "provider-xhttp-reality"
         elif HANDOVER_FIXTURE and name == "VLESS-XHTTP-H3":
             inbound["tag"] = "provider-xhttp-h3"
         x_in.append(inbound)
@@ -175,7 +177,7 @@ def prepare(directory, xray, singbox):
                 cases["tuic-fallback-v6"] = link.replace(host, "tuic-v6.phantom.test")
     # All peers bind only to runner loopback. Limit Xray egress to the test
     # origin and, on these inbounds, Phantom's certificate-checked HTTPS probes.
-    probe_tags = ["provider-xhttp"]
+    probe_tags = ["provider-xhttp", "provider-xhttp-reality"]
     if HANDOVER_FIXTURE:
         probe_tags.extend(["provider-xhttp-h3", "provider-hy2"])
     origin_only = {"protocol": "freedom", "settings": {"finalRules": [
@@ -367,6 +369,14 @@ class Probe(http.server.BaseHTTPRequestHandler):
         self.send_error(400)
 
     def do_GET(self):
+        if self.path == "/OwnerRegression/json":
+            body = b'[{"remarks":"Owner regression fixture","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.1","port":443,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"none"}}]}]'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path in ("/HandoverReady", "/HandoverDownload"):
             return self.handover_request()
         if self.path == "/EndpointHoleCounts":
