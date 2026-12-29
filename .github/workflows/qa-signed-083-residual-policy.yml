@@ -1,0 +1,81 @@
+name: QA signed residual exact selector policy
+on:
+  push:
+    branches: [qa/083-signed-family-residual-policy-20261230]
+permissions:
+  contents: read
+jobs:
+  policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import ast, hashlib, subprocess, importlib.util, types
+          P='scripts/ci_signed_family_matrix.py';BASE='48cb9fa910ae5916911f812d19ec018d0b64ffcb'
+          s=Path(P).read_text();old=subprocess.check_output(['git','show',BASE+':'+P]).decode()
+          for f in ('.github/workflows/qa-signed-083-family-matrix.yml','.github/workflows/quick-apk.yml','scripts/ci_protocol_peers.py','scripts/private_upgrade.py','scripts/private_apk.py','scripts/release_xray_076.py'):
+              assert Path(f).read_bytes()==subprocess.check_output(['git','show',BASE+':'+f])
+          def fn(src,name):
+              t=ast.parse(src);n=next(x for x in t.body if isinstance(x,ast.FunctionDef) and x.name==name)
+              return ast.get_source_segment(src,n)
+          for n in ('prove_transfer','refresh','read_counts','read_proof','prove_feed_rows','stop_current'):
+              assert fn(s,n)==fn(old,n)
+          run=next(x for x in ast.parse(s).body if isinstance(x,ast.FunctionDef) and x.name=='run')
+          remaining=next(n for n in ast.walk(run) if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='remaining' for t in n.targets))
+          assert ast.literal_eval(remaining.value)=={'qa-trojan','qa-shadowsocks','qa-anytls','endpoint-fallback','endpoint-fallback-v6'}
+          assert 'priorRun":52627250948' in s
+          spec=importlib.util.spec_from_file_location('driver',P);d=importlib.util.module_from_spec(spec);spec.loader.exec_module(d)
+          d.top=lambda:None
+          d.time=types.SimpleNamespace(sleep=lambda *a:None)
+          calls=[]
+          labels=iter([{'VMess'},{'VMess','Раскрыть подписку VMess'}])
+          d.public_fixture_ui_labels=lambda:next(labels)
+          d.ui=lambda label,**opts:calls.append((label,opts))
+          d.adb=lambda *a:calls.append(('swipe',a))
+          d.exact_header('VMess')
+          assert [x[0] for x in calls]==['swipe','Раскрыть подписку VMess','Свернуть подписку VMess']
+          assert calls[1][1].get('click') is True
+          calls.clear();d.public_fixture_ui_labels=lambda:{'VMess','Свернуть подписку VMess'}
+          d.exact_header('VMess');assert not calls
+          d.public_fixture_ui_labels=lambda:{'VMess'}
+          try:d.exact_header('VMess');raise RuntimeError('ambiguous title incorrectly accepted')
+          except AssertionError as e:assert 'Exact expansion semantics absent' in str(e)
+          assert all(x[0]=='swipe' for x in calls)
+          print('RESIDUAL_AMBIGUOUS_TOP_CARD_IGNORED_ONLY_EXACT_HEADER_SEMANTICS')
+          raw='trojan://doc-only@192.0.2.3:443#QaLiveTrojan'
+          ix=1
+          expected=d.expected_uri_server_id(raw,ix)
+          import functools
+          h=functools.reduce(lambda a,b:((a*31)+b)&0xffffffff,raw.encode('ascii'),0)
+          assert expected=='trojan-1-'+str(h if h<2**31 else h-2**32)
+          d.stage=lambda n:None;d.exact_header=lambda *a,**k:None
+          for wrong in (False,True):
+              state={'owner':'remote','server':'remote-id','tun':False,'power':0,'profile':None}
+              d.qa_group_owner=None;d.qa_neutral_owner='remote'
+              def snapshot():
+                  return {'selected_subscription_id':state['owner'],'selected_server_id':state['server']},state['tun']
+              def ui(label,**kw):
+                  if label=='Выбрать сервер QaLiveTrojan':
+                      state['owner']='local';state['server']='wrong' if wrong else expected
+                  elif label=='Подключить VPN':
+                      state['power']+=1;state['tun']=True;state['profile']=(7,hashlib.sha256(raw.encode()).hexdigest())
+              d.ui=ui;d.snapshot=snapshot;d.current_session=lambda:state['profile']
+              def wait(p,seconds,error):
+                  v=p()
+                  if not v:raise AssertionError(error)
+                  return v
+              d.wait_until=wait
+              try:
+                  got=d.select_connected('VMess','QaLiveTrojan',raw,None,ix)
+                  assert not wrong and state['power']==1 and got==state['profile'] and d.qa_group_owner=='local'
+              except AssertionError as e:
+                  assert wrong and state['power']==0 and 'persist exact parser server ID' in str(e)
+          print('RESIDUAL_EXACT_PARSER_ID_REQUIRED_BEFORE_POWER_WRONG_ID_NEGATIVE')
+          print('RESIDUAL_ONLY_FIVE_UNPROVED_CASES_ORIGINAL_TRANSFER_REFRESH_PREDICATES_UNCHANGED')
+          PY
