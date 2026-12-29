@@ -206,6 +206,10 @@ baseline = installed()
 gradle = Path("selected.gradle").read_text()
 target_code = int(re.search(r"versionCode = (\d+)", gradle)[1])
 ipc_upgrade = not STANDALONE and target_code == 104
+beta_080 = STANDALONE and Path("signed/source-commit.txt").read_text().strip() == "b486739fe65b072eff43264fc99c823c12683592"
+if beta_080:
+    assert target_code == 107 and beta_upgrade and baseline == (106, "0.3.79"), "Expected the verified previous personal Beta"
+    before_beta_080_identity = same_install_identity(PKG)
 if ipc_upgrade:
     assert baseline == (103, "0.3.76"), "Official .76 must already be installed"
     before_identity = same_install_identity(PKG)
@@ -233,6 +237,10 @@ install("signed/Phantom.apk", "-r")
 code, version = installed()
 assert code == target_code
 assert version == re.search(r'versionName = "([^"]+)"', gradle)[1]
+if beta_080:
+    assert (code, version) == (107, "0.3.80")
+    assert same_install_identity(PKG) == before_beta_080_identity, "Private Beta installation identity changed"
+    print("BETA_080_SIGNED_IDENTITY same_UID=true same_firstInstallTime=true", flush=True)
 if beta_upgrade:
     assert code > baseline[0]
     print("Active Phantom Beta upgrade", baseline, "to", version, code, flush=True)
@@ -261,6 +269,7 @@ if test_migration:
 diagnostic_versions = {
     "5c6f66e49f6f57270c6541c8f4f8973acf365007": (105, "0.3.78"),
     "b6ce5c59c9d8c743cc85eab4effb359bf9d1a79f": (106, "0.3.79"),
+    "b486739fe65b072eff43264fc99c823c12683592": (107, "0.3.80"),
 }
 if STANDALONE and (expected_beta := diagnostic_versions.get(Path("signed/source-commit.txt").read_text().strip())):
     assert (code, version) == expected_beta
