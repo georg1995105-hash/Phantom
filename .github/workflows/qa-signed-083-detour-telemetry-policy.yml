@@ -1,0 +1,84 @@
+name: QA signed detour telemetry negative fixture
+on:
+  push:
+    branches: [qa/083-signed-detour-telemetry-policy-20261230]
+permissions:
+  contents: read
+jobs:
+  policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - run: |
+          python3 - <<'PY'
+          import ast, hashlib, http.client, http.server, importlib.util, json, os, re, secrets, socket, subprocess, tempfile, threading, time, types
+          from pathlib import Path
+          P='scripts/private_upgrade.py'
+          prev='0920f11484eedad0c9ceda75bab6f3d099109cc1'
+          Q='.github/workflows/quick-apk.yml'
+          assert Path(Q).read_bytes()==subprocess.check_output(['git','show',prev+':'+Q])
+          tree=ast.parse(Path(P).read_text())
+          current=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='verify_tun_transfer'][0]
+          prior=ast.parse(subprocess.check_output(['git','show',prev+':'+P]).decode())
+          old=[n for n in prior.body if isinstance(n,ast.FunctionDef) and n.name=='verify_tun_transfer'][0]
+          def compile_fun(node):return compile(ast.Module(body=[node],type_ignores=[]),P,'exec')
+          def check(node,diag,results):
+              sent=[]; traces=[]
+              def run(cmd,input,**kwargs):
+                  sent.append(input)
+                  _,_,payload=input.partition(b'\r\n\r\n')
+                  assert len(payload)==1048576 and input.startswith(b'POST /VpnTransfer HTTP/1.1')
+                  ok=results.pop(0)
+                  body=hashlib.sha256(payload).digest()*32768 if ok else b''
+                  return types.SimpleNamespace(returncode=0,stdout=b'HTTP/1.1 200 OK\r\n\r\n'+body if ok else b'',stderr=b'')
+              g=dict(secrets=types.SimpleNamespace(token_bytes=lambda n:b'X'*n,token_hex=lambda n:'ab'*n),
+                     subprocess=types.SimpleNamespace(run=run),re=re,hashlib=hashlib,time=time,json=json,
+                     qa_detour_telemetry_enabled=lambda:diag,qa_transfer_observe=lambda proof:{"peerAccepted":0,"request":{}},
+                     snapshot=lambda:({"vpn_status":"connected","vpn_connected_since_elapsed":"123","vpn_last_profile_ref":"abc"},True),
+                     print=lambda *a,**k:traces.append(a))
+              exec(compile_fun(node),g)
+              failed=False
+              try:g['verify_tun_transfer']()
+              except AssertionError:failed=True
+              return sent,traces,failed
+          assert check(current,False,[True])[0]==check(old,False,[True])[0]
+          assert check(current,False,[False])[2] and check(old,False,[False])[2]
+          sent,traces,failed=check(current,True,[False,True])
+          assert failed and len(sent)==2 and any(t[0]=='QA_TUN_FOLLOWUP' and '"ok": true' in t[1] for t in traces)
+          assert all(b'X-Phantom-Proof-Id: ' in x for x in sent)
+          print('TELEMETRY_FIRST_FAILURE_CANNOT_BECOME_PASS_AND_CANONICAL_REQUEST_IDENTICAL')
+          spec=importlib.util.spec_from_file_location('fixture','scripts/ci_protocol_peers.py')
+          module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+          with tempfile.TemporaryDirectory() as d:
+              path=Path(d)/'access.log';path.write_text('from synthetic accepted tcp:198.18.0.1:34301 [provider-xhttp -> transfer]\n')
+              module.Probe.subscription_access=path
+              server=http.server.ThreadingHTTPServer(('127.0.0.1',0),module.Probe)
+              threading.Thread(target=server.serve_forever,daemon=True).start()
+              port=server.server_address[1]
+              def read(proof):
+                  h=http.client.HTTPConnection('127.0.0.1',port,timeout=5)
+                  h.request('GET','/VpnTransferProof/'+proof)
+                  r=h.getresponse();assert r.status==200;data=json.loads(r.read());h.close();return data
+              assert read('ab'*8)=={"peerAccepted":1,"request":{}}
+              data=b'X'*1048576
+              h=http.client.HTTPConnection('127.0.0.1',port,timeout=5)
+              h.request('POST','/VpnTransfer',body=data,headers={'X-Phantom-Proof-Id':'ab'*8})
+              r=h.getresponse();assert r.status==200 and r.read()==hashlib.sha256(data).digest()*32768;h.close()
+              good=read('ab'*8)['request']
+              assert good=={"headers":True,"uploadBytes":1048576,"responseHeaders":True,"responseBytes":1048576}
+              h=http.client.HTTPConnection('127.0.0.1',port,timeout=5)
+              h.request('POST','/VpnTransfer',body=b'bad',headers={'X-Phantom-Proof-Id':'cd'*8})
+              r=h.getresponse();assert r.status==400;r.read();h.close()
+              assert read('cd'*8)['request']=={"headers":True,"invalidRequest":True}
+              with socket.create_connection(('127.0.0.1',port),timeout=5) as s:
+                  s.sendall(b'POST /VpnTransfer HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048576\r\nX-Phantom-Proof-Id: efefefefefefefef\r\nConnection: close\r\n\r\n'+b'X'*64)
+                  s.shutdown(socket.SHUT_WR)
+                  while s.recv(4096):pass
+              assert read('ef'*8)['request']=={"headers":True,"uploadBytes":64}
+              server.shutdown()
+          print('TELEMETRY_ORIGIN_COMPLETE_INVALID_AND_SHORT_UPLOAD_DISTINGUISHED')
+          PY
