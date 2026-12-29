@@ -64,6 +64,24 @@ class ProxyEgressProofTest {
         assertEquals("direct", result.getJSONObject("routing").getJSONArray("balancers").getJSONObject(0).getString("fallbackTag"))
     }
 
+    @Test fun nativeSelectorSemanticsNeverHideADirectHandler() {
+        val base = JSONObject(XrayConfigBuilder.buildSocksBridge(38001))
+        base.getJSONArray("outbounds").put(JSONObject("""{"tag":" ","protocol":"freedom"}"""))
+        val routing = base.getJSONObject("routing")
+        val pool = JSONObject("""{"tag":"auto","selector":["proxy"," "],"fallbackTag":"proxy"}""")
+        routing.put("balancers", JSONArray().put(pool))
+            .put("rules", JSONArray("""[{"type":"field","network":"tcp","balancerTag":"auto"}]"""))
+        fun proof() = JSONObject(XrayConfigBuilder.withProxyEgressCheck(base.toString(), 38002, "proof-key"))
+        val first = proof().getJSONObject("routing").getJSONArray("rules").getJSONObject(0)
+        assertFalse(first.has("balancerTag"))
+        assertTrue(first.getString("outboundTag").endsWith("egress-block"))
+        pool.put("selector", JSONArray("""["proxy",null]"""))
+        assertThrows(IllegalArgumentException::class.java) { proof() }
+        pool.put("selector", JSONArray().put("proxy,direct"))
+        base.put("observatory", JSONObject("""{"subjectSelector":["proxy","direct"]}"""))
+        assertThrows(IllegalArgumentException::class.java) { proof() }
+    }
+
     @Test fun ambiguousAndDynamicRoutesCannotBeAttested() {
         val base = JSONObject(XrayConfigBuilder.buildSocksBridge(38001))
         val rule = JSONObject("""{"type":"field","outboundTag":"proxy","OutboundTag":"direct","port":443}""")

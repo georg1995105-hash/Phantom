@@ -94,6 +94,11 @@ class LinkRotationTest {
             assertTrue(runCatching { SubscriptionParser.parseFeed(partial, null, true) }.isFailure)
             assertTrue(runCatching { SubscriptionParser.parse(broken) }.isFailure)
         }
+        for (invalid in listOf("null", "42", "false", "\"  vmess://%%%\"",
+            "\"vless://key@host.example:443?type=quic\"", "\"trojan://pass@host.example?security=none\"")) {
+            val damaged = """{"servers":[$json,$invalid]}"""
+            assertTrue(runCatching { SubscriptionParser.parseFeed(damaged, null, true) }.isFailure)
+        }
         assertEquals(2, SubscriptionParser.parseFeed("""[$json,"$first"]""", null, true).servers.size)
     }
 }

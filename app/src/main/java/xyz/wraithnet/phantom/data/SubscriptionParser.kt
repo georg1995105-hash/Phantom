@@ -23,11 +23,21 @@ object SubscriptionParser {
             require(!refreshing || server != null || line.substringBefore(":", "").lowercase() !in supported) {
                 "Повреждённая ссылка сервера. Сохранённая подписка оставлена без изменений."
             }
+            if (refreshing && server != null && server.scheme !in SingBoxBridgeConfig.schemes &&
+                server.scheme !in setOf("ss", "vmess")) {
+                XrayConfigBuilder.shareOutbound(server)
+            }
             return server
         }
+        fun arrayEntry(value: Any?, index: Int): ServerProfile? {
+            require(!refreshing || value is String && value.isNotBlank()) {
+                "Повреждённая запись подписки"
+            }
+            return (value as? String)?.let { entry(it.trim(), index) }
+        }
         val servers = when {
-            decoded.startsWith("[") -> parseJsonArray(JSONArray(decoded), ::entry)
-            decoded.startsWith("{") -> parseJsonObject(JSONObject(decoded), ::entry)
+            decoded.startsWith("[") -> parseJsonArray(JSONArray(decoded), ::arrayEntry)
+            decoded.startsWith("{") -> parseJsonObject(JSONObject(decoded), ::arrayEntry)
             else -> parseLinks(decoded, ::entry)
         }
         require(servers.isNotEmpty()) { "Не найдено ни одного поддерживаемого сервера" }
@@ -88,18 +98,18 @@ object SubscriptionParser {
         )
     }
 
-    private fun parseJsonArray(array: JSONArray, entry: (String, Int) -> ServerProfile?): List<ServerProfile> = buildList {
+    private fun parseJsonArray(array: JSONArray, entry: (Any?, Int) -> ServerProfile?): List<ServerProfile> = buildList {
         require(array.length() <= 5000) { "В одной подписке поддерживается не более 5000 серверов" }
         for (index in 0 until array.length()) {
             val value = array.opt(index)
             when (value) {
                 is JSONObject -> add(parseJsonConfig(value, index))
-                is String -> entry(value, index)?.let(::add)
+                else -> entry(value, index)?.let(::add)
             }
         }
     }
 
-    private fun parseJsonObject(root: JSONObject, entry: (String, Int) -> ServerProfile?): List<ServerProfile> {
+    private fun parseJsonObject(root: JSONObject, entry: (Any?, Int) -> ServerProfile?): List<ServerProfile> {
         root.optJSONArray("configs")?.let { return parseJsonArray(it, entry) }
         root.optJSONArray("servers")?.let { return parseJsonArray(it, entry) }
         // A complete Xray config is one profile, not a list of its outbounds.

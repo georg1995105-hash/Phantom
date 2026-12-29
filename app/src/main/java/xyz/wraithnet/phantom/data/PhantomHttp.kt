@@ -197,7 +197,16 @@ object PhantomHttp {
             headers.forEach { (name, value) -> header(name, value) }
         }.build()
         val maxAttempts = if (manual) 1 else 3
+        val directSubscription = vpnRoute == null && request.header("x-hwid") != null
+        fun requireIdle() {
+            try {
+                SubscriptionRefresh.requireCurrent(context, null)
+            } catch (changed: IllegalStateException) {
+                throw IOException("VPN сменился во время обновления", changed)
+            }
+        }
         for (attempt in 0 until maxAttempts) {
+            if (directSubscription) requireIdle()
             if (vpnRoute != null && !ActiveVpnSubscriptionProxy.isActive(context, vpnRoute)) {
                 throw IOException("Выбранная нода VPN отключена или изменена")
             }
@@ -218,13 +227,15 @@ object PhantomHttp {
             }
             // The app UID is outside TUN. Check a direct subscription at
             // every retry and redirect, including the optional JSON request.
-            val guarded = if (vpnRoute != null || request.header("x-hwid") == null) client
-                else client.newBuilder().addNetworkInterceptor { chain ->
-                    try {
-                        SubscriptionRefresh.requireCurrent(context, null)
-                    } catch (changed: IllegalStateException) {
-                        throw IOException("VPN сменился во время обновления", changed)
+            val guarded = if (!directSubscription) client else client.newBuilder()
+                .dns(object : Dns {
+                    override fun lookup(hostname: String): List<InetAddress> {
+                        requireIdle()
+                        return client.dns.lookup(hostname).also { requireIdle() }
                     }
+                })
+                .addNetworkInterceptor { chain ->
+                    requireIdle()
                     chain.proceed(chain.request())
                 }.build()
             val call = guarded.newCall(request)

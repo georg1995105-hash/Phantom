@@ -167,7 +167,7 @@ object XrayConfigBuilder {
                 "Ambiguous Xray routing field"
             }
         }
-        root.requireExactKeys("inbounds", "outbounds", "routing", "api")
+        root.requireExactKeys("inbounds", "outbounds", "routing", "api", "observatory", "burstObservatory")
         require(root.isNull("api")) { "Dynamic routing cannot be attested" }
         val inbounds = root.getJSONArray("inbounds")
         val tun = inbounds.getJSONObject(0)
@@ -177,9 +177,12 @@ object XrayConfigBuilder {
         inbounds.put(inbound)
         val outbounds = root.getJSONArray("outbounds")
         val original = (0 until outbounds.length()).map(outbounds::getJSONObject)
-        if (original.first().optString("tag").isBlank()) original.first().put("tag", "phantom-default-$password")
-        val tags = original.map { it.optString("tag") }.filter(String::isNotBlank)
-        original.forEach { it.requireExactKeys("tag", "protocol") }
+        if (original.first().optString("tag").isEmpty()) original.first().put("tag", "phantom-default-$password")
+        val tags = original.map { it.optString("tag") }.filter(String::isNotEmpty)
+        original.forEach {
+            it.requireExactKeys("tag", "protocol")
+            require(!it.has("tag") || it.opt("tag") is String) { "Invalid outbound tag" }
+        }
         val proven = provenEgressTags(original)
         val defaultTag = original.first().getString("tag")
         val prefix = ('\uE000'..'\uF8FF').first { candidate -> tags.none { it.first() == candidate } }
@@ -210,6 +213,24 @@ object XrayConfigBuilder {
         }
         for (key in listOf("observatory", "burstObservatory")) {
             root.optJSONObject(key)?.excludeInternalOutbounds("subjectSelector", internalTags, tags)
+        }
+        // The native outbound manager caches prefix selections by joining
+        // them with commas. Distinct arrays may share that cache key.
+        val selections = mutableMapOf<String, List<String>>()
+        fun register(selectors: List<String>) {
+            val key = selectors.joinToString(",")
+            require(selections.getOrPut(key) { selectors } == selectors) {
+                "Ambiguous Xray selector cache key"
+            }
+        }
+        for (i in 0 until balancers.length()) {
+            register(balancers.getJSONObject(i).xrayStringList("selector"))
+        }
+        for (key in listOf("observatory", "burstObservatory")) {
+            root.optJSONObject(key)?.let {
+                it.requireExactKeys("subjectSelector")
+                register(it.xrayStringList("subjectSelector"))
+            }
         }
         for (rule in providerRules) {
             val owners = rule.xrayStringList("inboundTag")
@@ -255,8 +276,16 @@ object XrayConfigBuilder {
         rules: JSONArray,
         internalTags: MutableList<String>,
     ): Map<String, String> {
-        val tags = original.map { it.optString("tag") }.filter(String::isNotBlank)
-        val loopbacks = original.groupBy { it.optString("tag") }.mapNotNull { (tag, entries) ->
+        val tags = original.map { it.optString("tag") }.filter(String::isNotEmpty)
+        // Bound the cross-product of shared fallback rules and generated
+        // inbound names. Reserve 36 characters for the production UUID even
+        // when preflight uses a shorter placeholder.
+        val loopCount = original.count { it.optString("protocol") == "loopback" }
+        val fallbackCount = originalBalancers.count { !it.isNull("fallbackTag") }
+        val projection = maxOf(loopCount, fallbackCount).toLong() * providerRules.size
+        val allowLoopbacks = loopCount > 0 && projection * (maxOf(64, scope.length) + 16) <=
+            JsonInputBudget.PROFILE_BYTES
+        val loopbacks = if (!allowLoopbacks) emptyMap() else original.groupBy { it.optString("tag") }.mapNotNull { (tag, entries) ->
             if (tag.isBlank()) return@mapNotNull null
             val source = entries.singleOrNull() ?: return@mapNotNull null
             val loopback = egressLoopback(source, providerRules, tunTag) ?: return@mapNotNull null
@@ -480,7 +509,10 @@ object XrayConfigBuilder {
     }
 
     private fun JSONObject.xrayStringList(key: String): List<String> = when (val value = opt(key)) {
-        is JSONArray -> (0 until value.length()).map(value::getString)
+        is JSONArray -> (0 until value.length()).map { index ->
+            // Android coerces null into "null"; the Go decoder sees "".
+            requireNotNull(value.opt(index) as? String) { "Invalid Xray string list" }
+        }
         is String -> value.split(',')
         else -> emptyList()
     }
