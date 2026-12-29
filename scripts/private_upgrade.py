@@ -92,18 +92,71 @@ def same_install_identity(package):
     return uid[0], stamp[0].strip()
 
 
+def qa_detour_telemetry_enabled():
+    return (os.environ.get("PHANTOM_QA_DETOUR_TELEMETRY") == "1"
+        and os.environ.get("GITHUB_WORKFLOW_REF") ==
+            "georg1995105-hash/Phantom/.github/workflows/qa-signed-083-replay.yml@refs/heads/main"
+        and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+        and os.environ.get("GITHUB_ACTOR") == "georg1995105-hash"
+        and os.environ.get("GITHUB_TRIGGERING_ACTOR") == "georg1995105-hash"
+        and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted")
+
+
+def qa_transfer_observe(proof_id):
+    # Runner-side read-only fixture observation, not an Android VPN request.
+    import urllib.request
+    with urllib.request.urlopen("http://127.0.0.1:34301/VpnTransferProof/" + proof_id, timeout=2) as response:
+        return json.load(response)
+
+
 def verify_tun_transfer(host="198.18.0.1"):
     # A separate Android UID enters TUN. This synthetic address exists only
     # behind the XHTTP peer, so a direct request cannot pass the check.
     payload = secrets.token_bytes(1048576)
+    telemetry = qa_detour_telemetry_enabled()
+    proof_id = secrets.token_hex(8) if telemetry else ""
+    if telemetry:
+        proof_before = qa_transfer_observe(proof_id)
+    correlation = f"X-Phantom-Proof-Id: {proof_id}\r\n" if telemetry else ""
     request = (f"POST /VpnTransfer HTTP/1.1\r\nHost: {host}:34301\r\n"
-               f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode() + payload
+               f"Content-Length: {len(payload)}\r\n{correlation}Connection: close\r\n\r\n").encode() + payload
     started = time.monotonic()
     response = subprocess.run(["adb", "shell", "-T", "toybox", "nc", "-w", "5", "-W", "12", host, "34301"],
                               input=request, capture_output=True, timeout=25)
     headers, _, body = response.stdout.partition(b"\r\n\r\n")
-    if (response.returncode != 0 or not re.match(rb"HTTP/1\.[01] 200\b", headers) or
-            body != hashlib.sha256(payload).digest() * 32768):
+    ok = (response.returncode == 0 and bool(re.match(rb"HTTP/1\.[01] 200\b", headers)) and
+          body == hashlib.sha256(payload).digest() * 32768)
+    if telemetry:
+        proof_after = qa_transfer_observe(proof_id)
+        print("QA_TUN_TRACE", json.dumps({
+            "id": proof_id, "ok": ok, "exit": response.returncode,
+            "stdoutBytes": len(response.stdout), "bodyBytes": len(body),
+            "http200": bool(re.match(rb"HTTP/1\.[01] 200\b", headers)),
+            "peerDelta": proof_after["peerAccepted"] - proof_before["peerAccepted"],
+            "origin": proof_after["request"], "elapsedMs": round((time.monotonic()-started)*1000),
+        }, sort_keys=True), flush=True)
+    if not ok:
+        if telemetry and not globals().get("qa_following_failed_transfer"):
+            # Never convert the first failure to PASS. Observe one further
+            # attempt on that exact same live session before re-raising it.
+            globals()["qa_following_failed_transfer"] = True
+            try:
+                failed, tun = snapshot()
+                print("QA_TUN_FAILURE_SESSION", json.dumps({"tun": tun,
+                    "status": failed.get("vpn_status"),
+                    "since": failed.get("vpn_connected_since_elapsed")}), flush=True)
+                try:
+                    verify_tun_transfer(host)
+                    follow_ok = True
+                except AssertionError:
+                    follow_ok = False
+                after, after_tun = snapshot()
+                print("QA_TUN_FOLLOWUP", json.dumps({"ok": follow_ok,
+                    "sameSession": bool(tun and after_tun and
+                        failed.get("vpn_connected_since_elapsed") == after.get("vpn_connected_since_elapsed") and
+                        failed.get("vpn_last_profile_ref") == after.get("vpn_last_profile_ref"))}), flush=True)
+            finally:
+                globals()["qa_following_failed_transfer"] = False
         raise AssertionError(f"Android TUN transfer failed: code={response.returncode}, bytes={len(body)}, "
                              f"stderr={response.stderr[:150]!r}")
     print(f"Signed APK: Android TUN transferred 1 MiB up and down via XHTTP in {time.monotonic() - started:.2f}s",
@@ -702,6 +755,13 @@ if beta_upgrade:
         assert active() == corrected, "Subscription refresh changed active VPN session"
         require_beta083_identity((code, version), same_install_identity(PKG), before_beta_083_identity)
         print("BETA_083_SIGNED_DETOUR_AB baseline=.82 candidate=.83 sameProfile=true tx=1048576 rx=1048576", flush=True)
+        if qa_detour_telemetry_enabled():
+            print("QA_TUN_DETOUR_FIRST_ATTEMPT_PASS", flush=True)
+            for cycle in range(2):
+                previous = timed_switches(version, corrected)
+                corrected = signed_connected_detour(previous, detour)
+                assert corrected[1] == old_beta_083_detour[1]
+                print("QA_TUN_DETOUR_REPEAT_PASS", cycle + 1, flush=True)
         adb("shell", "input", "swipe", "540", "600", "540", "1680", "350")
 ui("Отключить VPN", click=True)
 ui("Отключено")
@@ -718,6 +778,9 @@ if beta_082:
 if beta_083:
     require_no_direct_fixture_response()
     beta_083_persisted = synthetic_store_marker()
+    if qa_detour_telemetry_enabled():
+        print("QA_TUN_DETOUR_DIAGNOSTIC_COMPLETE allFirstAttempts=true", flush=True)
+        raise SystemExit(0)
 
 # A same-version package replacement also sends MY_PACKAGE_REPLACED.
 adb("shell", "input", "keyevent", "KEYCODE_HOME")

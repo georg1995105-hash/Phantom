@@ -297,8 +297,32 @@ class Probe(http.server.BaseHTTPRequestHandler):
     bridge_tcp = 0
     bridge_lock = threading.Lock()
     subscription_access = None
+    transfer_lock = threading.Lock()
+    transfer_events = {}
+
+    def record_transfer(self, proof_id, **values):
+        if not proof_id:
+            return
+        with Probe.transfer_lock:
+            Probe.transfer_events.setdefault(proof_id, {}).update(values)
 
     def do_GET(self):
+        if self.path.startswith("/VpnTransferProof/") and Probe.subscription_access is not None:
+            proof_id = self.path.rsplit("/", 1)[-1]
+            if len(proof_id) != 16 or any(c not in "0123456789abcdef" for c in proof_id):
+                self.send_error(400)
+                return
+            rows = Probe.subscription_access.read_text(errors="replace").splitlines() if Probe.subscription_access.is_file() else []
+            accepted = sum(1 for line in rows if "accepted" in line and
+                ("tcp:198.18.0.1:34301" in line or "tcp:127.0.0.1:34301" in line))
+            with Probe.transfer_lock:
+                request = dict(Probe.transfer_events.get(proof_id, {}))
+            body = json.dumps({"peerAccepted": accepted, "request": request}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/SubscriptionRouteCounts" and Probe.subscription_access is not None:
             rows = Probe.subscription_access.read_text(errors="replace").splitlines() if Probe.subscription_access.is_file() else []
             count = sum(1 for line in rows if "accepted" in line and "tcp:raw.githubusercontent.com:443" in line)
@@ -340,18 +364,30 @@ class Probe(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
+        proof_id = self.headers.get("X-Phantom-Proof-Id", "")
+        if len(proof_id) != 16 or any(c not in "0123456789abcdef" for c in proof_id):
+            proof_id = ""
+        self.record_transfer(proof_id, headers=True)
         if self.path != "/VpnTransfer" or self.headers.get("Content-Length") != "1048576":
+            self.record_transfer(proof_id, invalidRequest=True)
             self.send_error(400)
             return
-        received = self.rfile.read(1048576)
-        if len(received) != 1048576:
-            self.send_error(400)
-            return
-        body = hashlib.sha256(received).digest() * 32768
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            received = self.rfile.read(1048576)
+            self.record_transfer(proof_id, uploadBytes=len(received))
+            if len(received) != 1048576:
+                self.send_error(400)
+                return
+            body = hashlib.sha256(received).digest() * 32768
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.record_transfer(proof_id, responseHeaders=True)
+            self.wfile.write(body)
+            self.record_transfer(proof_id, responseBytes=len(body))
+        except (OSError, EOFError) as error:
+            self.record_transfer(proof_id, error=type(error).__name__)
+            raise
 
 
 if __name__ == "__main__":

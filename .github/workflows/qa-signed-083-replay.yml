@@ -22,6 +22,7 @@ jobs:
       actions: read
     env:
       STANDALONE_BETA: 'true'
+      PHANTOM_QA_DETOUR_TELEMETRY: '1'
       PROOF_AVD_NAME: phantom-private-upgrade
       PROOF_API_LEVEL: '37.0'
     steps:
