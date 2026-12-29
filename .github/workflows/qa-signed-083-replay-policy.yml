@@ -1,7 +1,7 @@
 name: QA signed replay static policy
 on:
   push:
-    branches: [qa/083-signed-diagnostic-replay-policy-20261230]
+    branches: [qa/083-signed-diagnostic-replay-policy2-20261230]
 permissions:
   contents: read
 jobs:
@@ -31,7 +31,7 @@ jobs:
           assert j['permissions']==d['permissions'] and 'github.actor == github.repository_owner' in j['if']
           assert 'github.triggering_actor == github.repository_owner' in j['if'] and "refs/heads/main" in j['if']
           steps=j['steps']; env=[s.get('env',{}) for s in steps]
-          assert [e['PHANTOM_OTA_PRIVATE_KEY'] for e in env if 'PHANTOM_OTA_PRIVATE_KEY' in e]==['${{ secrets.PHANTOM_OTA_PRIVATE_KEY }}']*2
+          assert [e['PHANTOM_OTA_PRIVATE_KEY'] for e in env if 'PHANTOM_OTA_PRIVATE_KEY' in e]==['$'+'{{ secrets.PHANTOM_OTA_PRIVATE_KEY }}']*2
           assert all('upload-artifact' not in s.get('uses','') and 'setup-java' not in s.get('uses','') for s in steps)
           assert len([s for s in steps if 'download-artifact' in s.get('uses','')])==2
           runs=[s['with']['run-id'] for s in steps if 'download-artifact' in s.get('uses','')]
