@@ -1,486 +1,158 @@
-name: Build APK
-
+name: Beta .83 combined signed gate policy
 on:
   workflow_dispatch:
-    inputs:
-      release_tag:
-        description: 'If set, publish signed APK as a GitHub Release with this tag'
-        required: false
-        type: string
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-    types: [opened, synchronize, reopened, labeled]
-
-# All untrusted PR code runs with a read-only token.
-# Only the dedicated publish job can create a GitHub Release.
 permissions:
   contents: read
   actions: read
-
-# A new PR commit supersedes older QUICK builds; only manual dispatch runs full device tests.
-# Do not cancel
-# production releases: they use distinct refs and cancel-in-progress=false.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  build:
-    # The reviewed PR branch may be released on the owner's explicit manual action.
-    # No merge to main or release on PR push is implied.
-    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/qa/universal-hardening-20261120' && github.actor == 'georg1995105-hash') || (github.ref == 'refs/heads/fix/tuic-ota-recovery-20261121' && github.actor == 'georg1995105-hash' && inputs.release_tag == '') || (github.ref == 'refs/heads/qa/reliability-integration-20261124' && github.actor == 'georg1995105-hash' && inputs.release_tag == '')
+  policy:
+    if: github.repository == 'georg1995105-hash/Phantom' && github.actor == github.repository_owner && github.triggering_actor == github.actor && github.ref == 'refs/heads/qa/083-combined-signed-refresh-policy-20261229'
     runs-on: ubuntu-24.04
+    timeout-minutes: 8
     steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          fetch-depth: 5
           persist-credentials: false
-
-      - name: Setup JDK 21
-        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
-        with:
-          distribution: temurin
-          java-version: '21'
-          cache: gradle
-
-      - name: Use preinstalled Android SDK
-        run: |
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          SDKMGR=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -1)
-          echo "sdkmanager: $SDKMGR"
-          yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
-          "$SDKMGR" --install "platforms;android-35" "build-tools;35.0.0" "platform-tools" 2>&1 | tail -5
-
-      - name: Download libv2ray.aar (Xray core)
-        run: |
-          mkdir -p app/libs
-          curl -fSL -o app/libs/libv2ray.aar \
-            https://github.com/2dust/AndroidLibXrayLite/releases/download/v26.11.9/libv2ray.aar
-          echo "cdfef146218233a31a8b52c8b1016557730d3b63fc121d4c84cacea50e669155  app/libs/libv2ray.aar" | sha256sum -c -
-          ls -lh app/libs/
-
-      - name: Download pinned Xray geo databases
-        run: |
-          mkdir -p app/src/main/assets
-          curl --retry 3 -fSL -o app/src/main/assets/geoip.dat \
-            https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/202611152204/geoip.dat
-          curl --retry 3 -fSL -o app/src/main/assets/geosite.dat \
-            https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/202611152204/geosite.dat
-          echo "304ac8a1cbcc8166e4f5a4f32955e4d0fb77a1bd713583e371b30ee27f3659d8  app/src/main/assets/geoip.dat" | sha256sum -c -
-          echo "269f7740e328b592376ea99f2adb12f83d5bc17b024e584c8a7b3706ba5c789d  app/src/main/assets/geosite.dat" | sha256sum -c -
-
-      - name: Restore verified native build cache
-        id: libbox-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            app/libs/libbox-minimal.aar
-            app/build/generated/nativeAssets/native-provenance.json
-          key: libbox-minimal-linux-v1-${{ hashFiles('scripts/build_libbox_minimal.sh', 'scripts/isolate_libbox_aar.py', 'scripts/patch_sing_android_386.py') }}
-
-      - name: Build pinned minimal libbox and verify provenance
-        run: bash scripts/build_libbox_minimal.sh
-
-      - name: Save completed native build
-        if: steps.libbox-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            app/libs/libbox-minimal.aar
-            app/build/generated/nativeAssets/native-provenance.json
-          key: libbox-minimal-linux-v1-${{ hashFiles('scripts/build_libbox_minimal.sh', 'scripts/isolate_libbox_aar.py', 'scripts/patch_sing_android_386.py') }}
-
-      - name: Verify release notes match APK version
-        run: |
-          VERSION=$(awk -F '"' '/versionName =/ { print $2; exit }' app/build.gradle.kts)
-          test -n "$VERSION"
-          grep -Fxq "# PHANTOM VPN $VERSION" RELEASE_NOTES.md
-
-      - name: Verify byte-exact delta generation and corruption fallback
-        run: |
-          python3 -m unittest discover -s scripts -p 'test_apk_delta.py' -v
-          python3 -m unittest discover -s scripts -p 'test_ci_prepare_ota_proof.py' -v
-          python3 -m unittest discover -s scripts -p 'test_release_ota_metadata.py' -v
-
-      - name: Build and test single universal APK
+      - name: Require exact combined QA-only commit on GitHub-hosted runner
         run: |
           set -euo pipefail
-          chmod +x gradlew
-          # One application package, one ABI-universal APK, no Beta variant.
-          ./gradlew --no-daemon --max-workers=1 --stacktrace \
-            :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin :app:lintRelease :app:assembleRelease
-          test -s app/build/outputs/apk/release/app-release-unsigned.apk
-
-      - name: Keep JVM test reports including failures
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: jvm-test-results
-          path: |
-            app/build/reports/tests/
-            app/build/test-results/
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Generate disposable CI signing key (no release secrets)
-        if: github.event_name != 'workflow_dispatch'
-        run: |
-          # A fresh, non-production key for EACH CI run.
-          # A PR cannot access or sign an APK with the production key.
-          keytool -genkeypair -noprompt -keystore app/keystore.jks \
-            -storepass phantom-ci-only-2026 -keypass phantom-ci-only-2026 \
-            -alias ci-ephemeral -keyalg RSA -keysize 3072 -validity 1 \
-            -dname "CN=Phantom CI Temporary,O=Tests"
-
-      - name: Restore production signing key (manual release only)
-        if: github.event_name == 'workflow_dispatch'
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD^)" = c0df7a8c4b9a81f5a9acfb2a69df258d2508a666
+          test "$(git rev-parse HEAD^^)" = 7374e11bf54efb3faac268bbc7196c37e6a468b3
+          test "$(git diff --name-only HEAD^^ HEAD^)" = "$(printf '%s\n' scripts/ci_protocol_peers.py scripts/private_upgrade.py scripts/release_xray_076.py)"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/build.yml
+          git diff --check HEAD^^ HEAD
+      - name: Exercise all exact native/private/signed refresh acceptance policies, no signer
         env:
-          KEYSTORE_B64: ${{ secrets.APP_KEYSTORE_BASE64 }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          test -n "$KEYSTORE_B64"
-          printf '%s' "$KEYSTORE_B64" | base64 -d > app/keystore.jks
-          test -s app/keystore.jks
-
-      - name: Sign the ONLY official universal APK
-        env:
-          KEYSTORE_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && secrets.APP_KEYSTORE_PASSWORD || 'phantom-ci-only-2026' }}
-          KEYSTORE_ALIAS: ${{ github.event_name == 'workflow_dispatch' && secrets.APP_KEYSTORE_ALIAS || 'ci-ephemeral' }}
-          KEY_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && secrets.APP_KEY_PASSWORD || 'phantom-ci-only-2026' }}
-        run: |
-          set -euo pipefail
-          dir=app/build/outputs/apk/release
-          unsigned="$dir/app-release-unsigned.apk"
-          signed="$dir/phantom-universal-release.apk"
-          test -s "$unsigned"
-          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -P 16 4 "$unsigned" aligned.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign \
-            --ks app/keystore.jks --ks-key-alias "$KEYSTORE_ALIAS" \
-            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD \
-            --v4-signing-enabled false --out "$signed" aligned.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$signed"
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
-            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$signed" | grep -Fx \
-              'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
-          fi
-          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$signed" \
-            | grep -F "package: name='xyz.wraithnet.phantom'"
-          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
-            for lib in libgojni.so libbox.so; do
-              unzip -Z1 "$signed" "lib/$abi/$lib" >/dev/null
-            done
-          done
-          rm -f aligned.apk
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
-            rm -f app/keystore.jks
-          fi
-
-      - name: Test universal APK audit itself
-        run: |
-          python3 -m unittest discover -s scripts -p 'test_universal_audit.py' -v
-          python3 -m unittest discover -s scripts -p 'test_installed_native.py' -v
-
-      - name: Verify all native ABI and 16 KiB ELF segments in signed universal APK
-        run: |
-          apk=app/build/outputs/apk/release/phantom-universal-release.apk
-          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$apk"
-          stat --format='Universal APK: %s bytes' "$apk"
-          sha256sum "$apk"
-          python3 scripts/audit_universal_apk.py \
-            "$apk"
-
-      - name: Prepare loopback protocol peers
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'full-device-ci') || contains(github.event.pull_request.labels.*.name, 'native-focus-ci')))
-        run: |
-          mkdir -p "$RUNNER_TEMP/peers"
-          cd "$RUNNER_TEMP/peers"
-          curl -fsSL --retry 3 -o xray.zip https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip
-          curl -fsSL --retry 3 -o singbox.tgz https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-linux-amd64.tar.gz
-          echo 'b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82  xray.zip' | sha256sum -c -
-          echo '699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968  singbox.tgz' | sha256sum -c -
-          unzip -q xray.zip xray
-          tar -xf singbox.tgz --strip-components=1 sing-box-1.14.4-linux-amd64/sing-box
-          export PHANTOM_ENDPOINT_FIXTURE=1
-          export PHANTOM_ENDPOINT_FIXTURE_IPV6=1
-          bash "$GITHUB_WORKSPACE/scripts/ci_endpoint_fixture.sh" start
-          python3 "$GITHUB_WORKSPACE/scripts/ci_protocol_peers.py" "$PWD/xray" "$PWD/sing-box" "$GITHUB_WORKSPACE/app/src/androidTest/assets/peers.json" > peers.log 2>&1 &
-          for attempt in {1..15}; do
-            if curl -fsS http://127.0.0.1:34301/ready; then
-              python3 -c 'import json,sys; peers=json.load(open(sys.argv[1])); assert all(name in peers for name in ("tuic-fallback-v4", "tuic-fallback-v6"))' "$GITHUB_WORKSPACE/app/src/androidTest/assets/peers.json"
-              exit 0
-            fi
-            sleep 1
-          done
-          cat peers.log
-          exit 1
-
-      - name: Verify signed 0.3.28 baseline and upgrade signer
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))
-        run: |
-          curl --retry 3 -fsSL -o previous.apk https://github.com/georg1995105-hash/Phantom/releases/download/v0.3.28/phantom-universal-release.apk
-          echo '4ccf65036df8e91a6b9a377be98bed87ab2454342fa416b982d0af68752652c1  previous.apk' | sha256sum -c -
-          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
-          cert='Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
-          "$signer" verify --print-certs previous.apk | grep -Fx "$cert"
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
-            for apk in app/build/outputs/apk/release/phantom-*-release.apk; do
-              "$signer" verify --print-certs "$apk" | grep -Fx "$cert"
-            done
-          fi
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            # Re-sign the baseline with this run's ephemeral CI key so the
-            # Android upgrade test still checks real in-place user data.
-            # The production signing key never enters a PR runner.
-            "$signer" sign --ks app/keystore.jks --ks-key-alias ci-ephemeral \
-              --ks-pass pass:phantom-ci-only-2026 --key-pass pass:phantom-ci-only-2026 \
-              --v4-signing-enabled false \
-              --out previous-ci.apk previous.apk
-            mv previous-ci.apk previous.apk
-            "$signer" verify previous.apk
-          fi
-
-      - name: Enable emulator hardware acceleration
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'full-device-ci') || contains(github.event.pull_request.labels.*.name, 'native-focus-ci')))
-        run: |
-          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
-
-      - name: Exercise focused native cancellation, bridge security and data faults
-        if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'native-focus-ci') && !contains(github.event.pull_request.labels.*.name, 'full-device-ci')
-        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
-        with:
-          api-level: 35
-          target: default
-          arch: x86_64
-          profile: pixel_6
-          avd-name: phantom-native-focus
-          disk-size: 6144M
-          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
-          disable-animations: true
-          script: bash scripts/ci_native_focus.sh
-
-      - name: Keep focused native test evidence
-        if: ${{ !cancelled() && contains(github.event.pull_request.labels.*.name, 'native-focus-ci') && !contains(github.event.pull_request.labels.*.name, 'full-device-ci') }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: native-focus-evidence
-          path: |
-            app/build/reports/androidTests/
-            app/build/outputs/androidTest-results/
-            native-focus-evidence/
-            ${{ runner.temp }}/phantom-endpoint-fixture/dns.log
-          retention-days: 7
-          if-no-files-found: warn
-
-      - name: Run dual Go runtime JNI smoke test on Android
-        id: android_native
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))
-        continue-on-error: true
-        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
-        env:
-          # The build job is contents/actions read-only. Use the repository
-          # token for the release metadata GET, never for public APK downloads.
-          PHANTOM_OTA_METADATA_TOKEN: ${{ github.token }}
-        with:
-          api-level: 35
-          # Pixel Launcher from google_apis displayed its ANR over the clipboard test.
-          target: default
-          arch: x86_64
-          profile: pixel_6
-          # Real signed baseline/delta fixtures share the disposable data disk
-          # with the native instrumentation app and in-place upgrade scenario.
-          disk-size: 6144M
-          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back imagefile:${{ runner.temp }}/phantom-subscription.png
-          pre-emulator-launch-script: bash scripts/ci_qr_camera.sh
-          disable-animations: true
-          script: |
-            bash scripts/ci_emulator.sh
-
-      - name: Test actual LANDSCAPE tablet layout and QR camera scanner
-        id: android_tablet
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))
-        continue-on-error: true
-        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
-        with:
-          api-level: 35
-          target: default
-          arch: x86_64
-          profile: pixel_c
-          avd-name: phantom-landscape-tablet
-          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back imagefile:${{ runner.temp }}/phantom-subscription.png
-          pre-emulator-launch-script: bash scripts/ci_qr_camera.sh
-          disable-animations: true
-          script: python3 scripts/ci_tablet.py
-
-      - name: Test universal APK with an Android TV remote
-        id: android_tv
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))
-        continue-on-error: true
-        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
-        with:
-          api-level: 36
-          target: google-tv
-          arch: x86
-          profile: tv_1080p
-          ram-size: 3072M
-          avd-name: phantom-tv
-          disk-size: 6144M
-          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -memory 4096
-          disable-animations: true
-          script: python3 scripts/ci_tv.py
-
-      - name: Test signed universal APK on Android with 16 KiB pages
-        id: android_16k
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))
-        continue-on-error: true
-        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
-        with:
-          # The Android 15 experimental image also crashed in Android SystemUI.
-          api-level: 36
-          target: google_apis_ps16k
-          arch: x86_64
-          profile: pixel_6
-          ram-size: 4096M
-          avd-name: phantom-16k
-          disk-size: 6144M
-          # The 16 KiB Google APIs image had LMK deaths with the default guest RAM.
-          emulator-options: -dns-server 127.0.0.1 -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -memory 4096
-          disable-animations: true
-          script: python3 scripts/ci_tv.py --16k
-
-      - name: Stop disposable endpoint DNS fixture
-        if: always()
-        run: bash scripts/ci_endpoint_fixture.sh stop
-
-      - name: Enforce successful device tests
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-device-ci'))
-        run: |
-          result=0
-          if [ "${{ steps.android_native.outcome }}" != "success" ]; then
-            echo "::error::Android instrumentation and upgrade tests failed"
-            result=1
-          fi
-          if [ "${{ steps.android_tablet.outcome }}" != "success" ]; then
-            echo "::error::Landscape tablet, single-column list or real QR camera scan failed"
-            result=1
-          fi
-          if [ "${{ steps.android_tv.outcome }}" != "success" ]; then
-            echo "::error::Android TV VPN and D-pad tests failed"
-            result=1
-          fi
-          if [ "${{ steps.android_16k.outcome }}" != "success" ]; then
-            echo "::error::Android 16 KiB runtime tests failed"
-            result=1
-          fi
-          exit "$result"
-
-      - name: Upload theme screen proof
-        if: ${{ !cancelled() && hashFiles('theme-screens/*.png') != '' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: android-theme-screen-proof
-          path: theme-screens/
-          retention-days: 7
-
-      - name: Upload actual APK delta measurements
-        if: ${{ !cancelled() && hashFiles('ota-evidence/*') != '' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: android-ota-artifact-proof
-          path: ota-evidence/
-          retention-days: 7
-
-      - name: Keep full Android instrumentation results
-        if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'full-device-ci')) }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: android-full-instrumentation-results
-          path: |
-            app/build/reports/androidTests/
-            app/build/outputs/androidTest-results/
-            full-native-evidence/
-          retention-days: 7
-          if-no-files-found: warn
-
-      - name: Upload actual Android TV screenshots
-        if: ${{ !cancelled() && hashFiles('tv-screens/*.png') != '' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: android-tv-remote-screens
-          path: tv-screens/
-          retention-days: 7
-
-      - name: Upload upgrade screenshots
-        if: ${{ !cancelled() && hashFiles('upgrade-screens/*.png') != '' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: upgrade-screens
-          path: upgrade-screens/
-          retention-days: 7
-
-      # PR tests use an ephemeral CI key only within this runner.
-      # Never distribute those APKs: they cannot update official installs.
-
-      - name: Upload one universal release APK
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: phantom-release
-          # The universal APK contains arm64/arm32/x86/x86_64. Every channel
-          # must present one installable APK; old clients already fall back to it.
-          path: app/build/outputs/apk/release/phantom-universal-release.apk
-          compression-level: 0
-          retention-days: 2
-
-  # This job never executes project code or receives signing keys.
-  # It publishes only the already-signed, tested build artifacts.
-  publish:
-    if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
-    needs: build
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-      actions: read
-    steps:
-      - name: Checkout release notes
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-
-      - name: Download verified signed APKs
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          pattern: phantom-*
-          path: release-assets/
-          merge-multiple: true
-
-      - name: Validate requested version and assets
-        env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          set -euo pipefail
-          version=$(awk -F '"' '/versionName =/ { print $2; exit }' app/build.gradle.kts)
-          test "$RELEASE_TAG" = "v$version"
-          test -s "release-assets/phantom-universal-release.apk"
-          # Legacy clients look for their ABI first and then fall back to universal.
-          sha256sum release-assets/phantom-universal-release.apk
-
-      - name: Stage single official universal APK
-        env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          set -euo pipefail
-          mkdir -p publish-assets
-          cp release-assets/phantom-universal-release.apk publish-assets/
-          sha256sum publish-assets/phantom-universal-release.apk
-
-      - name: Publish official release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
-        with:
-          tag_name: ${{ inputs.release_tag }}
-          target_commitish: ${{ github.sha }}
-          name: PHANTOM VPN ${{ inputs.release_tag }}
-          files: publish-assets/phantom-universal-release.apk
-          prerelease: false
-          body_path: RELEASE_NOTES.md
-
+          python3 - <<'PY'
+          from pathlib import Path
+          import ast, difflib, subprocess, hashlib, re, json, types, runpy, os, tempfile
+          from unittest.mock import patch
+          parent='7374e11bf54efb3faac268bbc7196c37e6a468b3'
+          product='a204dc61236eb69ad4865e37d7ba93568623d55f'
+          def original(p):return subprocess.check_output(['git','show',parent+':'+p],text=True)
+          def current(p,sha):
+              s=Path(p).read_text();assert hashlib.sha256(s.encode()).hexdigest()==sha;return s
+          lockp='scripts/release_xray_076.py';up='scripts/private_upgrade.py';pp='scripts/ci_protocol_peers.py'
+          lk=current(lockp,'04ecd81ea1ebb5c982bfb19d2b15a7d08153c56c9d3995a65b2122ea490730e1')
+          u=current(up,'0fd539b4e788113a1a5bf5e91a21ece62761aac1aad933b3a57ef77c32f9feee')
+          peer=current(pp,'1a472083645817d2ce81c7c6df5f625631426e66e04b86edfb43aa1725081cd5')
+          for p,s in [(up,u),(pp,peer)]:
+              assert not any(v.startswith('-') and not v.startswith('---') for v in difflib.unified_diff(original(p).splitlines(),s.splitlines(),n=0))
+          for p,s in [(lockp,lk),(up,u),(pp,peer)]:compile(s,p,'exec')
+          oldl=ast.parse(original(lockp));newl=ast.parse(lk)
+          def fn(t,n):return next(ast.dump(s,include_attributes=False) for s in t.body if isinstance(s,ast.FunctionDef) and s.name==n)
+          for n in ('require','digest','verify','api','retained','fetch'):assert fn(oldl,n)==fn(newl,n)
+          g=runpy.run_path(lockp)['main'].__globals__;prior={};exec(compile(original(lockp),'<old>','exec'),prior)
+          for k in ('AAR','SIZE','ELF','ARTIFACT_ID','ARCHIVE','RUN','HEAD','SOURCE','SOURCE_077','BETA_078','BETA_079','BETA_080','BETA_081','BETA_082'):
+              assert prior[k]==g[k]
+          # Authenticate actual exact-source native lock and all earlier A/B protection evidence.
+          R='repos/georg1995105-hash/Phantom'
+          def api(s):return json.loads(subprocess.check_output(['gh','api',R+'/'+s]))
+          r=api('actions/runs/52604438876');assert r['head_sha']=='6cd66e3da0619de9ec0d3b5b8849a18ef45f1681' and r['conclusion']=='success'
+          assert api('git/commits/'+r['head_sha'])['parents'][0]['sha']==product
+          log=subprocess.check_output(['gh','api','--allow-escape-sequences',R+'/actions/jobs/162778435541/logs'],text=True)
+          assert 'PH_SUB_077_CONTROL disconnected=true connected=true sameInstall=true' in log
+          assert 'PH_SUB_082_REPRO green=true refresh=false serversRetained=true' in log
+          assert 'PH_SUB_083_FIXED sameInstall=true manual=true periodic=true domain=true ip=true reserve=true reconnect=true disconnected=true strictAndBlockDenied=true' in log
+          assert 'PH_UNIVERSAL_AAR '+g['AAR']+' '+str(g['SIZE']) in log
+          assert all('PH_UNIVERSAL_SO '+abi+' '+v in log for abi,v in g['ELF'].items())
+          print('Exact .83 A/B evidenced and same immutable reviewed Xray AAR/all four ELF locks.')
+          prior_run=api('actions/runs/52592559354');a=api('actions/artifacts/18175027450')
+          assert prior_run['conclusion']=='success' and prior_run['head_sha']==parent and a['workflow_run']['id']==52592559354 and not a['expired']
+          assert a['digest']=='sha256:99be412180a579bc959a9f5ea1ae23c298eece582f0a2145851b868ed87b308e'
+          good={'source_sha':product,'standalone_beta':'true','private_candidate':'true','publish_release':'false','promote_private':'false',
+                'release_channel':'stable','beta_base_run':'52592559354','private_base_run':'','candidate_run_id':'','candidate_apk_sha256':''}
+          hits=[];g['fetch']=lambda p:hits.append(('fetch',str(p))) or 'pinned';g['verify']=lambda p,kind:hits.append(('verify',kind))
+          def rejected(f,exc=AssertionError):
+              try:f()
+              except exc:return
+              raise AssertionError('Expected proof to reject altered context')
+          def reject_lock(f):
+              n=len(hits);rejected(f,SystemExit);assert len(hits)==n
+          with tempfile.TemporaryDirectory() as td:
+              oldcwd=os.getcwd();os.chdir(td)
+              try:
+                  Path('app').mkdir();p=Path('event.json');out=Path('out.txt')
+                  os.environ.update(GITHUB_EVENT_PATH=str(p.resolve()),GITHUB_OUTPUT=str(out.resolve()),ANDROID_HOME=td)
+                  def select(env,head,sourcever='0.3.83'):
+                      os.environ['SOURCE_SHA']=env['source_sha'];p.write_text(json.dumps({'inputs':env}))
+                      Path('app/build.gradle.kts').write_text('    versionName = "'+sourcever+'"\n')
+                      with patch('subprocess.check_output',return_value=head+'\n'):g['main'](['helper','select','archive.zip'])
+                  def verify(env,line):
+                      os.environ['SOURCE_SHA']=env['source_sha'];p.write_text(json.dumps({'inputs':env}))
+                      with patch('subprocess.check_output',return_value=line+'\n'):g['main'](['helper','verify-apk','test.apk'])
+                  valid="package: name='xyz.wraithnet.phantom.beta' versionCode='110' versionName='0.3.83'"
+                  select(good,product);assert 'mode=pinned' in out.read_text() and hits[-1][0]=='fetch'
+                  verify(good,valid);assert hits[-1]==('verify','apk')
+                  bads=[('standalone_beta','false'),('private_candidate','false'),('publish_release','true'),('release_channel','beta'),
+                        ('beta_base_run','52536103702'),('promote_private','true'),('private_base_run','1'),('candidate_run_id','1'),('candidate_apk_sha256','a'*64)]
+                  for k,bad in bads:
+                      v=dict(good,**{k:bad});reject_lock(lambda:select(v,product));reject_lock(lambda:verify(v,valid))
+                  for bad in (valid.replace('.phantom.beta','.phantom'),valid.replace("'110'","'109'"),valid.replace('0.3.83','0.3.82')):
+                      reject_lock(lambda:verify(good,bad))
+                  wrong=dict(good,source_sha='a'*40)
+                  reject_lock(lambda:select(good,'a'*40));reject_lock(lambda:select(wrong,'a'*40));reject_lock(lambda:verify(wrong,valid))
+                  for name,code,ver,baseline in [('BETA_078',105,'0.3.78','123'),('BETA_079',106,'0.3.79','123'),('BETA_080',107,'0.3.80','123'),('BETA_081',108,'0.3.81','123'),('BETA_082',109,'0.3.82','52536103702')]:
+                      sha=g[name];ev=dict(good,source_sha=sha,beta_base_run=baseline)
+                      select(ev,sha,ver);verify(ev,f"package: name='xyz.wraithnet.phantom.beta' versionCode='{code}' versionName='{ver}'")
+                      reject_lock(lambda:select(dict(ev,publish_release='true'),sha,ver))
+                  # Test exact peer-only conditional, no new route for previous candidates or wrong run.
+                  ppctx=runpy.run_path(Path(oldcwd)/pp)['beta083_public_fixture_enabled'].__globals__
+                  check=ppctx['beta083_public_fixture_enabled']
+                  Path('signed').mkdir();ss=Path('signed/source-commit.txt')
+                  os.environ.update(GITHUB_WORKSPACE=td,STANDALONE_BETA='true',RUNNER_ENVIRONMENT='github-hosted',GITHUB_REPOSITORY='georg1995105-hash/Phantom',GITHUB_REF='refs/heads/main')
+                  ss.write_text(product);p.write_text(json.dumps({'inputs':good}));assert check()
+                  for k,bad in bads:
+                      p.write_text(json.dumps({'inputs':dict(good,**{k:bad})}));assert not check()
+                  p.write_text(json.dumps({'inputs':good}));ss.write_text(g['BETA_082']);assert not check()
+                  ss.write_text(product);os.environ['GITHUB_REF']='refs/heads/untrusted';assert not check()
+              finally:os.chdir(oldcwd)
+          # Extract only pure test helpers, not the actual ADB runner from private_upgrade.py.
+          tree=ast.parse(u);names={'BETA_082_SOURCE','BETA_083_SOURCE','BETA_082_APK_SHA256','PUBLIC_FIXTURE','PUBLIC_FIXTURE_SHA256'}
+          funcs={'require_beta083_pair','require_beta083_identity','owner_detour_profile','owner_origin_detour','signed_public_refresh'}
+          pure=[]
+          for n in tree.body:
+              if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id in names for t in n.targets):pure.append(n)
+              elif isinstance(n,ast.FunctionDef) and n.name in funcs:pure.append(n)
+          assert len(pure)==10
+          ctx={'re':re,'json':json,'hashlib':hashlib};exec(compile(ast.Module(body=pure,type_ignores=[]),'<policy-only>','exec'),ctx)
+          pair=ctx['require_beta083_pair'];ident=ctx['require_beta083_identity']
+          args=[product,ctx['BETA_082_SOURCE'],ctx['BETA_082_APK_SHA256'],True,True];pair(*args)
+          for i,bad in enumerate(['a'*40,'b'*40,'c'*64,False,False]):
+              modified=args.copy();modified[i]=bad;rejected(lambda:pair(*modified))
+          ident((110,'0.3.83'),('uidA','timeA'),('uidA','timeA'))
+          for bad in [(109,'0.3.82'),(110,'0.3.82'),(111,'0.3.83')]:
+              rejected(lambda:ident(bad,('uidA','timeA'),('uidA','timeA')))
+          for bad in [('uidB','timeA'),('uidA','timeB')]:
+              rejected(lambda:ident((110,'0.3.83'),bad,('uidA','timeA')))
+          link='vless://00000000-0000-4000-8000-000000000001@10.0.2.2:34100?type=xhttp&security=none&path=%2Fqa'
+          base=ctx['owner_detour_profile'](link);extended=ctx['owner_origin_detour'](link)
+          assert extended['routing']['rules'][0]=={"type":"field","domain":["full:raw.githubusercontent.com"],"outboundTag":"transport-direct"}
+          extended['routing']['rules'].pop(0);assert extended==base
+          clock=[0.]
+          def tick():clock[0]+=1.;return clock[0]
+          ctx['time']=types.SimpleNamespace(monotonic=tick,sleep=lambda _:None)
+          calls=[];ctx['ui']=lambda label,**kw:calls.append(label);ctx['adb']=lambda *args:''
+          ctx['assert_public_fixture_server']=lambda label:calls.append('serverVisible')
+          def setstate(marker_values,count_values):
+              a=iter(marker_values);b=iter(count_values);last=['original',0]
+              def marker():
+                  last[0]=next(a,last[0]);return last[0]
+              def count():
+                  last[1]=next(b,last[1]);return last[1]
+              ctx['synthetic_store_marker']=marker;ctx['public_fixture_count']=count
+              clock[0]=0.;calls.clear()
+          refresh=ctx['signed_public_refresh']
+          setstate(['old','old'],[0,0]);assert refresh('refresh',False)=='old'
+          assert 'Ошибка обновления · серверы сохранены' in calls
+          setstate(['old','changed'],[0,0]);rejected(lambda:refresh('refresh',False))
+          setstate(['old','old'],[0,1]);rejected(lambda:refresh('refresh',False))
+          setstate(['old','new'],[0,1]);assert refresh('refresh',True)=='new' and 'serverVisible' in calls
+          setstate(['old','new'],[0,0]);rejected(lambda:refresh('refresh',True))
+          setstate(['old','old'],[0,1]);rejected(lambda:refresh('refresh',True))
+          print('PASS: exact .83 private lock, all old gates and immutable native verification preserved; mismatch/promote/public/reuse denied; exact .82 signed baseline and identity; remote peer AND persisted-store success required; old fail must preserve store and never reach peer; scoped public fixture only. Policy-only, not signed APK/device proof.')
+          PY
