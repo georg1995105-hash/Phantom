@@ -1,0 +1,81 @@
+name: QA canonical first-attempt telemetry policy
+on:
+  push:
+    branches: [qa/083-canonical-telemetry-policy-20261230]
+permissions:
+  contents: read
+jobs:
+  policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import ast, hashlib, subprocess, types, json, os, re, time
+          P='scripts/private_upgrade.py'
+          BASE='48cb9fa910ae5916911f812d19ec018d0b64ffcb'
+          s=Path(P).read_text();old=subprocess.check_output(['git','show',BASE+':'+P]).decode()
+          assert s[s.index('def owner_detour_profile'):]==old[old.index('def owner_detour_profile'):]
+          for path in ('.github/workflows/quick-apk.yml','.github/workflows/qa-signed-083-replay.yml','scripts/ci_protocol_peers.py','scripts/private_apk.py','scripts/release_xray_076.py'):
+              assert Path(path).read_bytes()==subprocess.check_output(['git','show',BASE+':'+path])
+          def fn(source,name):
+              t=ast.parse(source);n=next(x for x in t.body if isinstance(x,ast.FunctionDef) and x.name==name)
+              return compile(ast.Module(body=[n],type_ignores=[]),P,'exec')
+          guard=fn(s,'qa_transfer_telemetry_enabled')
+          E=dict(GITHUB_WORKFLOW_REF='georg1995105-hash/Phantom/.github/workflows/quick-apk.yml@refs/heads/main',
+                 GITHUB_EVENT_NAME='workflow_dispatch',GITHUB_REPOSITORY='georg1995105-hash/Phantom',
+                 GITHUB_REF='refs/heads/main',GITHUB_ACTOR='georg1995105-hash',GITHUB_TRIGGERING_ACTOR='georg1995105-hash',
+                 RUNNER_ENVIRONMENT='github-hosted',STANDALONE_BETA='true',GITHUB_EVENT_PATH='/fixture')
+          I=dict(source_sha='a204dc61236eb69ad4865e37d7ba93568623d55f',beta_base_run='52592559354',release_channel='stable',
+                 private_candidate='true',standalone_beta='true',publish_release='false',promote_private='false')
+          def check(env,inputs,diag=False):
+              g=dict(os=types.SimpleNamespace(environ=env),Path=lambda p:types.SimpleNamespace(read_text=lambda:json.dumps({'inputs':inputs})),
+                  json=json,qa_detour_telemetry_enabled=lambda:diag)
+              exec(guard,g);return g['qa_transfer_telemetry_enabled']()
+          assert check(E,I) and check({},None,True)
+          for key,val in (('GITHUB_ACTOR','not-owner'),('GITHUB_TRIGGERING_ACTOR','not-owner'),('GITHUB_EVENT_NAME','push'),
+              ('GITHUB_REF','refs/heads/qa'),('RUNNER_ENVIRONMENT','self-hosted'),('STANDALONE_BETA','false'),('GITHUB_WORKFLOW_REF','other')):
+              assert not check(dict(E,**{key:val}),I),key
+          for key,val in (('source_sha','0'*40),('beta_base_run','1'),('release_channel','beta'),('private_candidate','false'),
+              ('standalone_beta','false'),('publish_release','true'),('promote_private','true'),('candidate_run_id','1')):
+              assert not check(E,dict(I,**{key:val})),key
+          assert not check(E,None)
+          c=fn(s,'verify_tun_transfer')
+          oldc=fn(old,'verify_tun_transfer')
+          def run(compiled,observe,diagnostic,oks,missing=False,oldcode=False):
+              requests=[];traces=[]
+              def shell(cmd,input,**kwargs):
+                  requests.append(input)
+                  _,_,payload=input.partition(b'\r\n\r\n')
+                  assert len(payload)==1048576
+                  ok=oks.pop(0)
+                  return types.SimpleNamespace(returncode=0,stderr=b'',
+                    stdout=b'HTTP/1.1 200 OK\r\n\r\n'+hashlib.sha256(payload).digest()*32768 if ok else b'')
+              def obs(proof):
+                  if missing:raise OSError("fixture unavailable")
+                  return {'peerAccepted':0,'request':{}}
+              g=dict(secrets=types.SimpleNamespace(token_bytes=lambda n:b'X'*n,token_hex=lambda n:'ab'*n),
+                     subprocess=types.SimpleNamespace(run=shell),re=re,hashlib=hashlib,time=time,json=json,
+                     qa_transfer_telemetry_enabled=lambda:observe,qa_detour_telemetry_enabled=lambda:diagnostic,
+                     qa_transfer_observe=obs,snapshot=lambda:({"vpn_status":"connected","vpn_connected_since_elapsed":"123","vpn_last_profile_ref":"abc"},True),
+                     print=lambda *a,**k:traces.append(a))
+              exec(compiled,g)
+              failed=False
+              try:g['verify_tun_transfer']()
+              except AssertionError:failed=True
+              return requests,traces,failed
+          assert run(c,False,False,[True])[0]==run(oldc,False,False,[True])[0]
+          requests,traces,failed=run(c,True,False,[False,True])
+          assert failed and len(requests)==1 and any(t[0]=='QA_TUN_FAILURE_SESSION' for t in traces)
+          assert not any(t[0]=='QA_TUN_FOLLOWUP' for t in traces)
+          requests,traces,failed=run(c,True,True,[False,True])
+          assert failed and len(requests)==2 and any(t[0]=='QA_TUN_FOLLOWUP' for t in traces)
+          assert not run(c,True,False,[True],missing=True)[2]
+          assert run(c,True,False,[False],missing=True)[2]
+          print('CANONICAL_EXACT_PRIVATE_GUARD_FIRST_FAILURE_NO_RETRY_AND_ALL_ORIGINAL_STEPS_UNCHANGED')
+          PY
