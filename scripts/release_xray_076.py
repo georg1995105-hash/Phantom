@@ -14,6 +14,7 @@ SOURCE = "7df65131f00b121a306e5e4a5e28dc999207aa32"
 BETA_079 = "b6ce5c59c9d8c743cc85eab4effb359bf9d1a79f"
 BETA_080 = "b486739fe65b072eff43264fc99c823c12683592"
 BETA_081 = "9cd1cdbd082c2bf1e3a371dfe02098e2b9b432d8"
+BETA_082 = "4918afe0e7bd1bf9b587f51059eea6b872b71043"
 BETA_078 = "5c6f66e49f6f57270c6541c8f4f8973acf365007"
 SOURCE_077 = "1368cbbeb6928dfee23d8a5d30138b1add8d3672"
 AAR = "a7e4965a79b65cd4160f822b6cc8d82162a02faba44027b27372d2e44eb9a4d7"
@@ -123,12 +124,17 @@ def fetch(path):
 
 def require_private_beta():
     inputs = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["inputs"]
-    require(inputs.get("source_sha") == os.environ["SOURCE_SHA"] in (BETA_078, BETA_079, BETA_080, BETA_081) and
+    require(inputs.get("source_sha") == os.environ["SOURCE_SHA"] in (BETA_078, BETA_079, BETA_080, BETA_081, BETA_082) and
             str(inputs.get("standalone_beta")).lower() == "true" and
             str(inputs.get("private_candidate")).lower() == "true" and
             str(inputs.get("publish_release")).lower() == "false" and
             inputs.get("release_channel") == "stable",
             "Diagnostics source is approved only for standalone private Beta")
+    if os.environ["SOURCE_SHA"] == BETA_082:
+        require(inputs.get("beta_base_run") == "52536103702" and
+                str(inputs.get("promote_private")).lower() == "false" and
+                all(inputs.get(key, "") == "" for key in ("private_base_run", "candidate_run_id", "candidate_apk_sha256")),
+                "Reviewed .82 requires the exact delivered .81 private upgrade baseline; no reuse or promotion")
 
 
 def main(argv):
@@ -162,6 +168,12 @@ def main(argv):
                     re.match(r"package: name='xyz\.wraithnet\.phantom\.beta' versionCode='108' versionName='0\.3\.81'(?: |$)", line),
                     "Unexpected audited private Beta package, version or source")
             verify(apk, "apk")
+        elif os.environ["SOURCE_SHA"] == BETA_082 or " versionName='0.3.82'" in line:
+            require_private_beta()
+            require(os.environ["SOURCE_SHA"] == BETA_082 and
+                    re.match(r"package: name='xyz\.wraithnet\.phantom\.beta' versionCode='109' versionName='0\.3\.82'(?: |$)", line),
+                    "Unexpected audited private Beta .82 package, version or source")
+            verify(apk, "apk")
         elif " versionName='0.3.76'" in line or os.environ["SOURCE_SHA"] == SOURCE:
             require(os.environ["SOURCE_SHA"] == SOURCE and
                     re.match(r"package: name='xyz\.wraithnet\.phantom(?:\.beta)?' versionCode='103' versionName='0\.3\.76'(?: |$)", line),
@@ -175,15 +187,15 @@ def main(argv):
     elif mode == "select":
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
         require(os.environ["SOURCE_SHA"] == head, "Source checkout mismatch")
-        if head in (BETA_078, BETA_079, BETA_080, BETA_081):
+        if head in (BETA_078, BETA_079, BETA_080, BETA_081, BETA_082):
             require_private_beta()
-        if head in (SOURCE, SOURCE_077, BETA_078, BETA_079, BETA_080, BETA_081):
+        if head in (SOURCE, SOURCE_077, BETA_078, BETA_079, BETA_080, BETA_081, BETA_082):
             Path("app/libs").mkdir(parents=True, exist_ok=True)
             selected = fetch(Path(arg))
         else:
             gradle = Path("app/build.gradle.kts").read_text()
             require(not Path("tools/mobile-xhttp/native/apply.py").exists() and
-                    not re.search(r'^\s*versionName\s*=\s*"0\.3\.(?:76|77|78|79|80|81)"\s*$', gradle, re.M),
+                    not re.search(r'^\s*versionName\s*=\s*"0\.3\.(?:76|77|78|79|80|81|82)"\s*$', gradle, re.M),
                     "This source requires an explicit reviewed Xray engine lock")
             selected = "upstream"
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
