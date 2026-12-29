@@ -22,8 +22,23 @@ class SubscriptionRefreshTest {
     @Test fun backgroundKeepsItsOwnBudgetAndManualCancellationPropagates() = runBlocking {
         assertEquals(42, SubscriptionRefresh.withBudget(false, 0L) { 42 })
         val cancellation = CancellationException("stop")
-        assertSame(cancellation, runCatching {
+        val failure = runCatching {
             SubscriptionRefresh.withBudget<Unit>(true) { throw cancellation }
-        }.exceptionOrNull())
+        }.exceptionOrNull()
+        // JVM coroutine stack-trace recovery may copy the exception with the original as its cause.
+        assertEquals(cancellation.javaClass, failure?.javaClass)
+        assertEquals(cancellation.message, failure?.message)
+        if (failure !== cancellation) assertSame(cancellation, failure?.cause)
+    }
+
+    @Test fun manualCancellationPreservesCustomState() = runBlocking {
+        // Recovery cannot safely copy an exception with additional state.
+        val cancellation = object : CancellationException("stop") {
+            val requestId = 42
+        }
+        val failure = runCatching {
+            SubscriptionRefresh.withBudget<Unit>(true) { throw cancellation }
+        }.exceptionOrNull()
+        assertSame(cancellation, failure)
     }
 }
