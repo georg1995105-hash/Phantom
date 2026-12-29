@@ -82,6 +82,44 @@ class ProxyEgressProofTest {
         }
     }
 
+    @Test fun vlessSocketConnectorIsNotPayloadEgress() {
+        val base = JSONObject(XrayConfigBuilder.buildSocksBridge(38001))
+        val outbounds = base.getJSONArray("outbounds")
+        val definitions = listOf(
+            """{"tag":"socket-direct","protocol":"freedom","settings":{"domainStrategy":"UseIP"}}""",
+            """{"tag":"redirected","protocol":"freedom","settings":{"redirect":"127.0.0.1:8080"}}""",
+            """{"tag":"folded","protocol":"freedom","Settings":{}}""",
+            """{"tag":"reinject","protocol":"loopback"}""",
+            """{"tag":"good","protocol":"vless","streamSettings":{"sockopt":{"dialerProxy":"socket-direct"}}}""",
+            """{"tag":"download","protocol":"vless","streamSettings":{"network":"xhttp","xhttpSettings":{"extra":{"downloadSettings":{"sockopt":{"dialerProxy":"socket-direct"}}}}}}""",
+            """{"tag":"redirect-chain","protocol":"vless","streamSettings":{"sockopt":{"dialerProxy":"redirected"}}}""",
+            """{"tag":"legacy","protocol":"vless","proxySettings":{"tag":"socket-direct"}}""",
+            """{"tag":"other","protocol":"vmess","streamSettings":{"sockopt":{"dialerProxy":"socket-direct"}}}""",
+            """{"tag":"unknown-position","protocol":"vless","streamSettings":{"arbitrary":{"dialerProxy":"socket-direct"}}}""",
+            """{"tag":"folded-chain","protocol":"vless","streamSettings":{"sockopt":{"dialerProxy":"folded"}}}""",
+            """{"tag":"reinject-chain","protocol":"vless","streamSettings":{"sockopt":{"dialerProxy":"reinject"}}}""",
+            """{"tag":"cycle","protocol":"vless","streamSettings":{"sockopt":{"dialerProxy":"cycle"}}}"""
+        )
+        definitions.forEach { outbounds.put(JSONObject(it)) }
+        val allowed = setOf("good", "download")
+        val selected = listOf("good", "download", "socket-direct", "redirect-chain", "legacy", "other",
+            "unknown-position", "folded-chain", "reinject-chain", "cycle")
+        val originalRules = JSONArray()
+        selected.forEachIndexed { index, tag ->
+            originalRules.put(JSONObject().put("type", "field").put("port", 8000 + index).put("outboundTag", tag))
+        }
+        base.getJSONObject("routing").put("rules", originalRules)
+        val result = JSONObject(XrayConfigBuilder.withProxyEgressCheck(base.toString(), 38002, "proof-key"))
+        val rules = result.getJSONObject("routing").getJSONArray("rules")
+        selected.forEachIndexed { index, tag ->
+            val route = rules.getJSONObject(index).getString("outboundTag")
+            if (tag in allowed) assertEquals(tag, route)
+            else assertTrue("$tag gained a payload egress", route.endsWith("egress-block"))
+            assertEquals(originalRules.getJSONObject(index).toString(),
+                rules.getJSONObject(index + selected.size + 1).toString())
+        }
+    }
+
     @Test fun balancersCannotFallBackToUnsafeDefaultOrSelectReinjection() {
         val base = JSONObject(XrayConfigBuilder.buildSocksBridge(38001))
         val outbounds = base.getJSONArray("outbounds")

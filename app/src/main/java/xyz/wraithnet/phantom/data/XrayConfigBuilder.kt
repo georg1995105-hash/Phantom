@@ -235,14 +235,31 @@ object XrayConfigBuilder {
         "blackhole", "block",
     )
 
+    /** A terminal freedom handler may dial the transport peer of VLESS, but
+     * it is never a proven payload egress. Xray's DialSystem redirects the new
+     * outbound target to the configured remote VLESS destination, not the
+     * original request. Keep this exception deliberately narrow. */
+    private fun plainFreedomConnector(outbound: JSONObject): Boolean {
+        if (outbound.optString("protocol") != "freedom" ||
+            outbound.keys().asSequence().any { it !in setOf("tag", "protocol", "settings") }) return false
+        if (outbound.isNull("settings")) return true
+        val settings = outbound.optJSONObject("settings") ?: return false
+        return settings.keys().asSequence().all { it == "domainStrategy" } &&
+            (settings.isNull("domainStrategy") || settings.opt("domainStrategy") is String)
+    }
+
     private fun provenEgressTags(outbounds: List<JSONObject>): Set<String> {
         val missing = mutableMapOf<String, Int>()
         val dependents = mutableMapOf<String, MutableList<String>>()
         val ready = ArrayDeque<String>()
-        for ((tag, matches) in outbounds.groupBy { it.optString("tag") }) {
+        val groups = outbounds.groupBy { it.optString("tag") }
+        val connectors = groups.filter { (tag, matches) ->
+            tag.isNotBlank() && matches.singleOrNull()?.let(::plainFreedomConnector) == true
+        }.keys
+        for ((tag, matches) in groups) {
             val outbound = matches.singleOrNull() ?: continue
             if (tag.isBlank() || outbound.optString("protocol").lowercase() !in provenEgressProtocols) continue
-            val detours = egressDetours(outbound)
+            val detours = egressDetours(outbound, connectors)
             missing[tag] = detours.size
             for (detour in detours) dependents.getOrPut(detour, ::mutableListOf).add(tag)
             if (detours.isEmpty()) ready.addLast(tag)
@@ -262,7 +279,7 @@ object XrayConfigBuilder {
         return proven
     }
 
-    private fun egressDetours(outbound: JSONObject): Set<String> = buildSet {
+    private fun egressDetours(outbound: JSONObject, connectors: Set<String>): Set<String> = buildSet {
         for (key in outbound.keys()) {
             if (key.equals("proxySettings", ignoreCase = true)) {
                 val settings = outbound.optJSONObject(key) ?: continue
@@ -273,6 +290,21 @@ object XrayConfigBuilder {
         }
         // XHTTP can have an independent socket policy in its download stream,
         // including inside extra. Inspect transport subobjects as well.
+        // Only canonical socket-policy objects whose target is the VLESS
+        // transport endpoint may use a terminal freedom connector. Do not
+        // exempt legacy proxySettings, arbitrary nested data or other protocols.
+        val sockets = buildList<JSONObject> {
+            if (outbound.optString("protocol") == "vless") {
+                val stream = outbound.optJSONObject("streamSettings")
+                stream?.optJSONObject("sockopt")?.let(::add)
+                if (stream?.optString("network") in setOf("xhttp", "splithttp")) {
+                    val xhttp = stream?.optJSONObject("xhttpSettings")
+                    xhttp?.optJSONObject("downloadSettings")?.optJSONObject("sockopt")?.let(::add)
+                    xhttp?.optJSONObject("extra")?.optJSONObject("downloadSettings")
+                        ?.optJSONObject("sockopt")?.let(::add)
+                }
+            }
+        }
         val pending = ArrayDeque<Any>()
         outbound.keys().asSequence().filter { it.equals("streamSettings", ignoreCase = true) }
             .mapNotNull(outbound::optJSONObject).forEach(pending::addLast)
@@ -280,7 +312,8 @@ object XrayConfigBuilder {
             when (val value = pending.removeFirst()) {
                 is JSONObject -> for (key in value.keys()) {
                     val child = value.get(key)
-                    if (key.equals("dialerProxy", ignoreCase = true) && child is String && child.isNotEmpty()) add(child)
+                    if (key.equals("dialerProxy", ignoreCase = true) && child is String && child.isNotEmpty() &&
+                        !(key == "dialerProxy" && child in connectors && sockets.any { it === value })) add(child)
                     if (child is JSONObject || child is JSONArray) pending.addLast(child)
                 }
                 is JSONArray -> for (index in 0 until value.length()) {
