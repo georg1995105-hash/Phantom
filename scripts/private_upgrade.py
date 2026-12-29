@@ -319,6 +319,30 @@ def signed_public_refresh(refresh_label, expect_success):
     raise AssertionError("Signed ordinary refresh did not both reach the remote XHTTP peer and commit the synthetic subscription")
 
 
+def choose_signed_personal_upgrade():
+    # The preceding disconnected HTTPS import is deliberately a documentation-IP
+    # fixture. HomeScreen retains the first imported selection when additional
+    # keys arrive. Select the live synthetic peer through the actual UI before
+    # power-on, and wait for its ordinary selection transaction to commit.
+    state, tun = snapshot()
+    assert not tun, "Expected disconnected synthetic baseline before selection"
+    prior = (state.get("selected_server_id"), state.get("selected_subscription_id"))
+    assert all(prior), "Disconnected first import must own a stored selection"
+    ui("Выбрать сервер PersonalUpgrade", scroll=True, click=True)
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        chosen, tun = snapshot()
+        current = (chosen.get("selected_server_id"), chosen.get("selected_subscription_id"))
+        assert not tun, "Selection unexpectedly started the disconnected VPN"
+        if all(current) and current[0] != prior[0] and current[1] != prior[1]:
+            for _ in range(3):
+                adb("shell", "input", "swipe", "540", "600", "540", "1680", "350")
+            print("BETA_083_SIGNED_INITIAL_NORMAL_SELECTION committed=true", flush=True)
+            return
+        time.sleep(.1)
+    raise AssertionError("Normal PersonalUpgrade selection did not commit")
+
+
 def snapshot():
     # Only the disposable emulator's VPN state and interface names need root.
     # Never print preference contents. Data probes run as the independent shell UID.
@@ -452,10 +476,16 @@ if beta_upgrade:
 else:
     adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY, "-a", "android.intent.action.VIEW",
                              "-d", fixture + "#PersonalUpgrade"]))
-ui("PersonalUpgrade")
+if beta_083:
+    choose_signed_personal_upgrade()
+else:
+    ui("PersonalUpgrade")
 ui("Подключить VPN", click=True)
 ui("Подключено")
 before = active()
+if beta_083:
+    assert before[1] == hashlib.sha256((fixture + "#PersonalUpgrade").encode()).hexdigest(), "Connected wrong synthetic initial profile"
+    print("BETA_083_SIGNED_INITIAL_PROFILE exact=true", flush=True)
 baseline = installed()
 gradle = Path("selected.gradle").read_text()
 target_code = int(re.search(r"versionCode = (\d+)", gradle)[1])
