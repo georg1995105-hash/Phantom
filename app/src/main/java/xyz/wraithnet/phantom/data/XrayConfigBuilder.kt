@@ -187,48 +187,183 @@ object XrayConfigBuilder {
         outbounds.put(JSONObject().put("protocol", "blackhole").put("tag", blockTag))
         val routing = root.optJSONObject("routing") ?: JSONObject().also { root.put("routing", it) }
         routing.requireExactKeys("rules", "balancers")
+        routing.requireExactKeys("script")
+        require(routing.optString("script").isEmpty()) { "Scripted routing cannot be attested" }
         val balancers = routing.optJSONArray("balancers") ?: JSONArray()
-        val provenBalancers = mutableSetOf<String>()
-        for (i in 0 until balancers.length()) {
-            val balancer = balancers.getJSONObject(i)
-            balancer.requireExactKeys("tag", "selector", "fallbackTag")
-            val selectors = balancer.xrayStringList("selector")
-            val candidates = tags.filter { tag -> selectors.any(tag::startsWith) }
-            val fallback = (balancer.opt("fallbackTag") as? String).orEmpty()
-            // Xray dispatches to the default outbound if a balancer cannot pick
-            // a route and has no explicit fallback.
-            if (candidates.isNotEmpty() && candidates.all { it in proven } &&
-                fallback.ifEmpty { defaultTag } in proven
-            ) provenBalancers.add(balancer.optString("tag"))
-            balancer.excludeInternalOutbounds("selector", listOf(blockTag), tags)
-        }
-        for (key in listOf("observatory", "burstObservatory"))
-            root.optJSONObject(key)?.excludeInternalOutbounds("subjectSelector", listOf(blockTag), tags)
+        val originalBalancers = (0 until balancers.length()).map(balancers::getJSONObject)
+        originalBalancers.forEach { it.requireExactKeys("tag", "selector", "fallbackTag") }
         val originalRules = routing.optJSONArray("rules") ?: JSONArray()
-        val rules = JSONArray()
-        for (i in 0 until originalRules.length()) {
-            val rule = originalRules.getJSONObject(i)
-            rule.requireExactKeys("inboundTag", "outboundTag", "balancerTag", "ruleTag", "webhook")
-            val owners = rule.xrayStringList("inboundTag")
-            if (owners.isNotEmpty() && tun.optString("tag") !in owners) continue
-            val copy = JSONObject(rule.toString()).put("inboundTag", JSONArray().put(probeTag))
-            copy.remove("ruleTag")
-            copy.remove("webhook")
-            val outboundTag = copy.optString("outboundTag")
-            val provenRoute = if (outboundTag.isNotEmpty()) outboundTag in proven
-                else copy.optString("balancerTag") in provenBalancers
-            if (!provenRoute) {
-                copy.remove("balancerTag")
-                copy.put("outboundTag", blockTag)
-            }
-            rules.put(copy)
+        val providerRules = (0 until originalRules.length()).map(originalRules::getJSONObject)
+        providerRules.forEach {
+            it.requireExactKeys("inboundTag", "outboundTag", "balancerTag", "ruleTag", "webhook")
         }
-        rules.put(JSONObject().put("type", "field").put("inboundTag", JSONArray().put(probeTag))
-            .put("outboundTag", if (defaultTag in proven) defaultTag else blockTag))
-        for (i in 0 until originalRules.length()) rules.put(originalRules.get(i))
+
+        val rules = JSONArray()
+        val internalTags = mutableListOf(blockTag)
+        val tunTag = tun.optString("tag")
+        val proofBalancers = isolateEgressBalancers(
+            original, originalBalancers, providerRules, proven, defaultTag, tunTag, blockTag,
+            prefix + "phantom-egress-$password-", outbounds, balancers, rules, internalTags,
+        )
+        for (i in 0 until balancers.length()) {
+            balancers.getJSONObject(i).excludeInternalOutbounds("selector", internalTags, tags)
+        }
+        for (key in listOf("observatory", "burstObservatory")) {
+            root.optJSONObject(key)?.excludeInternalOutbounds("subjectSelector", internalTags, tags)
+        }
+        for (rule in providerRules) {
+            val owners = rule.xrayStringList("inboundTag")
+            if (owners.isEmpty() || tunTag in owners) {
+                rules.put(egressRule(rule, probeTag, proven, proofBalancers, blockTag))
+            }
+        }
+        rules.put(egressCatchAll(probeTag, if (defaultTag in proven) defaultTag else blockTag))
+        providerRules.forEach { rules.put(it) }
         routing.put("rules", rules)
         return root.toString()
     }
+
+    private data class EgressLoopback(
+        val precedingRules: List<JSONObject>,
+        val exitRule: JSONObject,
+    )
+
+    private data class EgressBalancer(
+        val source: JSONObject,
+        val loopback: EgressLoopback,
+        val index: Int,
+    )
+
+    /**
+     * A native loopback redispatches through the provider router, so reusing its
+     * inbound tag could select a direct rule. Give each accepted fallback a new
+     * inbound and copy its rules with the same fail-closed policy as the probe.
+     */
+    private fun isolateEgressBalancers(
+        original: List<JSONObject>,
+        originalBalancers: List<JSONObject>,
+        providerRules: List<JSONObject>,
+        proven: Set<String>,
+        defaultTag: String,
+        tunTag: String,
+        blockTag: String,
+        scope: String,
+        outbounds: JSONArray,
+        balancers: JSONArray,
+        rules: JSONArray,
+        internalTags: MutableList<String>,
+    ): Map<String, String> {
+        val tags = original.map { it.optString("tag") }.filter(String::isNotBlank)
+        val loopbacks = original.groupBy { it.optString("tag") }.mapNotNull { (tag, entries) ->
+            val source = entries.singleOrNull() ?: return@mapNotNull null
+            val loopback = egressLoopback(source, providerRules, tunTag) ?: return@mapNotNull null
+            tag to loopback
+        }.toMap()
+        val counts = originalBalancers.groupingBy { it.optString("tag") }.eachCount()
+        val accepted = mutableMapOf<String, String>()
+        val pending = mutableMapOf<String, MutableList<EgressBalancer>>()
+        val ready = ArrayDeque<String>()
+        for ((index, balancer) in originalBalancers.withIndex()) {
+            val tag = balancer.optString("tag")
+            if (tag.isBlank() || counts[tag] != 1) continue
+            val selectors = balancer.xrayStringList("selector")
+            val candidates = tags.filter { candidate -> selectors.any(candidate::startsWith) }
+            if (candidates.isEmpty() || candidates.any { it !in proven }) continue
+
+            val fallback = (balancer.opt("fallbackTag") as? String).orEmpty().ifEmpty { defaultTag }
+            if (fallback in proven) {
+                accepted[tag] = tag
+                ready.addLast(tag)
+            } else {
+                val loopback = loopbacks[fallback] ?: continue
+                val next = loopback.exitRule.optString("balancerTag")
+                pending.getOrPut(next) { mutableListOf() }.add(EgressBalancer(balancer, loopback, index))
+            }
+        }
+
+        // Grow from verified terminal routes; a cycle or unknown target never
+        // enters the queue. The original balancing strategy and candidates stay intact.
+        while (ready.isNotEmpty()) {
+            val next = ready.removeFirst()
+            for ((source, loopback, index) in pending.remove(next).orEmpty()) {
+                val inboundTag = "$scope-in-$index"
+                val outboundTag = "$scope-loop-$index"
+                val balancerTag = "$scope-balancer-$index"
+                outbounds.put(JSONObject().put("tag", outboundTag).put("protocol", "loopback")
+                    .put("settings", JSONObject().put("inboundTag", inboundTag)))
+                balancers.put(JSONObject(source.toString()).put("tag", balancerTag)
+                    .put("fallbackTag", outboundTag))
+                internalTags.add(outboundTag)
+                for (rule in loopback.precedingRules) {
+                    rules.put(egressRule(rule, inboundTag, proven, emptyMap(), blockTag))
+                }
+                rules.put(egressRule(loopback.exitRule, inboundTag, proven, accepted, blockTag))
+                rules.put(egressCatchAll(inboundTag, blockTag))
+                val originalTag = source.getString("tag")
+                accepted[originalTag] = balancerTag
+                ready.addLast(originalTag)
+            }
+        }
+        return accepted
+    }
+
+    /** Recognize a dedicated, unconditional TCP fallback used by the provider. */
+    private fun egressLoopback(
+        source: JSONObject,
+        rules: List<JSONObject>,
+        tunTag: String,
+    ): EgressLoopback? {
+        if (source.optString("protocol") != "loopback" ||
+            source.keys().asSequence().any { it !in setOf("tag", "protocol", "settings") }) return null
+        val settings = source.optJSONObject("settings") ?: return null
+        if (settings.length() != 1) return null
+        val inbound = settings.opt("inboundTag") as? String ?: return null
+        if (inbound.isBlank() || inbound == tunTag) return null
+
+        val preceding = mutableListOf<JSONObject>()
+        for (rule in rules) {
+            val owners = rule.xrayStringList("inboundTag")
+            if (owners.isNotEmpty() && inbound !in owners) continue
+            if (!rule.has("balancerTag")) {
+                preceding.add(rule)
+                continue
+            }
+            if (owners != listOf(inbound) || rule.optString("type") != "field" ||
+                rule.optString("network") !in setOf("tcp", "tcp,udp", "udp,tcp") ||
+                rule.keys().asSequence().any {
+                    it !in setOf("type", "inboundTag", "network", "balancerTag", "ruleTag", "webhook")
+                }) return null
+            return EgressLoopback(preceding, rule)
+        }
+        return null
+    }
+
+    private fun egressRule(
+        original: JSONObject,
+        inboundTag: String,
+        proven: Set<String>,
+        balancers: Map<String, String>,
+        blockTag: String,
+    ): JSONObject {
+        val copy = JSONObject(original.toString()).put("inboundTag", JSONArray().put(inboundTag))
+        copy.remove("ruleTag")
+        copy.remove("webhook")
+        val outbound = copy.optString("outboundTag")
+        val balancer = balancers[copy.optString("balancerTag")]
+        when {
+            outbound.isNotEmpty() && outbound in proven -> copy.remove("balancerTag")
+            outbound.isEmpty() && balancer != null -> copy.put("balancerTag", balancer)
+            else -> {
+                copy.remove("balancerTag")
+                copy.put("outboundTag", blockTag)
+            }
+        }
+        return copy
+    }
+
+    private fun egressCatchAll(inboundTag: String, outboundTag: String): JSONObject =
+        JSONObject().put("type", "field").put("inboundTag", JSONArray().put(inboundTag))
+            .put("outboundTag", outboundTag)
 
     private val provenEgressProtocols = setOf(
         "vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "wireguard", "masque",

@@ -148,6 +148,85 @@ class ProxyEgressProofTest {
         assertEquals("mixed", rules.getJSONObject(4).getString("balancerTag"))
     }
 
+    @Test fun countryFallbackUsesIsolatedRoutesAndPreservesOrdinaryRouting() {
+        val base = countryFallback()
+        val providerRouting = base.getJSONObject("routing")
+        val providerRules = providerRouting.getJSONArray("rules")
+        val providerBalancers = providerRouting.getJSONArray("balancers")
+        val result = JSONObject(XrayConfigBuilder.withProxyEgressCheck(base.toString(), 38002, "proof-key"))
+        val routing = result.getJSONObject("routing")
+        val rules = routing.getJSONArray("rules")
+        val balancers = routing.getJSONArray("balancers")
+        val outbounds = result.getJSONArray("outbounds")
+        val proofRules = (0 until rules.length() - providerRules.length()).map(rules::getJSONObject)
+        fun rulesFor(tag: String) = proofRules.filter { it.getJSONArray("inboundTag").getString(0) == tag }
+        fun balancer(tag: String) = (0 until balancers.length()).map(balancers::getJSONObject)
+            .single { it.getString("tag") == tag }
+
+        var scope = "phantom-egress-proof-key"
+        for (remote in listOf("proxy", "se", "fi", "nl")) {
+            val scopedRules = rulesFor(scope)
+            assertTrue("Direct exceptions must fail closed even after reinjection",
+                scopedRules.first().getString("outboundTag").endsWith("egress-block"))
+            val selected = balancer(scopedRules[1].getString("balancerTag"))
+            assertEquals(remote, selected.getJSONArray("selector").getString(0))
+            val fallback = selected.getString("fallbackTag")
+            if (remote == "nl") {
+                assertEquals("block", fallback)
+            } else {
+                val loop = (0 until outbounds.length()).map(outbounds::getJSONObject)
+                    .single { it.getString("tag") == fallback }
+                scope = loop.getJSONObject("settings").getString("inboundTag")
+                assertFalse(scope.startsWith("failover-"))
+            }
+        }
+        for (i in 0 until providerBalancers.length()) {
+            assertEquals(providerBalancers.getJSONObject(i).toString(), balancers.getJSONObject(i).toString())
+        }
+        for (i in 0 until providerRules.length()) {
+            assertEquals(providerRules.getJSONObject(i).toString(),
+                rules.getJSONObject(rules.length() - providerRules.length() + i).toString())
+        }
+    }
+
+    @Test fun cyclicAndDirectCountryFallbacksCannotProveEgress() {
+        for (fallback in listOf("loop-se", "direct", "missing")) {
+            val base = countryFallback()
+            base.getJSONObject("routing").getJSONArray("balancers").getJSONObject(3)
+                .put("fallbackTag", fallback)
+            val result = JSONObject(XrayConfigBuilder.withProxyEgressCheck(base.toString(), 38002, "proof-key"))
+            val routing = result.getJSONObject("routing")
+            assertEquals(4, routing.getJSONArray("balancers").length())
+            val mainRule = routing.getJSONArray("rules").getJSONObject(1)
+            assertTrue(mainRule.getString("outboundTag").endsWith("egress-block"))
+        }
+    }
+
+    private fun countryFallback(): JSONObject = JSONObject(XrayConfigBuilder.buildSocksBridge(38001)).apply {
+        val outbounds = getJSONArray("outbounds")
+        for (remote in listOf("se", "fi", "nl")) {
+            outbounds.put(JSONObject().put("tag", remote).put("protocol", "vless"))
+            outbounds.put(JSONObject().put("tag", "loop-$remote").put("protocol", "loopback")
+                .put("settings", JSONObject().put("inboundTag", "failover-$remote")))
+        }
+        getJSONObject("routing").put("balancers", JSONArray("""
+            [
+              {"tag":"balancer-de","selector":["proxy"],"fallbackTag":"loop-se","strategy":{"type":"roundRobin"}},
+              {"tag":"balancer-se","selector":["se"],"fallbackTag":"loop-fi","strategy":{"type":"roundRobin"}},
+              {"tag":"balancer-fi","selector":["fi"],"fallbackTag":"loop-nl","strategy":{"type":"roundRobin"}},
+              {"tag":"balancer-nl","selector":["nl"],"fallbackTag":"block","strategy":{"type":"roundRobin"}}
+            ]
+        """.trimIndent())).put("rules", JSONArray("""
+            [
+              {"type":"field","domain":["domain:direct.example"],"outboundTag":"direct"},
+              {"type":"field","network":"tcp,udp","inboundTag":["failover-se"],"balancerTag":"balancer-se"},
+              {"type":"field","network":"tcp,udp","inboundTag":["failover-fi"],"balancerTag":"balancer-fi"},
+              {"type":"field","network":"tcp,udp","inboundTag":["failover-nl"],"balancerTag":"balancer-nl"},
+              {"type":"field","network":"tcp,udp","balancerTag":"balancer-de"}
+            ]
+        """.trimIndent()))
+    }
+
     @Test fun bridgeCredentialsAreOnTheActualNativeSchema() {
         val root = JSONObject(XrayConfigBuilder.buildEncryptedBridge(38001, "session-secret"))
         val outbound = root.getJSONArray("outbounds").getJSONObject(0)
