@@ -37,8 +37,9 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$SOURCE_SHA" = 9cd1cdbd082c2bf1e3a371dfe02098e2b9b432d8
-          test "$(git rev-parse HEAD^)" = "b5926e2f8fc36e7bbc2af9268169b5f11499dfe9"
-          test "$(git rev-parse HEAD^^)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^)" = "a065815f06f13a6b327847a75c1613cbe820a93a"
+          test "$(git rev-parse HEAD^^)" = "b5926e2f8fc36e7bbc2af9268169b5f11499dfe9"
+          test "$(git rev-parse HEAD^^^)" = "$SOURCE_SHA"
           test "$(git rev-parse "$SOURCE_SHA^")" = b486739fe65b072eff43264fc99c823c12683592
           git diff --check HEAD^ HEAD
           test -z "$(git diff --name-only "$SOURCE_SHA" HEAD -- app/src/main app/build.gradle.kts RELEASE_NOTES.md)"
@@ -117,10 +118,29 @@ jobs:
           echo '699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968  singbox.tgz' | sha256sum -c -
           unzip -q xray.zip xray
           tar -xf singbox.tgz --strip-components=1 sing-box-1.14.4-linux-amd64/sing-box
+          # Disposable CA restricted to this synthetic hostname by the QA debug
+          # resource; ordinary public TLS still uses the platform trust store.
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -sha256 \
+            -subj '/CN=Phantom owner regression disposable CA' \
+            -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+            -keyout owner-ca.key -out owner-ca.pem >/dev/null 2>&1
+          openssl req -new -newkey rsa:2048 -nodes -sha256 \
+            -subj '/CN=owner-sub.phantom.test' -keyout owner-server.key -out owner-server.csr >/dev/null 2>&1
+          printf '%s\n' 'subjectAltName=DNS:owner-sub.phantom.test' 'extendedKeyUsage=serverAuth' \
+            'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature,keyEncipherment' > owner-server.ext
+          openssl x509 -req -in owner-server.csr -CA owner-ca.pem -CAkey owner-ca.key -CAcreateserial \
+            -days 1 -sha256 -extfile owner-server.ext -out owner-server.pem
+          openssl verify -CAfile owner-ca.pem -verify_hostname owner-sub.phantom.test owner-server.pem
+          mkdir -p "$GITHUB_WORKSPACE/app/src/debug/res/raw"
+          cp owner-ca.pem "$GITHUB_WORKSPACE/app/src/debug/res/raw/owner_fixture_ca.pem"
+          test ! -e "$GITHUB_WORKSPACE/app/src/main/res/raw/owner_fixture_ca.pem"
+          test ! -e "$GITHUB_WORKSPACE/app/src/release/res/raw/owner_fixture_ca.pem"
+          export PHANTOM_OWNER_TLS_CERT="$PWD/owner-server.pem"
+          export PHANTOM_OWNER_TLS_KEY="$PWD/owner-server.key"
           export PHANTOM_HANDOVER_FIXTURE=1
           python3 "$GITHUB_WORKSPACE/scripts/ci_protocol_peers.py" "$PWD/xray" "$PWD/sing-box" "$GITHUB_WORKSPACE/app/src/androidTest/assets/peers.json" > peers.log 2>&1 &
           for attempt in {1..15}; do
-            if curl -fsS http://127.0.0.1:34301/ready; then
+            if curl -fsS http://127.0.0.1:34301/ready && curl --noproxy "*" -fsS --cacert owner-ca.pem --resolve owner-sub.phantom.test:34306:127.0.0.1 https://owner-sub.phantom.test:34306/OwnerRegression/json >/dev/null; then
               python3 -c 'import json,sys; assert "VLESS-XHTTP-REALITY" in json.load(open(sys.argv[1]))' "$GITHUB_WORKSPACE/app/src/androidTest/assets/peers.json"
               exit 0
             fi
@@ -129,7 +149,7 @@ jobs:
           cat peers.log
           exit 1
 
-      - name: Build exact baseline then candidate and focused unit tests
+      - name: Build exact baseline and candidate with isolated debug HTTPS fixture
         run: bash scripts/ci_owner_regression.sh build
 
       - name: On one Android installation require actual old regression and fixed native route
@@ -151,6 +171,5 @@ jobs:
           name: owner-transport-regression
           path: |
             owner-regression-evidence/
-            app/build/test-results/testDebugUnitTest/
           retention-days: 7
           if-no-files-found: warn

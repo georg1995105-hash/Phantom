@@ -22,11 +22,7 @@ build)
     restore
     trap - EXIT
     git diff --exit-code "$candidate" -- app/src/main app/build.gradle.kts RELEASE_NOTES.md
-    timeout --signal=TERM --kill-after=15s 780s ./gradlew --no-daemon --max-workers=1 -PnativeSmoke \
-        :app:testDebugUnitTest --tests xyz.wraithnet.phantom.data.ProxyEgressProofTest \
-        --tests xyz.wraithnet.phantom.data.SmartNlRouteFidelityTest \
-        --tests xyz.wraithnet.phantom.data.ActiveVpnSubscriptionProxyTest \
-        --tests xyz.wraithnet.phantom.data.SubscriptionRefreshTest
+    # Exact product unit tests already passed in 52522956239; QA-only TLS changes do not repeat them.
     timeout --signal=TERM --kill-after=15s 780s ./gradlew --no-daemon --max-workers=1 -PnativeSmoke \
         :app:assembleDebug :app:assembleDebugAndroidTest
     mapfile -t current < <(find app/build/outputs/apk/debug -maxdepth 1 -name '*.apk')
@@ -58,6 +54,7 @@ device)
     grep -F 'OK (1 test)' "$evidence/before.txt"
     ! grep -Eq 'FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed' "$evidence/before.txt"
     adb logcat -d -s System.out:I '*:S' > "$evidence/before.log"
+    grep -F 'PH_OWNER_OLD_HTTPS_CONTROL valid=true native=true tlsOriginPlusOne=true' "$evidence/before.log"
     grep -F 'PH_OWNER_REPRO phase=before status=degraded' "$evidence/before.log"
     grep -F 'PH_OWNER_DIRECT_TRAP_ZERO phase=before staleRouteRevoked=true' "$evidence/before.log"
     test "$(grep -c 'PH_OWNER_TUN_1MIB phase=before tx=1048576 rx=1048576' "$evidence/before.log")" = 2

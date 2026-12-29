@@ -9,6 +9,7 @@ import secrets
 import select
 import socket
 import socketserver
+import ssl
 import struct
 import threading
 import subprocess
@@ -19,6 +20,7 @@ import uuid
 
 
 HANDOVER_FIXTURE = os.environ.get("PHANTOM_HANDOVER_FIXTURE") == "1"
+OWNER_TLS = bool(os.environ.get("PHANTOM_OWNER_TLS_CERT") and os.environ.get("PHANTOM_OWNER_TLS_KEY"))
 CHECK_HOSTS = ("www.gstatic.com", "cp.cloudflare.com", "example.com")
 
 
@@ -202,6 +204,15 @@ def prepare(directory, xray, singbox):
                        {"type": "field", "inboundTag": probe_tags, "network": "tcp",
                         "port": "443", "domain": ["full:" + name for name in CHECK_HOSTS], "outboundTag": "connectivity"},
                    ]}}
+    if OWNER_TLS:
+        xray_server["outbounds"].append({"tag": "owner-tls-origin", "protocol": "freedom", "settings": {
+            "redirect": "127.0.0.1:34306", "finalRules": [
+                {"action": "allow", "ip": ["127.0.0.1/32"], "port": "34306", "network": "tcp"},
+                {"action": "block"},
+            ]}})
+        xray_server["routing"]["rules"].insert(0, {"type": "field", "inboundTag": probe_tags,
+            "network": "tcp", "port": "34306", "domain": ["full:owner-sub.phantom.test"],
+            "outboundTag": "owner-tls-origin"})
     for file, config in (("x.json", xray_server),
                          ("s.json", {"inbounds": s_in, "outbounds": [{"type": "direct"}],
                                      "route": {"rules": [
@@ -271,6 +282,8 @@ class EndpointBlackhole(socketserver.BaseRequestHandler):
 
 
 class Probe(http.server.BaseHTTPRequestHandler):
+    owner_tls_count = 0
+    owner_tls_lock = threading.Lock()
     bridge_tcp = 0
     bridge_lock = threading.Lock()
 
@@ -369,10 +382,10 @@ class Probe(http.server.BaseHTTPRequestHandler):
         self.send_error(400)
 
     def do_GET(self):
-        if self.path == "/OwnerRegression/json":
-            body = b'[{"remarks":"Owner regression fixture","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.1","port":443,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"none"}}]}]'
+        if self.path == "/OwnerTlsCount":
+            with Probe.owner_tls_lock:
+                body = json.dumps([Probe.owner_tls_count]).encode()
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -428,6 +441,21 @@ class Probe(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class OwnerTlsProbe(Probe):
+    def do_GET(self):
+        if self.path != "/OwnerRegression/json":
+            self.send_error(404)
+            return
+        with Probe.owner_tls_lock:
+            Probe.owner_tls_count += 1
+        body = b'[{"remarks":"Owner regression fixture","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.1","port":443,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"none"}}]}]'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temporary:
         cases, balance, commands = prepare(Path(temporary), *sys.argv[1:3])
@@ -458,6 +486,12 @@ if __name__ == "__main__":
                            socketserver.UDPServer(("127.0.0.1", 34305), BridgeUdpPeer),
                            socketserver.ThreadingTCPServer(("127.0.0.1", 34304), TcpEntry)):
                 threading.Thread(target=server.serve_forever, daemon=True).start()
+            if OWNER_TLS:
+                tls_server = http.server.ThreadingHTTPServer(("127.0.0.1", 34306), OwnerTlsProbe)
+                tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                tls_context.load_cert_chain(os.environ["PHANTOM_OWNER_TLS_CERT"], os.environ["PHANTOM_OWNER_TLS_KEY"])
+                tls_server.socket = tls_context.wrap_socket(tls_server.socket, server_side=True)
+                threading.Thread(target=tls_server.serve_forever, daemon=True).start()
             http.server.ThreadingHTTPServer(("127.0.0.1", 34301), Probe).serve_forever()
         finally:
             for child in children:

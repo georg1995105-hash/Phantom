@@ -48,8 +48,8 @@ class OwnerTransportProofRegressionTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val context get() = instrumentation.targetContext
     private val phase get() = requireNotNull(InstrumentationRegistry.getArguments().getString("ownerPhase"))
-    private val subscriptionUrl = "http://198.18.0.1:34301/OwnerRegression/json"
-    private val directTrap = "http://10.0.2.2:34304/OwnerRegression/json"
+    private val subscriptionUrl = "https://owner-sub.phantom.test:34306/OwnerRegression/json"
+    private val directTrap = "https://10.0.2.2:34304/OwnerRegression/json"
     private fun shell(command: String): String = ParcelFileDescriptor.AutoCloseInputStream(
         instrumentation.uiAutomation.executeShellCommand(command)).bufferedReader().use { it.readText() }
 
@@ -96,6 +96,39 @@ class OwnerTransportProofRegressionTest {
         JSONArray(response.substringAfter("\r\n\r\n")).getInt(1)
     }
 
+    private fun ownerTlsCount(): Int = Socket().use { socket ->
+        socket.connect(InetSocketAddress("10.0.2.2", 34301), 2_000)
+        socket.soTimeout = 2_000
+        socket.getOutputStream().write("GET /OwnerTlsCount HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n".toByteArray())
+        val response = socket.getInputStream().bufferedReader().readText()
+        check(response.startsWith("HTTP/1.0 200") || response.startsWith("HTTP/1.1 200"))
+        JSONArray(response.substringAfter("\r\n\r\n")).getInt(0)
+    }
+
+    /** Positive control on the exact OLD APK, same TLS CA, hostname, client
+     * request and authenticated proxy. Only the VLESS dialer is conventional. */
+    private fun validateOldHttpsFixture() {
+        val ordinary = provider()
+        ordinary.getJSONArray("outbounds").getJSONObject(0).getJSONObject("streamSettings").remove("sockopt")
+        context.startForegroundService(VpnProfileSnapshotStore.startIntent(context, ordinary.toString()))
+        await(40_000, "Conventional VLESS control could not verify") {
+            val s = VpnRuntimeBridge.snapshot(context)
+            s.running && s.status == PhantomVpnService.STATUS_CONNECTED && s.connectedSince > 0L && !s.blocking
+        }
+        try {
+            val s = VpnRuntimeBridge.snapshot(context)
+            val route = checkNotNull(SubscriptionRefresh.route(context, s.status, s.profileDigest, s.connectedSince))
+            val before = ownerTlsCount()
+            val found = runBlocking {
+                SubscriptionFetcher.download(context, subscriptionUrl, "synthetic-old-https-control",
+                    vpnRoute = route, manual = true)
+            }
+            assertEquals("Owner regression fixture", SubscriptionParser.parse(found.body).servers.single().name)
+            assertEquals("Same old APK must reach the certificate-verified TLS origin", before + 1, ownerTlsCount())
+            println("PH_OWNER_OLD_HTTPS_CONTROL valid=true native=true tlsOriginPlusOne=true")
+        } finally { stop() }
+    }
+
     private fun assertRealTunTransfer(label: String = phase) {
         val payload = ByteArray(1_048_576) { (it * 31 + 19).toByte() }
         val header = "POST /VpnTransfer HTTP/1.1\r\nHost: 198.18.0.1:34301\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n".toByteArray()
@@ -132,6 +165,8 @@ class OwnerTransportProofRegressionTest {
         assertNotEquals("Transfer must originate from a separate Android UID", Process.myUid(), shell("id -u").trim().toInt())
         try {
             stop()
+            assertFalse("Synthetic subscription may not use cleartext", android.security.NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted("owner-sub.phantom.test"))
+            if (baseline) validateOldHttpsFixture()
             val raw = provider().toString()
             val store = SubscriptionStore(context)
             val itemId = "owner-native-probe-subscription"
@@ -157,6 +192,7 @@ class OwnerTransportProofRegressionTest {
                 snapshot.profileDigest, snapshot.connectedSince))
             assertTrue(ActiveVpnSubscriptionProxy.isActive(context, route))
             assertRealTunTransfer()
+            val beforeTls = ownerTlsCount()
             val download = runBlocking {
                 runCatching {
                     SubscriptionRefresh.withBudget(manual = true) {
@@ -167,10 +203,13 @@ class OwnerTransportProofRegressionTest {
             }
             if (baseline) {
                 assertTrue("Exact .80 should reproduce its false negative on a real working transport", download.isFailure)
+                assertFalse("Wrong fixture failure", download.exceptionOrNull()?.message.orEmpty().contains("CLEARTEXT"))
+                assertEquals("Old strict route must not reach the TLS origin", beforeTls, ownerTlsCount())
                 assertEquals(saved.updatedAt, store.read().single { it.id == itemId }.updatedAt)
                 println("PH_OWNER_REPRO phase=before status=${snapshot.status} refreshFailure=${download.exceptionOrNull()?.javaClass?.simpleName}")
             } else {
                 val remote = download.getOrThrow()
+                assertEquals("Fixed strict route must reach the trusted TLS origin exactly once", beforeTls + 1, ownerTlsCount())
                 val parsed = SubscriptionParser.parse(remote.body)
                 assertEquals(1, parsed.servers.size)
                 assertEquals("Owner regression fixture", parsed.servers.single().name)
@@ -258,6 +297,7 @@ class OwnerTransportProofRegressionTest {
             val route = checkNotNull(SubscriptionRefresh.route(context, initial.status, initial.profileDigest, initial.connectedSince))
             assertRealTunTransfer("outage")
             val beforeTrap = entryPayloads()
+            val beforeTls = ownerTlsCount()
             ActivityScenario.launch(MainActivity::class.java).use {
                 val yellow = hasText("Связь не подтверждена")
                 compose.waitUntil(20_000) { compose.onAllNodes(yellow).fetchSemanticsNodes().isNotEmpty() }
@@ -278,6 +318,7 @@ class OwnerTransportProofRegressionTest {
                 assertTrue("Manual UI refresh must not claim verification while HTTPS probes are blocked",
                     VpnRuntimeBridge.snapshot(context).status == PhantomVpnService.STATUS_DEGRADED)
                 assertEquals("UI refresh must not have used the direct origin", beforeTrap, entryPayloads())
+                assertEquals("The real UI request must reach the trusted TLS origin", beforeTls + 1, ownerTlsCount())
                 fixtureControl("/HandoverRestore", requestId)
                 restored = true
                 await(75_000, "External verifier recovered but the live TUN did not") {
@@ -313,16 +354,23 @@ class OwnerTransportProofRegressionTest {
         try {
             core.startLoop(config, 0)
             val before = entryPayloads()
-            Socket().use { socket ->
-                socket.connect(InetSocketAddress("127.0.0.1", strict), 2_000)
-                socket.soTimeout = 2_000
-                val auth = android.util.Base64.encodeToString("phantom:owner-fixture-proof".toByteArray(), android.util.Base64.NO_WRAP)
-                socket.getOutputStream().write(("GET $subscriptionUrl HTTP/1.1\r\nHost: 198.18.0.1:34301\r\n" +
-                    "Proxy-Authorization: Basic $auth\r\nConnection: close\r\n\r\n").toByteArray())
-                val status = runCatching { socket.getInputStream().bufferedReader().readLine().orEmpty() }.getOrDefault("")
-                assertFalse("Unsafe graph produced successful HTTP response: $status",
-                    Regex("HTTP/1\\.[01] 2[0-9][0-9]\\b").containsMatchIn(status))
-            }
+            val beforeTls = ownerTlsCount()
+            // Real TLS through the authenticated helper, with the same exact
+            // domain-specific platform CA. A CONNECT response alone isn't
+            // evidence because Xray can send it before opening the outbound.
+            val client = okhttp3.OkHttpClient.Builder()
+                .proxy(java.net.Proxy(java.net.Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", strict)))
+                .proxyAuthenticator { _, response ->
+                    if (response.request.header("Proxy-Authorization") != null) null else
+                        response.request.newBuilder().header("Proxy-Authorization",
+                            okhttp3.Credentials.basic("phantom", "owner-fixture-proof")).build()
+                }
+                .retryOnConnectionFailure(false).callTimeout(5, java.util.concurrent.TimeUnit.SECONDS).build()
+            val delivered = runCatching {
+                client.newCall(okhttp3.Request.Builder().url(subscriptionUrl).build()).execute().use { it.isSuccessful }
+            }.getOrDefault(false)
+            assertFalse("Unsafe graph produced successful HTTPS response", delivered)
+            assertEquals("Unsafe graph reached real TLS origin", beforeTls, ownerTlsCount())
             assertEquals("Unsafe graph leaked to direct trap", before, entryPayloads())
         } finally {
             core.stopLoop()
