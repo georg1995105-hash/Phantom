@@ -266,7 +266,7 @@ jobs:
         run: |
           set -euo pipefail
           apk=app/build/outputs/apk/release/app-release-unsigned.apk
-          /usr/bin/python3 -I "$RUNNER_TEMP/private_apk.py" encrypt unsigned "$SOURCE_SHA" "$apk" "$apk.enc"
+          /usr/bin/python3 -I "$RUNNER_TEMP/private_apk.py" encrypt unsigned "$SOURCE_SHA" "$apk" "$apk.enc" ${{ inputs.private_candidate && inputs.standalone_beta && !inputs.publish_release && !inputs.promote_private && '--large-beta' || '' }}
           test -s "$apk.enc"
       - name: Upload unsigned APK to isolated signing job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -301,7 +301,7 @@ jobs:
         run: |
           set -euo pipefail
           apk=unsigned/app-release-unsigned.apk
-          /usr/bin/python3 -I "$RUNNER_TEMP/private_apk.py" decrypt unsigned "$SOURCE_SHA" "$apk.enc" "$apk"
+          /usr/bin/python3 -I "$RUNNER_TEMP/private_apk.py" decrypt unsigned "$SOURCE_SHA" "$apk.enc" "$apk" ${{ inputs.private_candidate && inputs.standalone_beta && !inputs.publish_release && !inputs.promote_private && '--large-beta' || '' }}
       - name: Ensure Android signing tools
         shell: bash
         run: |
@@ -369,7 +369,7 @@ jobs:
           badging=$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk")
           [[ "$badging" == "package: name='$EXPECTED_PACKAGE' "* ]]
           grep -E "^package: name='[^']+' versionCode='[0-9]+' versionName='[0-9]+\.[0-9]+\.[0-9]+'" <<< "$badging"
-          /usr/bin/python3 -I "$RUNNER_TEMP/private_apk.py" encrypt signed "$SOURCE_SHA" "$apk" "$apk.enc"
+          /usr/bin/python3 -I "$RUNNER_TEMP/private_apk.py" encrypt signed "$SOURCE_SHA" "$apk" "$apk.enc" ${{ inputs.private_candidate && inputs.standalone_beta && !inputs.publish_release && !inputs.promote_private && '--large-beta' || '' }}
           test -s "$apk.enc"
       - name: Upload official-signature APK for manual testing
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -415,7 +415,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(cat signed/source-commit.txt)" = "$SOURCE_SHA"
-          /usr/bin/python3 -I "$RUNNER_TEMP/private_apk.py" decrypt signed "$SOURCE_SHA" signed/Phantom.apk.enc signed/Phantom.apk
+          /usr/bin/python3 -I "$RUNNER_TEMP/private_apk.py" decrypt signed "$SOURCE_SHA" signed/Phantom.apk.enc signed/Phantom.apk ${{ inputs.private_candidate && inputs.standalone_beta && !inputs.publish_release && !inputs.promote_private && '--large-beta' || '' }}
       - name: Verify upgrade source and optional private baseline run
         env:
           GH_TOKEN: ${{ github.token }}
@@ -479,7 +479,7 @@ jobs:
           set -euo pipefail
           base_sha=$(cat beta-base/source-commit.txt)
           [[ "$base_sha" =~ ^[a-f0-9]{40}$ ]]
-          /usr/bin/python3 -I "$RUNNER_TEMP/private_apk.py" decrypt signed "$base_sha" beta-base/Phantom.apk.enc previous-beta.apk
+          /usr/bin/python3 -I "$RUNNER_TEMP/private_apk.py" decrypt signed "$base_sha" beta-base/Phantom.apk.enc previous-beta.apk ${{ inputs.private_candidate && inputs.standalone_beta && !inputs.publish_release && !inputs.promote_private && '--large-beta' || '' }}
       - name: Verify current stable baseline
         if: inputs.private_base_run == ''
         env: *read_api
