@@ -48,9 +48,10 @@ class MultipleSubscriptionsUiTest {
         val server = MockWebServer()
         val releaseResponses = CountDownLatch(1)
         val releaseSecondResponse = CountDownLatch(1)
-        // This owner already contains a full JSON profile. A successful
-        // refresh must keep JSON rather than exercise a destructive downgrade.
-        val refreshedJson = """{"remarks":"Финляндия","outbounds":[{
+        // A mixed owner already contains the full JSON profile «Автовыбор».
+        // A successful refresh must preserve its label/identity, although the
+        // provider can update the actual endpoint and other configuration.
+        val refreshedJson = """{"remarks":"Автовыбор","outbounds":[{
             "protocol":"vless","settings":{"vnext":[{"address":"c.example","port":443,
             "users":[{"id":"00000000-0000-0000-0000-000000000003"}]}]}}]}"""
         server.dispatcher = object : Dispatcher() {
@@ -206,9 +207,18 @@ class MultipleSubscriptionsUiTest {
                 releaseResponses.countDown()
                 compose.onNode(hasScrollAction()).performScrollToNode(refreshFirst)
                 compose.awaitVisible(refreshFirst and isEnabled())
-                assertEquals("The first owner must store its own successful response",
-                    JSONObject(refreshedJson).toString(), store.read().first().servers.single().raw)
+                val afterFirst = store.read()
+                assertEquals(listOf(first.id, second.id), afterFirst.map { it.id })
+                val updatedFirst = afterFirst.single { it.id == first.id }
+                assertEquals("The first owner must store exactly its own successful profile",
+                    1, updatedFirst.servers.size)
+                assertEquals(JSONObject(refreshedJson).toString(), updatedFirst.servers.single().raw)
+                assertEquals("xray", updatedFirst.servers.single().scheme)
+                assertEquals("Автовыбор", updatedFirst.servers.single().name)
+                assertEquals(second.copy(selectedServerId = "same-server-id"),
+                    afterFirst.single { it.id == second.id })
                 releaseSecondResponse.countDown()
+                compose.awaitVisible(hasText("Сервер подписки ответил HTTP 503"))
                 compose.onNode(hasScrollAction()).performScrollToNode(refreshSecond)
                 compose.awaitVisible(refreshSecond and isEnabled())
                 val retainedError = hasText("Ошибка обновления · серверы сохранены")
