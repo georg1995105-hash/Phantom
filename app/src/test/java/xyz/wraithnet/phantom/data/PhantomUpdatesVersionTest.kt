@@ -278,4 +278,13 @@ class PhantomUpdatesVersionTest {
             version = "0.3.27-beta.1", channel = UpdateChannel.BETA))
     }
 
+
+    @Test fun successfulNewerInstallRetiresOnlySupersededPermissionRequest() {
+        val release = PhantomRelease("0.3.82", "", "bb", 1L, "")
+        fun record(v: String, hash: String) = """{"version":"$v","sha256":"$hash","requestId":"other"}"""
+        assertTrue(PhantomUpdates.supersedesPending(record("0.3.81", "aa"), release))
+        assertTrue(PhantomUpdates.supersedesPending(record("0.3.82", "bb"), release))
+        assertFalse(PhantomUpdates.supersedesPending(record("0.3.82", "cc"), release))
+        assertFalse(PhantomUpdates.supersedesPending(record("0.3.83", "dd"), release))
+    }
 }

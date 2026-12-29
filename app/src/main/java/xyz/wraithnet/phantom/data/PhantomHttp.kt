@@ -216,7 +216,18 @@ object PhantomHttp {
                     chain.proceed(ProviderIdentity.forHop(request.url, chain.request()))
                 }.build()
             }
-            val call = client.newCall(request)
+            // The app UID is outside TUN. Check a direct subscription at
+            // every retry and redirect, including the optional JSON request.
+            val guarded = if (vpnRoute != null || request.header("x-hwid") == null) client
+                else client.newBuilder().addNetworkInterceptor { chain ->
+                    try {
+                        SubscriptionRefresh.requireCurrent(context, null)
+                    } catch (changed: IllegalStateException) {
+                        throw IOException("VPN сменился во время обновления", changed)
+                    }
+                    chain.proceed(chain.request())
+                }.build()
+            val call = guarded.newCall(request)
             if (callTimeoutMs > 0L) call.timeout().timeout(callTimeoutMs, TimeUnit.MILLISECONDS)
             val responseReceived = java.util.concurrent.atomic.AtomicBoolean(false)
             try {

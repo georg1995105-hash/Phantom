@@ -127,7 +127,7 @@ private fun CheckContent(status: String, digest: String?, since: Long, onBack: (
                 ready -> "VPN отключён"
                 else -> "Дождитесь подключения или отключения VPN"
             }, style = MaterialTheme.typography.titleMedium)
-            Text("Время до ответа HTTPS от Google и Cloudflare. Профиль использует свои правила маршрутизации, включая исключения. Проверка не переключает сервер.",
+            Text("Время до ответа HTTPS от Google и Cloudflare. При проверке профиля прямые маршруты блокируются. Проверка не переключает сервер.",
                 style = MaterialTheme.typography.bodyMedium)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f).padding(end = 12.dp)) {

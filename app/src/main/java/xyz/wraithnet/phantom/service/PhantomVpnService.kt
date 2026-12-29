@@ -527,8 +527,6 @@ class PhantomVpnService : VpnService() {
                                 return@withLock
                             }
                             persist(requested = true)
-                            reconcileAttempts = 0
-                            xrayCrashAttempts = 0
                             startLocked(profile.getOrThrow().orEmpty(), epoch, testDelayMs)
                         } finally {
                             synchronized(commandIntentLock) {
@@ -647,6 +645,8 @@ class PhantomVpnService : VpnService() {
                     if (commandCurrent() && pendingExplicitStartEpoch != 0L &&
                         pendingExplicitStartEpoch == command && raw.isNotBlank()) {
                         pendingRaw = raw
+                        reconcileAttempts = 0
+                        xrayCrashAttempts = 0
                     }
                 }
                 if (!commandCurrent()) return
@@ -749,6 +749,12 @@ class PhantomVpnService : VpnService() {
             // concurrent OTA worker must never observe an idle gap here.
             VpnRuntimeBridge.publish(STATUS_DEGRADED, 0L,
                 "Переключение VPN: трафик заблокирован", blocking = true)
+        }
+        // Only a replacement accepted by preflight owns a fresh retry budget.
+        // Rejected START must not revive the exhausted previous profile.
+        if (command != null && pendingExplicitStartEpoch == command) {
+            reconcileAttempts = 0
+            xrayCrashAttempts = 0
         }
         pendingRaw = raw
         handoverRetryRoute = null

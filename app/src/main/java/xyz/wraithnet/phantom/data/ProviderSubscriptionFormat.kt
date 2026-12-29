@@ -49,7 +49,7 @@ internal object ProviderSubscriptionFormat {
         }
     }
 
-    private fun jsonIdentity(profile: ServerProfile): Pair<Boolean, String> {
+    internal fun jsonIdentity(profile: ServerProfile): Pair<Boolean, String> {
         val config = runCatching {
             JsonInputBudget.validate(profile.raw)
             JSONObject(profile.raw)

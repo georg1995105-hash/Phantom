@@ -13,6 +13,16 @@ internal object SubscriptionRefresh {
         return withTimeoutOrNull(timeoutMs) { block() } ?: throw SocketTimeoutException()
     }
 
+    fun currentRoute(context: Context): ActiveVpnSubscriptionProxy.Route? {
+        val state = VpnRuntimeBridge.snapshot(context)
+        check(state.available && !state.blocking) { "VPN сменился во время обновления" }
+        return route(context, state.status, state.profileDigest, state.connectedSince)
+    }
+
+    fun requireCurrent(context: Context, expected: ActiveVpnSubscriptionProxy.Route?) {
+        check(currentRoute(context) == expected) { "VPN сменился во время обновления" }
+    }
+
     /** The running session owns its credentials even after its subscription rotates.
      * Only a confirmed idle state permits a direct manual download. */
     fun route(context: Context, status: String, digest: String?, since: Long): ActiveVpnSubscriptionProxy.Route? {

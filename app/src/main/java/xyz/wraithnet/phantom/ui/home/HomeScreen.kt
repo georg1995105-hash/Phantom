@@ -578,8 +578,11 @@ fun HomeScreen(
             var added = false
             val message = try {
                 val remote = source.startsWith("https://") || source.startsWith("http://")
+                val importRoute = if (remote) withContext(Dispatchers.IO) {
+                    SubscriptionRefresh.currentRoute(context)
+                } else null
                 val downloaded = if (remote) SubscriptionFetcher.download(context, source,
-                    withContext(Dispatchers.IO) { store.deviceId(source) }) else null
+                    withContext(Dispatchers.IO) { store.deviceId(source) }, vpnRoute = importRoute) else null
                 val parsed = withContext(Dispatchers.Default) {
                     SubscriptionParser.parse(downloaded?.body ?: source, customTitle ?: downloaded?.title)
                 }
@@ -590,6 +593,7 @@ fun HomeScreen(
                         title = customTitle?.takeIf { it.isNotBlank() } ?: imported.title)
                     }
                 persist { current ->
+                    if (remote) SubscriptionRefresh.requireCurrent(context, importRoute)
                     require(current.none { it.source.trim() == source }) {
                         "Эта подписка уже добавлена"
                     }
@@ -749,23 +753,22 @@ fun HomeScreen(
         val checkingNode = !quiet && PhantomVpnService.isTunnelActive(vpnStatus)
         val message = try {
             // Commit only a fully prepared result. A timeout must not interrupt storage.
-            val updated = SubscriptionRefresh.withBudget(manual = !quiet) {
-                val vpnRoute = if (quiet) null else withContext(Dispatchers.IO) {
-                    SubscriptionRefresh.route(context, vpnStatus, activeProfileDigest, connectedSinceElapsed)
+            val (updated, vpnRoute) = SubscriptionRefresh.withBudget(manual = !quiet) {
+                val route = withContext(Dispatchers.IO) {
+                    if (quiet) SubscriptionRefresh.currentRoute(context)
+                    else SubscriptionRefresh.route(context, vpnStatus, activeProfileDigest, connectedSinceElapsed)
                 }
                 val remote = SubscriptionFetcher.download(
                     context, item.source, withContext(Dispatchers.IO) { store.deviceId(item.source) }, item,
-                    vpnRoute = vpnRoute, manual = !quiet)
+                    vpnRoute = route, manual = !quiet)
                 val refreshed = withContext(Dispatchers.Default) {
                     val parsed = SubscriptionParser.parse(remote.body, item.customTitle ?: remote.title ?: item.title)
                     SubscriptionMutations.downloaded(parsed, remote, item.source, item)
                 }
-                if (vpnRoute != null && !withContext(Dispatchers.IO) {
-                        ActiveVpnSubscriptionProxy.isActive(context, vpnRoute)
-                    }) error("VPN сменился во время обновления")
-                refreshed
+                refreshed to route
             }
             persist { current ->
+                SubscriptionRefresh.requireCurrent(context, vpnRoute)
                 // Fail the manual action if its owner was deleted or its URL
                 // changed while downloading. Never report a false success.
                 SubscriptionMutations.replaceDownloaded(

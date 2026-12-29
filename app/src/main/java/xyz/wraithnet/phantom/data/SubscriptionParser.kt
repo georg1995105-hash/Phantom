@@ -5,7 +5,10 @@ import org.json.JSONObject
 import java.util.UUID
 
 object SubscriptionParser {
-    fun parse(input: String, title: String? = null): Subscription {
+    fun parse(input: String, title: String? = null): Subscription =
+        parseFeed(input, title, false)
+
+    internal fun parseFeed(input: String, title: String?, refreshing: Boolean): Subscription {
         require(input.length <= JsonInputBudget.PROFILE_BYTES &&
             Utf8Size.of(input) <= JsonInputBudget.PROFILE_BYTES) { "Подписка слишком большая" }
         val normalized = input.trim().removePrefix("\uFEFF").trimStart()
@@ -13,10 +16,19 @@ object SubscriptionParser {
 
         val decoded = decodeIfBase64(normalized)
         JsonInputBudget.validate(decoded)
+        fun entry(line: String, index: Int): ServerProfile? {
+            val server = parseLink(line, index)
+            // Initial imports may skip malformed siblings. During refresh a
+            // damaged supported entry must not silently delete a saved route.
+            require(!refreshing || server != null || line.substringBefore(":", "").lowercase() !in supported) {
+                "Повреждённая ссылка сервера. Сохранённая подписка оставлена без изменений."
+            }
+            return server
+        }
         val servers = when {
-            decoded.startsWith("[") -> parseJsonArray(JSONArray(decoded))
-            decoded.startsWith("{") -> parseJsonObject(JSONObject(decoded))
-            else -> parseLinks(decoded)
+            decoded.startsWith("[") -> parseJsonArray(JSONArray(decoded), ::entry)
+            decoded.startsWith("{") -> parseJsonObject(JSONObject(decoded), ::entry)
+            else -> parseLinks(decoded, ::entry)
         }
         require(servers.isNotEmpty()) { "Не найдено ни одного поддерживаемого сервера" }
         require(servers.size <= 5000) { "В одной подписке поддерживается не более 5000 серверов" }
@@ -29,19 +41,20 @@ object SubscriptionParser {
         )
     }
 
-    private fun parseLinks(input: String): List<ServerProfile> = buildList {
+    private fun parseLinks(input: String, entry: (String, Int) -> ServerProfile?): List<ServerProfile> = buildList {
         input.lineSequence().map(String::trim).filter(String::isNotEmpty)
             .forEachIndexed { index, line ->
-                parseLink(line, index)?.let {
+                entry(line, index)?.let {
                     require(size < 5000) { "В одной подписке поддерживается не более 5000 серверов" }
                     add(it)
                 }
             }
     }
 
+    private val supported = setOf("vless", "vmess", "trojan", "ss", "hysteria", "hysteria2", "hy2", "tuic", "anytls")
+
     private fun parseLink(line: String, index: Int): ServerProfile? {
         val scheme = line.substringBefore(":", "").lowercase()
-        val supported = setOf("vless", "vmess", "trojan", "ss", "hysteria", "hysteria2", "hy2", "tuic", "anytls")
         if (scheme !in supported) return null
         require(line.length <= 128 * 1024) { "Ссылка сервера слишком большая" }
         // Do not display broken TUIC/AnyTLS links as usable servers.
@@ -50,6 +63,9 @@ object SubscriptionParser {
             runCatching { SingBoxBridgeConfig.fromShareLink(line, 39051, bridgePassword = "validation-only") }.isFailure
         ) return null
         val uri = runCatching { ShareLinkCodec.endpointUri(line) }.getOrNull()
+        if (scheme in setOf("vless", "trojan", "hysteria", "hysteria2", "hy2") &&
+            (uri == null || uri.host.isNullOrBlank() || uri.userInfo.isNullOrBlank() ||
+                uri.port != -1 && uri.port !in 1..65535)) return null
         val fragment = ShareLinkCodec.fragment(line)
         val ss = if (scheme == "ss") runCatching { ShareLinkCodec.shadowsocks(line) }.getOrNull() else null
         val vmess = if (scheme == "vmess") runCatching {
@@ -72,20 +88,20 @@ object SubscriptionParser {
         )
     }
 
-    private fun parseJsonArray(array: JSONArray): List<ServerProfile> = buildList {
+    private fun parseJsonArray(array: JSONArray, entry: (String, Int) -> ServerProfile?): List<ServerProfile> = buildList {
         require(array.length() <= 5000) { "В одной подписке поддерживается не более 5000 серверов" }
         for (index in 0 until array.length()) {
             val value = array.opt(index)
             when (value) {
                 is JSONObject -> add(parseJsonConfig(value, index))
-                is String -> parseLink(value, index)?.let(::add)
+                is String -> entry(value, index)?.let(::add)
             }
         }
     }
 
-    private fun parseJsonObject(root: JSONObject): List<ServerProfile> {
-        root.optJSONArray("configs")?.let { return parseJsonArray(it) }
-        root.optJSONArray("servers")?.let { return parseJsonArray(it) }
+    private fun parseJsonObject(root: JSONObject, entry: (String, Int) -> ServerProfile?): List<ServerProfile> {
+        root.optJSONArray("configs")?.let { return parseJsonArray(it, entry) }
+        root.optJSONArray("servers")?.let { return parseJsonArray(it, entry) }
         // A complete Xray config is one profile, not a list of its outbounds.
         return listOf(parseJsonConfig(root, 0))
     }

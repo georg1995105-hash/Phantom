@@ -64,17 +64,19 @@ object SubscriptionFetcher {
             "x-ver-os" to (Build.VERSION.RELEASE ?: "unknown"),
             "Accept" to "application/json, text/plain;q=0.9, */*;q=0.1",
         )
+        withContext(Dispatchers.IO) { SubscriptionRefresh.requireCurrent(context, vpnRoute) }
         val primary = PhantomHttp.get(context, requestUrl(url), headers,
             callTimeoutMs = if (manual) 15_000L else 60_000L, vpnRoute = vpnRoute, manual = manual
         ) { response -> readSubscription(response, url, previous) }
         val source = url.toHttpUrl()
         val saved = previous?.takeIf { it.source == url }
-        val links = withContext(Dispatchers.Default) { SubscriptionParser.parse(primary.body).servers }
+        val links = withContext(Dispatchers.Default) { SubscriptionParser.parseFeed(primary.body, null, saved != null).servers }
         val canNegotiate = !usesProviderJson(url) && source.isHttps &&
             source.pathSegments.lastOrNull { it.isNotBlank() } !in listOf(null, "json") &&
             links.none { it.scheme == "xray" }
         val candidate = source.newBuilder().encodedPath(source.encodedPath.trimEnd('/') + "/json").build()
         val full = if (!canNegotiate) null else try {
+            withContext(Dispatchers.IO) { SubscriptionRefresh.requireCurrent(context, vpnRoute) }
             PhantomHttp.get(context, candidate.toString(), headers, callTimeoutMs = 4_000L,
                 vpnRoute = vpnRoute, manual = true, allowRedirects = false) { response ->
                 val body = response.body?.byteStream()?.use {
@@ -89,6 +91,7 @@ object SubscriptionFetcher {
         } catch (_: IllegalArgumentException) {
             null
         }
+        withContext(Dispatchers.IO) { SubscriptionRefresh.requireCurrent(context, vpnRoute) }
         if (full != null) return primary.copy(body = full)
         ProviderSubscriptionFormat.requirePreserved(saved, links)
         return primary

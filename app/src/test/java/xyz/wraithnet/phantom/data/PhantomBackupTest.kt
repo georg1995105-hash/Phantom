@@ -128,4 +128,14 @@ class PhantomBackupTest {
             PhantomBackup.encode("[]", prefs, null)
         }
     }
+
+    @Test fun serverIdsMustBeUniqueOnlyWithinTheirOwner() {
+        val first = subscription("first", "https://example.org/a")
+        val second = subscription("second", "https://example.org/b")
+        val duplicate = second.getJSONArray("servers").getJSONObject(0).put("id", "node-first")
+        val both = JSONArray().put(first).put(second)
+        PhantomBackup.verifySubscriptions(both)
+        first.getJSONArray("servers").put(duplicate)
+        assertTrue(runCatching { PhantomBackup.verifySubscriptions(both) }.isFailure)
+    }
 }

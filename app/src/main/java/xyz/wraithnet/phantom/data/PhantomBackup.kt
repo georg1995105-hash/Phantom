@@ -64,12 +64,16 @@ object PhantomBackup {
             val servers = item.optJSONArray("servers")
                 ?: throw IllegalArgumentException("У подписки нет списка серверов")
             require(servers.length() > 0) { "В архиве есть подписка без серверов" }
+            val serverIds = mutableSetOf<String>()
             for (j in 0 until servers.length()) {
                 val server = servers.optJSONObject(j)
                     ?: throw IllegalArgumentException("Повреждённая запись сервера")
                 require(listOf("id", "name", "scheme", "raw").all {
                     server.optString(it).isNotBlank()
                 }) { "В архиве неполная конфигурация сервера" }
+                require(serverIds.add(server.getString("id"))) {
+                    "В подписке повторяется идентификатор сервера"
+                }
             }
         }
     }

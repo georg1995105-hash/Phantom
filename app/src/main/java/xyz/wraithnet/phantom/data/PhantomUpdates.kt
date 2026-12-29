@@ -921,12 +921,16 @@ object PhantomUpdates {
         }
     }
 
+    internal fun supersedesPending(current: String, release: PhantomRelease): Boolean = runCatching {
+        val record = JSONObject(current)
+        recordMatchesRelease(record, release) || isNewer(release.version, record.getString("version"))
+    }.getOrDefault(false)
+
     private fun handOffInstall(context: Context, release: PhantomRelease, expected: String?,
         open: () -> Boolean): Boolean = synchronized(installerRecordLock) {
         val current = installPrefs(context).getString("permission_request", null)
         if (!pendingInstallMatches(current, expected) || !open()) return@synchronized false
-        if (current != null && (expected != null ||
-            runCatching { recordMatchesRelease(JSONObject(current), release) }.getOrDefault(false))) {
+        if (current != null && (expected != null || supersedesPending(current, release))) {
             clearPendingInstall(context, current)
         }
         true
@@ -1046,6 +1050,9 @@ object PhantomUpdates {
                     val matching = committed.firstOrNull { matchesInstallerSession(record, it.sessionId, release) }
                     val existing = matching ?: committed.firstOrNull { it.isActive } ?: committed.firstOrNull()
                     if (existing != null) {
+                        // A delayed permission callback cannot displace another
+                        // release which Android is still processing.
+                        if (pendingRequest != null && matching == null) return@withContext false
                         val recovered = if (matching != null && allowPermissionPrompt &&
                             PhantomUpdateInstallReceiver.isForeground) {
                             withContext(Dispatchers.Main) {

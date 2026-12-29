@@ -65,4 +65,35 @@ class LinkRotationTest {
         assertNull(VpnResumeProfile.resolve(listOf(after), a.servers.single().raw, a.id,
             VpnResumeProfile.key(a, a.servers.single())))
     }
+
+    @Test fun rotatedMixedJsonKeepsOwnerTileAndResumeBinding() {
+        fun json(host: String) = """{"remarks":"DE","protocol":"vless","address":"$host"}"""
+        fun feed(body: String) = SubscriptionParser.parseFeed(body, null, true).copy(source = source)
+        val a = feed("""["$first",${json("one.example")}]""")
+        val selected = a.servers.last()
+        val before = a.copy(selectedServerId = selected.id)
+        val next = feed("""[${json("two.example")},"$first"]""")
+        ProviderSubscriptionFormat.requirePreserved(before, next.servers)
+        val after = refresh(before, next)
+        val route = after.servers.first()
+        assertEquals(selected.id, route.id)
+        assertEquals(route, QuickTileProfileSelector.choose(listOf(after), selected.id, before.id))
+        assertEquals(route, ProfileSelection.resolve(listOf(after), after.id, null, null)?.second)
+        assertEquals(route, VpnResumeProfile.resolve(listOf(after), selected.raw,
+            before.id, VpnResumeProfile.key(before, selected)))
+        val duplicate = feed("""[${json("three.example")},${json("four.example")},"$first"]""")
+        assertFalse(refresh(after, duplicate).servers.any { it.id == selected.id })
+    }
+
+    @Test fun partialCorruptionCannotTurnMixedSubscriptionIntoJsonOnly() {
+        val json = """{"remarks":"DE","protocol":"vless"}"""
+        for (broken in listOf("vmess://%%%", "vless://host.example:443#FI",
+            "trojan://@host.example:443", "hy2://pass@host.example:70000")) {
+            val partial = """[$json,"$broken"]"""
+            assertEquals("DE", SubscriptionParser.parse(partial).servers.single().name)
+            assertTrue(runCatching { SubscriptionParser.parseFeed(partial, null, true) }.isFailure)
+            assertTrue(runCatching { SubscriptionParser.parse(broken) }.isFailure)
+        }
+        assertEquals(2, SubscriptionParser.parseFeed("""[$json,"$first"]""", null, true).servers.size)
+    }
 }

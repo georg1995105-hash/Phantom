@@ -95,6 +95,11 @@ class ActiveVpnRefreshNetworkTest {
                     val refreshedRoute = SubscriptionRefresh.route(context, live.status,
                         live.profileDigest, live.connectedSince)
                     assertTrue(refreshedRoute == owned)
+                    assertTrue(SubscriptionRefresh.currentRoute(context) == owned)
+                    assertTrue(runCatching { SubscriptionRefresh.requireCurrent(context, null) }.isFailure)
+                    assertTrue(runCatching {
+                        SubscriptionRefresh.requireCurrent(context, owned.copy(password = "stale"))
+                    }.isFailure)
                     assertTrue(runCatching {
                         SubscriptionRefresh.route(context, live.status, live.profileDigest, live.connectedSince + 1L)
                     }.isFailure)

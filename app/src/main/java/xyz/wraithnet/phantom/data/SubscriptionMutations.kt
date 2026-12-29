@@ -86,7 +86,14 @@ object SubscriptionMutations {
         val used = retained.filterNotNull().toMutableSet()
         // The same Phantom VPN profiles have identical remarks in the links
         // and Xray JSON responses. Match only unique names within this owner.
-        fun labelKey(item: ServerProfile) = (if (matchProviderNames) "" else item.scheme) to item.name
+        fun labelKey(item: ServerProfile): Pair<String, String> {
+            if (item.scheme == "xray") {
+                val (named, identity) = ProviderSubscriptionFormat.jsonIdentity(item)
+                if (!named) return "anonymous-json" to identity
+                return (if (matchProviderNames) "" else item.scheme) to identity
+            }
+            return (if (matchProviderNames) "" else item.scheme) to item.name
+        }
         val oldByName = previous.groupBy(::labelKey)
         val incomingByName = incoming.groupingBy(::labelKey).eachCount()
         val matched = incoming.mapIndexed { index, profile ->
@@ -96,7 +103,7 @@ object SubscriptionMutations {
             // A rotated link keeps its identity only under the same source and
             // explicit, unambiguous label. Host and positional defaults are not labels.
             if (!matchProviderNames && !(sameSource && old.scheme == profile.scheme &&
-                    explicitLabel(old) && explicitLabel(profile))) return@mapIndexed null
+                    (profile.scheme == "xray" || explicitLabel(old) && explicitLabel(profile)))) return@mapIndexed null
             old.id.takeIf { used.add(it) }
         }
         // Parser IDs contain a 32-bit hash. A collision must not alias a removed route.
