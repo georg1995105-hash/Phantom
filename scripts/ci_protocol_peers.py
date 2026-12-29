@@ -17,6 +17,27 @@ import time
 import uuid
 
 
+def beta083_public_fixture_enabled():
+    # Only the trusted private signed proof on a disposable Actions runner.
+    # No public production endpoint or test CA is introduced.
+    source = Path(os.environ.get("GITHUB_WORKSPACE", "/nonexistent")) / "signed/source-commit.txt"
+    if not source.is_file() or source.read_text().strip() != "a204dc61236eb69ad4865e37d7ba93568623d55f":
+        return False
+    if os.environ.get("STANDALONE_BETA") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        return False
+    if os.environ.get("GITHUB_REPOSITORY") != "georg1995105-hash/Phantom" or os.environ.get("GITHUB_REF") != "refs/heads/main":
+        return False
+    inputs = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["inputs"]
+    return (inputs.get("source_sha") == source.read_text().strip()
+        and str(inputs.get("standalone_beta")).lower() == "true"
+        and str(inputs.get("private_candidate")).lower() == "true"
+        and str(inputs.get("publish_release")).lower() == "false"
+        and str(inputs.get("promote_private")).lower() == "false"
+        and inputs.get("beta_base_run") == "52592559354"
+        and inputs.get("release_channel") == "stable"
+        and all(inputs.get(k, "") == "" for k in ("private_base_run", "candidate_run_id", "candidate_apk_sha256")))
+
+
 def provider_balance(uid, host, port, stream):
     def outbound(tag, address, endpoint_port):
         return {"tag": tag, "protocol": "vless",
@@ -179,6 +200,12 @@ def prepare(directory, xray, singbox):
                         "port": "443", "domain": ["full:www.gstatic.com", "full:cp.cloudflare.com",
                                                  "full:example.com"], "outboundTag": "connectivity"},
                    ]}}
+    if beta083_public_fixture_enabled():
+        Probe.subscription_access = directory / "subscription-peer-access.log"
+        xray_server["log"] = {"access": str(Probe.subscription_access), "loglevel": "warning"}
+        xray_server["routing"]["rules"].append({
+            "type": "field", "inboundTag": ["provider-xhttp"], "network": "tcp",
+            "port": "443", "domain": ["full:raw.githubusercontent.com"], "outboundTag": "connectivity"})
     for file, config in (("x.json", xray_server),
                          ("s.json", {"inbounds": s_in, "outbounds": [{"type": "direct"}],
                                      "route": {"rules": [
@@ -250,8 +277,18 @@ class EndpointBlackhole(socketserver.BaseRequestHandler):
 class Probe(http.server.BaseHTTPRequestHandler):
     bridge_tcp = 0
     bridge_lock = threading.Lock()
+    subscription_access = None
 
     def do_GET(self):
+        if self.path == "/SubscriptionRouteCounts" and Probe.subscription_access is not None:
+            rows = Probe.subscription_access.read_text(errors="replace").splitlines() if Probe.subscription_access.is_file() else []
+            count = sum(1 for line in rows if "accepted" in line and "tcp:raw.githubusercontent.com:443" in line)
+            body = json.dumps({"count": count}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/EndpointHoleCounts":
             with EndpointBlackhole.lock:
                 body = json.dumps({"packets": EndpointBlackhole.packets}).encode()

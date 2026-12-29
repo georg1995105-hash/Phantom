@@ -208,6 +208,117 @@ def signed_connected_detour(previous, profile):
     raise AssertionError("Signed Beta detour did not confirm HTTPS and TUN on the exact imported profile")
 
 
+BETA_083_SOURCE = "a204dc61236eb69ad4865e37d7ba93568623d55f"
+BETA_082_APK_SHA256 = "89a2a3446f29a128a5585472e7d65df674ed3e88dbaaa0b0b82e6b6f889e6892"
+PUBLIC_FIXTURE = "https://raw.githubusercontent.com/georg1995105-hash/Phantom/4918afe0e7bd1bf9b587f51059eea6b872b71043/scripts/fixtures/import-subscription.txt"
+PUBLIC_FIXTURE_SHA256 = "cd6eff4993e9d3ae9654ab5931602b1e338ed0f7343dcd904c20f2138c549976"
+
+
+def require_beta083_pair(source, baseline_source, baseline_digest, standalone, beta_upgrade):
+    assert standalone and beta_upgrade, "Beta .83 requires the original installed standalone Beta"
+    assert source == BETA_083_SOURCE, "Unreviewed source for Beta .83"
+    assert baseline_source == BETA_082_SOURCE, "Expected exact delivered Beta .82 source"
+    assert baseline_digest == BETA_082_APK_SHA256, "Expected exact delivered signed Beta .82 APK"
+
+
+def require_beta083_identity(version, identity, original_identity):
+    assert version == (110, "0.3.83"), "Wrong signed Beta .83 package version"
+    assert identity == original_identity, "Private .83 UID or firstInstallTime changed"
+
+
+def owner_origin_detour(link):
+    profile = owner_detour_profile(link)
+    # This is the existing public synthetic fixture, not an actual subscriber
+    # address. The provider exception is part of the test graph only.
+    profile["routing"]["rules"].insert(0, {"type": "field",
+        "domain": ["full:raw.githubusercontent.com"], "outboundTag": "transport-direct"})
+    return profile
+
+
+def public_fixture_count():
+    import urllib.request
+    # Only the disposable GH runner's loopback peer, no app account or secrets.
+    with urllib.request.urlopen("http://127.0.0.1:34301/SubscriptionRouteCounts", timeout=5) as response:
+        assert response.status == 200
+        data = json.loads(response.read(1024))
+    count = data["count"]
+    assert isinstance(count, int) and count >= 0
+    return count
+
+
+def verify_public_fixture():
+    import urllib.request
+    with urllib.request.urlopen(PUBLIC_FIXTURE, timeout=20) as response:
+        body = response.read(1024)
+        assert response.status == 200 and response.geturl() == PUBLIC_FIXTURE
+    assert hashlib.sha256(body).hexdigest() == PUBLIC_FIXTURE_SHA256
+
+
+def synthetic_store_marker():
+    # The disposable emulator contains only profiles seeded by this proof.
+    # Check the encrypted CURRENT record's opaque digest, never print or decrypt it.
+    raw = adb("shell", "su", "0", "cat", f"/data/user/0/{PKG}/shared_prefs/phantom_data.xml")
+    nodes = ElementTree.fromstring(raw)
+    values = [node.text for node in nodes if node.get("name") == "subscriptions"]
+    assert len(values) == 1 and values[0], "Synthetic subscription store unavailable"
+    return hashlib.sha256(values[0].encode()).hexdigest()
+
+
+def public_fixture_ui_labels():
+    path = "/sdcard/private-origin-proof.xml"
+    adb("shell", "uiautomator", "dump", path)
+    result = adb("shell", "cat", path)
+    assert "</hierarchy>" in result
+    tree = ElementTree.fromstring(result[:result.index("</hierarchy>") + 12])
+    return {part for n in tree.iter("node") if n.get("package") == PKG
+            for key in ("text", "content-desc") for part in n.get(key, "").splitlines() if part}
+
+
+def public_fixture_refresh_label():
+    for _ in range(10):
+        labels = public_fixture_ui_labels()
+        matches = [part for part in labels if part.startswith("Обновить подписку ")]
+        if matches:
+            assert len(matches) == 1, "Expected only one remote synthetic subscription"
+            return matches[0]
+        adb("shell", "input", "swipe", "540", "600", "540", "1680", "350")
+    raise AssertionError("Synthetic import did not expose a normal refresh action")
+
+
+def assert_public_fixture_server(refresh_label):
+    for _ in range(3):
+        adb("shell", "input", "swipe", "540", "600", "540", "1680", "350")
+    ui(refresh_label, scroll=True)
+    if "OfflineSubscriptionCheck" not in public_fixture_ui_labels():
+        ui(refresh_label[len("Обновить подписку "):], scroll=True, click=True)
+    ui("OfflineSubscriptionCheck", scroll=True)
+
+
+def signed_public_refresh(refresh_label, expect_success):
+    for _ in range(3):
+        adb("shell", "input", "swipe", "540", "600", "540", "1680", "350")
+    ui(refresh_label, scroll=True)
+    original = synthetic_store_marker()
+    before = public_fixture_count()
+    ui(refresh_label, scroll=True, click=True)
+    if not expect_success:
+        ui("Ошибка обновления · серверы сохранены", scroll=True)
+        assert synthetic_store_marker() == original, "Failed refresh overwrote encrypted store"
+        assert public_fixture_count() == before, "Old fail-closed route unexpectedly reached peer"
+        print("BETA_083_SIGNED_OLD_REFRESH_FAIL green=true storeRetained=true peerUnreached=true", flush=True)
+        return original
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        marker = synthetic_store_marker()
+        if marker != original and public_fixture_count() > before:
+            ui(refresh_label, scroll=True, absent=("Ошибка обновления · серверы сохранены",))
+            assert_public_fixture_server(refresh_label)
+            print("BETA_083_SIGNED_NEW_REFRESH_PASS normalTLS=true remotePeerReached=true persistedEncryptedStore=true", flush=True)
+            return marker
+        time.sleep(.5)
+    raise AssertionError("Signed ordinary refresh did not both reach the remote XHTTP peer and commit the synthetic subscription")
+
+
 def snapshot():
     # Only the disposable emulator's VPN state and interface names need root.
     # Never print preference contents. Data probes run as the independent shell UID.
@@ -285,6 +396,15 @@ if beta_082:
             Path("beta-base/source-commit.txt").read_text().strip(),
             hashlib.file_digest(previous_signed, "sha256").hexdigest(), STANDALONE, beta_upgrade)
     detour = owner_detour_profile(fixture)
+beta_083 = STANDALONE and Path("signed/source-commit.txt").read_text().strip() == BETA_083_SOURCE
+if beta_083:
+    assert beta_upgrade
+    with Path("previous-beta.apk").open("rb") as previous_signed:
+        require_beta083_pair(Path("signed/source-commit.txt").read_text().strip(),
+            Path("beta-base/source-commit.txt").read_text().strip(),
+            hashlib.file_digest(previous_signed, "sha256").hexdigest(), STANDALONE, beta_upgrade)
+    detour = owner_origin_detour(fixture)
+    verify_public_fixture()
 install("previous.apk", "-g")
 old, previous = installed(MAIN)
 if STANDALONE:
@@ -303,6 +423,16 @@ if STANDALONE:
     ui("Скопируйте ссылку подписки, затем нажмите «Добавить подписку или ключ».")
     print("Phantom Beta installed separately with an empty profile collection", flush=True)
 
+if beta_083:
+    require_no_direct_fixture_response()
+    # Actual public HTTPS import while disconnected, using the normal external
+    # import pipeline, on the old signed app before any VPN is started.
+    adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY, "-a", "android.intent.action.SEND",
+                             "-t", "text/plain", "--es", "android.intent.extra.TEXT", PUBLIC_FIXTURE]))
+    ui("OfflineSubscriptionCheck", scroll=True)
+    refresh_label_083 = public_fixture_refresh_label()
+    assert public_fixture_count() == 0, "Disconnected fixture import reached the test VPN peer"
+    print("BETA_083_SIGNED_DISCONNECTED_IMPORT normalTLS=true", flush=True)
 adb("shell", "appops", "set", PKG, "ACTIVATE_VPN", "allow")
 if beta_upgrade:
     profiles = [fixture + "#" + label for label in ("PersonalUpgrade", "SwitchPeer")]
@@ -315,6 +445,8 @@ if beta_upgrade:
         # Negative control before any connection. The app is separately installed
         # on this disposable emulator and has not activated VPN.
         require_no_direct_fixture_response()
+    if beta_083:
+        profiles.append(detour)
     adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY, "-a", "android.intent.action.SEND",
                              "-t", "text/plain", "--es", "android.intent.extra.TEXT", json.dumps(profiles)]))
 else:
@@ -354,6 +486,24 @@ if beta_082:
     ui("Выбрать сервер PersonalUpgrade", scroll=True, click=True)
     before = active((old_beta_082_detour[0], hashlib.sha256((fixture + "#PersonalUpgrade").encode()).hexdigest()))
     print("BETA_082_SIGNED_BASELINE prior=.81 detourConnected=true lightThemeSet=true", flush=True)
+if STANDALONE and (target_code == 110 or re.search(r'versionName = "([^"]+)"', gradle)[1] == "0.3.83"):
+    assert beta_083, "Version .83/110 requires the reviewed exact-source signed-upgrade proof"
+if beta_083:
+    assert target_code == 110 and baseline == (109, "0.3.82"), "Expected delivered .82 -> .83"
+    before_beta_083_identity = same_install_identity(PKG)
+    ui("Вкладка Настройки", click=True)
+    ui("Тема оформления", scroll=True, click=True)
+    ui("Светлая", scroll=True, click=True)
+    adb("shell", "input", "keyevent", "KEYCODE_BACK")
+    ui("Светлая", scroll=True)
+    ui("Вкладка Главная", click=True)
+    ui("Подключено")
+    old_beta_083_detour = signed_connected_detour(before, detour)
+    signed_public_refresh(refresh_label_083, False)
+    assert active() == old_beta_083_detour, "Old failed refresh changed the active TUN session"
+    adb("shell", "input", "swipe", "540", "600", "540", "1680", "350")
+    ui("Выбрать сервер PersonalUpgrade", scroll=True, click=True)
+    before = active((old_beta_083_detour[0], hashlib.sha256((fixture + "#PersonalUpgrade").encode()).hexdigest()))
 if ipc_upgrade:
     assert baseline == (103, "0.3.76"), "Official .76 must already be installed"
     before_identity = same_install_identity(PKG)
@@ -392,6 +542,9 @@ if beta_081:
 if beta_082:
     require_beta082_identity((code, version), same_install_identity(PKG), before_beta_082_identity)
     print("BETA_082_SIGNED_IDENTITY same_UID=true same_firstInstallTime=true", flush=True)
+if beta_083:
+    require_beta083_identity((code, version), same_install_identity(PKG), before_beta_083_identity)
+    print("BETA_083_SIGNED_IDENTITY same_UID=true same_firstInstallTime=true", flush=True)
 if beta_upgrade:
     assert code > baseline[0]
     print("Active Phantom Beta upgrade", baseline, "to", version, code, flush=True)
@@ -412,6 +565,12 @@ if beta_082:
     ui("Вкладка Главная", click=True)
     ui("Подключено")
     print("BETA_082_SIGNED_LIGHT_THEME_RETAINED", flush=True)
+if beta_083:
+    ui("Вкладка Настройки", click=True)
+    ui("Светлая", scroll=True)
+    ui("Вкладка Главная", click=True)
+    ui("Подключено")
+    print("BETA_083_SIGNED_LIGHT_THEME_RETAINED", flush=True)
 if ipc_upgrade:
     assert (code, version) == (104, "0.3.77")
     assert same_install_identity(PKG) == before_identity, "UID/firstInstallTime changed on replacement"
@@ -429,6 +588,7 @@ diagnostic_versions = {
     "b486739fe65b072eff43264fc99c823c12683592": (107, "0.3.80"),
     "9cd1cdbd082c2bf1e3a371dfe02098e2b9b432d8": (108, "0.3.81"),
     BETA_082_SOURCE: (109, "0.3.82"),
+    BETA_083_SOURCE: (110, "0.3.83"),
 }
 if STANDALONE and (expected_beta := diagnostic_versions.get(Path("signed/source-commit.txt").read_text().strip())):
     assert (code, version) == expected_beta
@@ -447,6 +607,8 @@ if STANDALONE and (expected_beta := diagnostic_versions.get(Path("signed/source-
     adb("shell", "uiautomator", "dump", report)
     match = re.search(r"Ответов HTTPS 204: ([012]) из 2", adb("shell", "cat", report))
     assert match, "Expected two completed checks without direct fallback"
+    if beta_083:
+        assert match[1] == "2", "Both signed profile HTTPS checks must succeed for .83"
     print("BETA_DIAGNOSTICS profile HTTPS 204 responses:", match[1], flush=True)
     adb("shell", "input", "keyevent", "KEYCODE_BACK")
     ui("Пинг серверов", scroll=True)
@@ -470,6 +632,14 @@ if beta_upgrade:
         assert corrected[1] == old_beta_082_detour[1], "Different detour profile after replacement"
         require_beta082_identity((code, version), same_install_identity(PKG), before_beta_082_identity)
         print("BETA_082_SIGNED_DETOUR_AB baseline=.81 candidate=.82 sameProfile=true tx=1048576 rx=1048576", flush=True)
+    if beta_083:
+        corrected = signed_connected_detour(switched, detour)
+        assert corrected[1] == old_beta_083_detour[1], "Different signed detour/profile after replacement"
+        signed_public_refresh(refresh_label_083, True)
+        assert active() == corrected, "Subscription refresh changed active VPN session"
+        require_beta083_identity((code, version), same_install_identity(PKG), before_beta_083_identity)
+        print("BETA_083_SIGNED_DETOUR_AB baseline=.82 candidate=.83 sameProfile=true tx=1048576 rx=1048576", flush=True)
+        adb("shell", "input", "swipe", "540", "600", "540", "1680", "350")
 ui("Отключить VPN", click=True)
 ui("Отключено")
 for _ in range(20):
@@ -482,10 +652,16 @@ else:
 if beta_082:
     require_no_direct_fixture_response()
 
+if beta_083:
+    require_no_direct_fixture_response()
+    beta_083_persisted = synthetic_store_marker()
+
 # A same-version package replacement also sends MY_PACKAGE_REPLACED.
 adb("shell", "input", "keyevent", "KEYCODE_HOME")
 install("signed/Phantom.apk", "-r")
 assert installed() == (code, version)
+if beta_083:
+    require_beta083_identity((code, version), same_install_identity(PKG), before_beta_083_identity)
 if beta_082:
     require_beta082_identity((code, version), same_install_identity(PKG), before_beta_082_identity)
 for _ in range(15):
@@ -494,6 +670,10 @@ for _ in range(15):
 adb("shell", "am", "start", "-W", "-n", ACTIVITY)
 ui("Отключено")
 assert stopped(), "Opening the app reactivated a manually stopped VPN"
+if beta_083:
+    assert synthetic_store_marker() == beta_083_persisted, "Synthetic subscription store lost on replacement/reopen"
+    assert_public_fixture_server(refresh_label_083)
+    print("BETA_083_SIGNED_REFRESH_PERSISTED afterReplacement=true serverVisible=true", flush=True)
 print("Explicit disconnect retained through replacement and relaunch", flush=True)
 ui("Настройки", click=True)
 ui("О приложении", scroll=True, click=True)
