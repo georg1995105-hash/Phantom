@@ -1,5 +1,6 @@
 """Loopback-only protocol peers for Android emulator instrumentation."""
 import base64
+import copy
 import hashlib
 import http.server
 import json
@@ -9,6 +10,7 @@ import secrets
 import select
 import socket
 import socketserver
+import ssl
 import struct
 import threading
 import subprocess
@@ -19,6 +21,10 @@ import uuid
 
 
 HANDOVER_FIXTURE = os.environ.get("PHANTOM_HANDOVER_FIXTURE") == "1"
+DE_FAILOVER = os.environ.get("PHANTOM_DE_FAILOVER") == "1"
+DE_TAGS = ("proxy", "se", "fi", "nl")
+DE_PORTS = dict(zip(DE_TAGS, (34450, 34451, 34452, 34453)))
+OWNER_TLS = bool(os.environ.get("PHANTOM_OWNER_TLS_CERT") and os.environ.get("PHANTOM_OWNER_TLS_KEY"))
 CHECK_HOSTS = ("www.gstatic.com", "cp.cloudflare.com", "example.com")
 
 
@@ -116,6 +122,8 @@ def prepare(directory, xray, singbox):
         if name == "VLESS-XHTTP":
             inbound["tag"] = "provider-xhttp"
             balance = provider_balance(uid, host, port, stream)
+        elif name == "VLESS-XHTTP-REALITY":
+            inbound["tag"] = "provider-xhttp-reality"
         elif HANDOVER_FIXTURE and name == "VLESS-XHTTP-H3":
             inbound["tag"] = "provider-xhttp-h3"
         x_in.append(inbound)
@@ -175,7 +183,16 @@ def prepare(directory, xray, singbox):
                 cases["tuic-fallback-v6"] = link.replace(host, "tuic-v6.phantom.test")
     # All peers bind only to runner loopback. Limit Xray egress to the test
     # origin and, on these inbounds, Phantom's certificate-checked HTTPS probes.
-    probe_tags = ["provider-xhttp"]
+    probe_tags = ["provider-xhttp", "provider-xhttp-reality"]
+    if DE_FAILOVER:
+        template = next(inbound for inbound in x_in if inbound.get("tag") == "provider-xhttp-reality")
+        base_uri = cases["VLESS-XHTTP-REALITY"]
+        for region, entry_port in DE_PORTS.items():
+            tag = f"de-fixture-{region}"
+            x_in.append(dict(copy.deepcopy(template), tag=tag, port=entry_port + 10))
+            probe_tags.append(tag)
+            cases[f"DE-FAILOVER-{region}"] = base_uri.replace(
+                f"@{host}:{template['port']}?", f"@{host}:{entry_port}?")
     if HANDOVER_FIXTURE:
         probe_tags.extend(["provider-xhttp-h3", "provider-hy2"])
     origin_only = {"protocol": "freedom", "settings": {"finalRules": [
@@ -200,6 +217,39 @@ def prepare(directory, xray, singbox):
                        {"type": "field", "inboundTag": probe_tags, "network": "tcp",
                         "port": "443", "domain": ["full:" + name for name in CHECK_HOSTS], "outboundTag": "connectivity"},
                    ]}}
+    if OWNER_TLS:
+        xray_server["outbounds"].append({"tag": "owner-tls-origin", "protocol": "freedom", "settings": {
+            "redirect": "127.0.0.1:34306", "finalRules": [
+                {"action": "allow", "ip": ["127.0.0.1/32"], "port": "34306", "network": "tcp"},
+                {"action": "block"},
+            ]}})
+        xray_server["routing"]["rules"].insert(0, {"type": "field", "inboundTag": probe_tags,
+            "network": "tcp", "port": "34306", "domain": ["full:owner-sub.phantom.test"],
+            "outboundTag": "owner-tls-origin"})
+    if DE_FAILOVER:
+        for index, region in enumerate(DE_TAGS):
+            origin_port = 34310 + index
+            origin_tag = f"de-origin-{region}"
+            xray_server["outbounds"].append({
+                "tag": origin_tag, "protocol": "freedom", "settings": {
+                    "redirect": f"127.0.0.1:{origin_port}",
+                    "finalRules": [
+                        {"action": "allow", "ip": ["127.0.0.1/32"],
+                         "port": str(origin_port), "network": "tcp"},
+                        {"action": "block"},
+                    ],
+                },
+            })
+            xray_server["routing"]["rules"].insert(0, {
+                "type": "field", "inboundTag": [f"de-fixture-{region}"],
+                "network": "tcp", "port": "34306", "domain": ["full:owner-sub.phantom.test"],
+                "outboundTag": origin_tag,
+            })
+        xray_server["routing"]["rules"].insert(0, {
+            "type": "field", "inboundTag": [f"de-fixture-{region}" for region in DE_TAGS],
+            "network": "tcp", "port": "34301", "domain": ["full:owner-health.phantom.test"],
+            "outboundTag": "transfer",
+        })
     for file, config in (("x.json", xray_server),
                          ("s.json", {"inbounds": s_in, "outbounds": [{"type": "direct"}],
                                      "route": {"rules": [
@@ -268,7 +318,36 @@ class EndpointBlackhole(socketserver.BaseRequestHandler):
         # Consume real QUIC packets without sending ICMP or a response.
 
 
+class DeTransportRelay(socketserver.BaseRequestHandler):
+    lock = threading.Lock()
+    enabled = set(DE_TAGS)
+
+    def handle(self):
+        region = self.server.region
+        with self.lock:
+            if region not in self.enabled:
+                return
+        try:
+            with socket.create_connection(("127.0.0.1", self.server.server_address[1] + 10), timeout=2) as upstream:
+                while True:
+                    with self.lock:
+                        if region not in self.enabled:
+                            return
+                    readable, _, _ = select.select([self.request, upstream], [], [], 0.1)
+                    for source in readable:
+                        chunk = source.recv(65536)
+                        if not chunk:
+                            return
+                        destination = upstream if source is self.request else self.request
+                        destination.sendall(chunk)
+        except OSError:
+            return
+
+
 class Probe(http.server.BaseHTTPRequestHandler):
+    owner_tls_count = 0
+    de_subscription_counts = dict.fromkeys(DE_TAGS, 0)
+    owner_tls_lock = threading.Lock()
     bridge_tcp = 0
     bridge_lock = threading.Lock()
 
@@ -367,6 +446,22 @@ class Probe(http.server.BaseHTTPRequestHandler):
         self.send_error(400)
 
     def do_GET(self):
+        if DE_FAILOVER and self.path == "/DeSubscriptionCounts":
+            with Probe.owner_tls_lock:
+                body = json.dumps(Probe.de_subscription_counts).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/OwnerTlsCount":
+            with Probe.owner_tls_lock:
+                body = json.dumps([Probe.owner_tls_count]).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path in ("/HandoverReady", "/HandoverDownload"):
             return self.handover_request()
         if self.path == "/EndpointHoleCounts":
@@ -401,6 +496,17 @@ class Probe(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
+        if DE_FAILOVER and self.path.startswith("/DeTransports/"):
+            selection = self.path.removeprefix("/DeTransports/")
+            enabled = set(selection.split(",")) if selection else set()
+            if not enabled.issubset(DE_TAGS):
+                self.send_error(400)
+                return
+            with DeTransportRelay.lock:
+                DeTransportRelay.enabled = enabled
+            self.send_response(204)
+            self.end_headers()
+            return
         if self.path in ("/HandoverStart", "/HandoverRelease", "/HandoverUpload",
                          "/HandoverBlock", "/HandoverRestore"):
             return self.handover_request()
@@ -413,6 +519,28 @@ class Probe(http.server.BaseHTTPRequestHandler):
             return
         body = hashlib.sha256(received).digest() * 32768
         self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class OwnerTlsProbe(Probe):
+    def do_GET(self):
+        if DE_FAILOVER and self.path == "/OwnerCheck":
+            self.send_response(204)
+            self.end_headers()
+            return
+        if self.path != "/OwnerRegression/json":
+            self.send_error(404)
+            return
+        with Probe.owner_tls_lock:
+            Probe.owner_tls_count += 1
+            region = getattr(self.server, "region", None)
+            if region is not None:
+                Probe.de_subscription_counts[region] += 1
+        body = b'[{"remarks":"Owner regression fixture","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.1","port":443,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"none"}}]}]'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -448,6 +576,22 @@ if __name__ == "__main__":
                            socketserver.UDPServer(("127.0.0.1", 34305), BridgeUdpPeer),
                            socketserver.ThreadingTCPServer(("127.0.0.1", 34304), TcpEntry)):
                 threading.Thread(target=server.serve_forever, daemon=True).start()
+            if OWNER_TLS:
+                tls_server = http.server.ThreadingHTTPServer(("127.0.0.1", 34306), OwnerTlsProbe)
+                tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                tls_context.load_cert_chain(os.environ["PHANTOM_OWNER_TLS_CERT"], os.environ["PHANTOM_OWNER_TLS_KEY"])
+                tls_server.socket = tls_context.wrap_socket(tls_server.socket, server_side=True)
+                threading.Thread(target=tls_server.serve_forever, daemon=True).start()
+            if DE_FAILOVER:
+                for index, (region, entry_port) in enumerate(DE_PORTS.items()):
+                    relay = socketserver.ThreadingTCPServer(("127.0.0.1", entry_port), DeTransportRelay)
+                    relay.daemon_threads = True
+                    relay.region = region
+                    threading.Thread(target=relay.serve_forever, daemon=True).start()
+                    origin = http.server.ThreadingHTTPServer(("127.0.0.1", 34310 + index), OwnerTlsProbe)
+                    origin.region = region
+                    origin.socket = tls_context.wrap_socket(origin.socket, server_side=True)
+                    threading.Thread(target=origin.serve_forever, daemon=True).start()
             http.server.ThreadingHTTPServer(("127.0.0.1", 34301), Probe).serve_forever()
         finally:
             for child in children:
