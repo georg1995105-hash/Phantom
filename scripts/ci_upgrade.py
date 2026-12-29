@@ -14,6 +14,7 @@ import xml.etree.ElementTree as ET
 import urllib.request
 from ci_verify_installed_native import verify_native
 from ci_endpoint_proof import processes, tunnels, persisted_state, tcp_probe, udp_dns_probe
+from ci_upgrade_support import compact_server_rtts
 from ci_upgrade_support import fresh_ui_xml, wait_for_verified_main_exit
 
 PACKAGE = "xyz.wraithnet.phantom"
@@ -104,7 +105,7 @@ def node(label, attempts=8, allow_legacy_update_prompt=False, *, forbidden=None)
 
 def wait_compact_latencies(min_count=2, attempts=30, required=()):
     """Verify numerical RTTs without old TCP/QUIC/VPN source prefixes."""
-    last = []
+    measured = {}
     for _ in range(attempts):
         xml = fresh_ui_xml(PACKAGE, allow_missing=True)
         if xml is None:
@@ -112,16 +113,15 @@ def wait_compact_latencies(min_count=2, attempts=30, required=()):
             continue
         root = ET.fromstring(xml)
         last = [(item.get("text") or "") for item in root.iter("node")]
-        readings = [v for v in last if re.fullmatch(r"[1-9][0-9]* мс", v)]
+        measured = compact_server_rtts(root)
         assert not any(re.match(r"^(?:VPN|TCP|QUIC) · ", v) for v in last), (
             "Legacy transport labels leaked into server UI"
         )
-        measured = {item.get("content-desc", "") for item in root.iter("node")
-                    if any(child.get("text") in readings for child in item.iter("node"))}
-        if len(readings) >= min_count and all("Выбрать сервер " + name in measured for name in required):
-            return readings
+        if len(measured) >= min_count and all(name in measured for name in required):
+            print("Measured server RTTs", measured, flush=True)
+            return list(measured.values())
         time.sleep(0.5)
-    raise AssertionError(f"Expected {min_count} measured server pings, found {last[:40]}")
+    raise AssertionError(f"Expected {min_count} measured server pings including {required}, found {measured}")
 
 
 def verify_tun_transfer(host="198.18.0.1"):

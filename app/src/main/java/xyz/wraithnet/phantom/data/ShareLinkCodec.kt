@@ -32,12 +32,27 @@ object ShareLinkCodec {
         return bytes.toString(Charsets.UTF_8)
     }
 
+    private val vmessTransports = setOf(
+        "raw", "tcp", "xhttp", "splithttp", "kcp", "mkcp", "grpc", "ws", "websocket",
+        "httpupgrade", "hysteria", "masque", "xdrive",
+    )
+    // Xray also accepts compact UUIDs and an optional dash before each group.
+    private val vmessUuidPrefix = Regex("^-?[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}",
+        RegexOption.IGNORE_CASE)
+
     fun vmess(raw: String): JSONObject {
         val decoded = base64Text(raw.substringAfter("://").substringBefore('#'))
         JsonInputBudget.validate(decoded)
         val json = JSONObject(decoded)
         require((json.opt("add") as? String)?.isNotBlank() == true) { "Не указан хост VMess" }
-        require((json.opt("id") as? String)?.isNotBlank() == true) { "Не указан ID VMess" }
+        val id = (json.opt("id") as? String).orEmpty()
+        val idBytes = Utf8Size.of(id)
+        require(id.isNotBlank() &&
+            (idBytes <= 30 || (idBytes in 32L..36L && vmessUuidPrefix.matches(id)))) {
+            "Неверный ID VMess"
+        }
+        val transport = (json.opt("net") as? String).orEmpty()
+        require(transport.isBlank() || transport.lowercase() in vmessTransports) { "Неизвестный транспорт VMess" }
         json.optString("port", "").takeIf { !json.isNull("port") && it.isNotBlank() }?.let { port ->
             require(port.toIntOrNull()?.let { it in 1..65535 } == true) { "Неверный порт VMess" }
         }

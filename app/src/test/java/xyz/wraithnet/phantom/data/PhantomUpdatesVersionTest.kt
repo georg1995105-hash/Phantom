@@ -54,6 +54,18 @@ class PhantomUpdatesVersionTest {
         assertTrue(PhantomUpdates.acceptsInstallerResult(null, null, null))
     }
 
+    @Test fun permissionReturnCanConsumeOnlyItsCurrentRequest() {
+        val old = """{"version":"0.3.37","requestId":"one"}"""
+        val newerTap = """{"version":"0.3.37","requestId":"two"}"""
+        val legacy = """{"version":"0.3.37"}"""
+        assertTrue(PhantomUpdates.pendingInstallMatches(old, old))
+        assertTrue(PhantomUpdates.pendingInstallMatches(legacy, legacy))
+        assertFalse(PhantomUpdates.pendingInstallMatches(newerTap, old))
+        assertFalse(PhantomUpdates.pendingInstallMatches(null, old))
+        assertFalse(PhantomUpdates.pendingInstallMatches(newerTap, legacy))
+        assertTrue(PhantomUpdates.pendingInstallMatches(null, null))
+    }
+
     @Test fun committedSessionWithoutConfirmationIsNotReportedSuccessful() {
         // A process restart loses the transient Intent; user can still recover
         // by abandoning an inactive orphan and restaging the VERIFIED APK.

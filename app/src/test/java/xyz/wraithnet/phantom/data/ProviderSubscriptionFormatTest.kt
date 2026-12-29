@@ -107,13 +107,41 @@ class ProviderSubscriptionFormatTest {
         }
     }
 
+    @Test fun allJsonUpdateAndNegotiationMustRetainSavedMixedJsonProfiles() {
+        val link = "vless://id@192.0.2.1:443#FI"
+        val saved = SubscriptionParser.parse(JSONArray().put(config("DE")).put(link).toString())
+        val removed = JSONArray().put(config("US")).toString()
+        assertThrows(IllegalArgumentException::class.java) {
+            ProviderSubscriptionFormat.requirePreserved(saved, SubscriptionParser.parse(removed).servers)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            SubscriptionFetcher.matchingProviderJson(removed, listOf("US"), saved)
+        }
+        val retained = JSONArray().put(config("DE")).toString()
+        ProviderSubscriptionFormat.requirePreserved(saved, SubscriptionParser.parse(retained).servers)
+        assertNotNull(SubscriptionFetcher.matchingProviderJson(retained, listOf("DE"), saved))
+        // Providers can still rotate a feed that already consisted solely of JSON.
+        ProviderSubscriptionFormat.requirePreserved(
+            SubscriptionParser.parse(retained), SubscriptionParser.parse(removed).servers)
+    }
+
     @Test fun unnamedJsonProfileKeepsItsIdentityWhenMixedFeedIsReordered() {
         val full = config("ignored").apply { remove("remarks") }
         val link = "vless://id@192.0.2.1:443#FI"
         val original = SubscriptionParser.parse(JSONArray().put(full).put(link).toString())
-        val reordered = SubscriptionParser.parse(JSONArray().put(link).put(full).toString())
+        val reversed = JSONObject()
+        full.keys().asSequence().toList().asReversed().forEach { reversed.put(it, full.get(it)) }
+        val reordered = SubscriptionParser.parse(JSONArray().put(link).put(reversed).toString())
         assertNotEquals(original.servers.first().name, reordered.servers.last().name)
         ProviderSubscriptionFormat.requirePreserved(original, reordered.servers)
+        val outbounds = reversed.getJSONArray("outbounds")
+        val differentOrder = JSONArray()
+        for (index in outbounds.length() - 1 downTo 0) differentOrder.put(outbounds.get(index))
+        reversed.put("outbounds", differentOrder)
+        assertThrows(IllegalArgumentException::class.java) {
+            ProviderSubscriptionFormat.requirePreserved(
+                original, SubscriptionParser.parse(JSONArray().put(link).put(reversed).toString()).servers)
+        }
         assertThrows(IllegalArgumentException::class.java) {
             ProviderSubscriptionFormat.requirePreserved(
                 original, SubscriptionParser.parse(JSONArray().put(config("Сервер 1")).put(link).toString()).servers)

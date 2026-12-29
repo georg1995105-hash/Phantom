@@ -78,8 +78,7 @@ class PhantomUpdateInstallReceiver : BroadcastReceiver() {
                 val started = prefs.getLong("installer_started", 0L)
                 if (started > 0) VpnEventLog.record(context, "update",
                     "Установка завершена; ${System.currentTimeMillis() - started} мс с передачей Android и подтверждением пользователя")
-                prefs.edit().remove("installer_record").remove("installer_started")
-                    .remove("permission_request").apply()
+                prefs.edit().remove("installer_record").remove("installer_started").apply()
                 context.getSystemService(NotificationManager::class.java).cancel(827)
                 if (started > 0) recoverAfterInstall(context)
             }

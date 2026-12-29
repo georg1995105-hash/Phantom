@@ -6,7 +6,7 @@ import org.json.JSONObject
 
 /** Provider-independent format negotiation; never replace saved routes with share links. */
 internal object ProviderSubscriptionFormat {
-    fun matchingJson(body: String, names: List<String>): String? {
+    fun matchingJson(body: String, names: List<String>, previous: Subscription? = null): String? {
         val profiles = try {
             SubscriptionParser.parse(body).servers
         } catch (_: IllegalArgumentException) {
@@ -23,6 +23,7 @@ internal object ProviderSubscriptionFormat {
             val byName = profiles.associateBy { it.name }
             names.map { byName.getValue(it) }
         }
+        requirePreserved(previous, profiles)
         val normalized = body.trim().removePrefix("\uFEFF").trimStart()
         if (received == names && normalized.startsWith("[")) return normalized
         return JSONArray(ordered.map { JSONObject(it.raw) }).toString()
@@ -30,19 +31,55 @@ internal object ProviderSubscriptionFormat {
 
     fun requirePreserved(previous: Subscription?, incoming: List<ServerProfile>) {
         val saved = previous?.servers ?: return
-        if (saved.none { it.scheme == "xray" } || incoming.all { it.scheme == "xray" }) return
-        // Match explicit provider labels regardless of position. Unnamed
-        // profiles can be matched only by their config, not by an index label.
-        val counts = incoming.filter { it.scheme == "xray" }.groupingBy(::jsonIdentity).eachCount()
-        val required = saved.filter { it.scheme == "xray" }.groupingBy(::jsonIdentity).eachCount()
-        require(saved.any { it.scheme != "xray" } &&
-            required.all { (identity, count) -> (counts[identity] ?: 0) >= count }) {
+        val savedJson = saved.filter { it.scheme == "xray" }
+        if (savedJson.isEmpty()) return
+        val incomingJson = incoming.filter { it.scheme == "xray" }
+        val preservesProfiles = if (savedJson.size == saved.size) {
+            incomingJson.isNotEmpty() && incomingJson.size == incoming.size
+        } else {
+            // A mixed feed must retain its full profiles even if its next
+            // response contains nothing but JSON.
+            val counts = incomingJson.groupingBy(::jsonIdentity).eachCount()
+            savedJson.groupingBy(::jsonIdentity).eachCount().all { (identity, count) ->
+                (counts[identity] ?: 0) >= count
+            }
+        }
+        require(preservesProfiles) {
             "Провайдер не сохранил формат профилей. Сохранённая JSON-конфигурация оставлена без изменений."
         }
     }
 
     private fun jsonIdentity(profile: ServerProfile): Pair<Boolean, String> {
-        val label = runCatching { SubscriptionParser.jsonLabel(JSONObject(profile.raw)) }.getOrNull()
-        return if (label == null) false to profile.raw else true to label
+        val config = runCatching {
+            JsonInputBudget.validate(profile.raw)
+            JSONObject(profile.raw)
+        }.getOrNull() ?: return false to profile.raw
+        val label = SubscriptionParser.jsonLabel(config)
+        return if (label == null) false to buildString { appendCanonicalJson(config) } else true to label
+    }
+
+    private fun StringBuilder.appendCanonicalJson(value: Any?) {
+        when (value) {
+            is JSONObject -> {
+                append('{')
+                value.keys().asSequence().sorted().forEachIndexed { index, key ->
+                    if (index > 0) append(',')
+                    append(JSONObject.quote(key)).append(':')
+                    appendCanonicalJson(value.get(key))
+                }
+                append('}')
+            }
+            is JSONArray -> {
+                append('[')
+                for (index in 0 until value.length()) {
+                    if (index > 0) append(',')
+                    appendCanonicalJson(value.get(index))
+                }
+                append(']')
+            }
+            is String -> append(JSONObject.quote(value))
+            is Number -> append(JSONObject.numberToString(value))
+            else -> append(value)
+        }
     }
 }

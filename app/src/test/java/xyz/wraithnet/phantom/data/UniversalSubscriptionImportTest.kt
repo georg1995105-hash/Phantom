@@ -68,6 +68,9 @@ class UniversalSubscriptionImportTest {
             "vmess://%%%#DE",
             "vmess://" + b64("{}"),
             "vmess://" + b64("""{"add":"vm.example","id":"123","net":"quic"}"""),
+            "vmess://" + b64("""{"add":"vm.example","id":"123","net":"unknown-network"}"""),
+            "vmess://" + b64("""{"add":"vm.example","id":"${"a".repeat(31)}"}"""),
+            "vmess://" + b64("""{"add":"vm.example","id":"${"я".repeat(16)}"}"""),
             "vmess://" + b64("""{"add":"vm.example","id":"123","port":65536}"""),
             "ss://broken#DE",
             "ss://bogus:secret@example.com:8388",
@@ -77,6 +80,8 @@ class UniversalSubscriptionImportTest {
         }
         val good = listOf(
             "vmess://" + b64("""{"add":"vm.example","id":"123","ps":"DE"}"""),
+            "vmess://" + b64("""{"add":"vm.example","id":"${"a".repeat(30)}","net":"websocket"}"""),
+            "vmess://" + b64("""{"add":"vm.example","id":"00000000000040008000000000000001","net":"splithttp"}"""),
             "ss://" + b64("aes-256-gcm:secret") + "@ss.example:8388",
             "ss://" + b64("aes-256-gcm:secret@legacy.example:8388"),
             "ss://" + b64("aead_chacha20_poly1305:secret") + "@ss.example:8388",

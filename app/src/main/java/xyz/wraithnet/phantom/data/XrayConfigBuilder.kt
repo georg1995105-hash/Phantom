@@ -155,11 +155,20 @@ object XrayConfigBuilder {
 
     /**
      * A separate diagnostic inbound cannot count a provider direct exception as VPN proof.
-     * Normal TUN requests retain the original routing verbatim.
-     * Ambiguous balancers that can select freedom are deliberately unconfirmed.
+     * Normal TUN requests retain the original routing. Proof accepts only
+     * known proxy outbounds and rejects ambiguous routes, including reinjection.
      */
     internal fun withProxyEgressCheck(config: String, port: Int, password: String): String {
         val root = JSONObject(config)
+        // Xray's Go decoder folds field names. Never attest a different graph
+        // from the one Xray reads, or one mutable via the runtime API.
+        fun JSONObject.requireExactKeys(vararg fields: String) {
+            for (key in keys()) require(fields.none { it != key && it.equals(key, ignoreCase = true) }) {
+                "Ambiguous Xray routing field"
+            }
+        }
+        root.requireExactKeys("inbounds", "outbounds", "routing", "api")
+        require(root.isNull("api")) { "Dynamic routing cannot be attested" }
         val inbounds = root.getJSONArray("inbounds")
         val tun = inbounds.getJSONObject(0)
         val probeTag = "phantom-egress-$password"
@@ -170,19 +179,27 @@ object XrayConfigBuilder {
         val original = (0 until outbounds.length()).map(outbounds::getJSONObject)
         if (original.first().optString("tag").isBlank()) original.first().put("tag", "phantom-default-$password")
         val tags = original.map { it.optString("tag") }.filter(String::isNotBlank)
-        val direct = original.filter { it.optString("protocol") == "freedom" }
-            .map { it.optString("tag") }.toSet()
+        original.forEach { it.requireExactKeys("tag", "protocol") }
+        val proven = provenEgressTags(original)
+        val defaultTag = original.first().getString("tag")
         val prefix = ('\uE000'..'\uF8FF').first { candidate -> tags.none { it.first() == candidate } }
         val blockTag = "${prefix}phantom-egress-block"
         outbounds.put(JSONObject().put("protocol", "blackhole").put("tag", blockTag))
         val routing = root.optJSONObject("routing") ?: JSONObject().also { root.put("routing", it) }
+        routing.requireExactKeys("rules", "balancers")
         val balancers = routing.optJSONArray("balancers") ?: JSONArray()
-        val unsafeBalancers = mutableSetOf<String>()
+        val provenBalancers = mutableSetOf<String>()
         for (i in 0 until balancers.length()) {
             val balancer = balancers.getJSONObject(i)
-            val selectors = balancer.optJSONArray("selector") ?: JSONArray()
-            if (direct.any { tag -> (0 until selectors.length()).any { tag.startsWith(selectors.optString(it)) } } ||
-                balancer.optString("fallbackTag") in direct) unsafeBalancers.add(balancer.optString("tag"))
+            balancer.requireExactKeys("tag", "selector", "fallbackTag")
+            val selectors = balancer.xrayStringList("selector")
+            val candidates = tags.filter { tag -> selectors.any(tag::startsWith) }
+            val fallback = (balancer.opt("fallbackTag") as? String).orEmpty()
+            // Xray dispatches to the default outbound if a balancer cannot pick
+            // a route and has no explicit fallback.
+            if (candidates.isNotEmpty() && candidates.all { it in proven } &&
+                fallback.ifEmpty { defaultTag } in proven
+            ) provenBalancers.add(balancer.optString("tag"))
             balancer.excludeInternalOutbounds("selector", listOf(blockTag), tags)
         }
         for (key in listOf("observatory", "burstObservatory"))
@@ -191,27 +208,98 @@ object XrayConfigBuilder {
         val rules = JSONArray()
         for (i in 0 until originalRules.length()) {
             val rule = originalRules.getJSONObject(i)
-            val owners = rule.optJSONArray("inboundTag")
-            if (owners != null && (0 until owners.length()).none { owners.optString(it) == tun.optString("tag") }) continue
+            rule.requireExactKeys("inboundTag", "outboundTag", "balancerTag", "ruleTag", "webhook")
+            val owners = rule.xrayStringList("inboundTag")
+            if (owners.isNotEmpty() && tun.optString("tag") !in owners) continue
             val copy = JSONObject(rule.toString()).put("inboundTag", JSONArray().put(probeTag))
-            if (copy.optString("outboundTag") in direct || copy.optString("balancerTag") in unsafeBalancers) {
+            copy.remove("ruleTag")
+            copy.remove("webhook")
+            val outboundTag = copy.optString("outboundTag")
+            val provenRoute = if (outboundTag.isNotEmpty()) outboundTag in proven
+                else copy.optString("balancerTag") in provenBalancers
+            if (!provenRoute) {
                 copy.remove("balancerTag")
                 copy.put("outboundTag", blockTag)
             }
             rules.put(copy)
         }
-        val defaultTag = original.first().optString("tag")
         rules.put(JSONObject().put("type", "field").put("inboundTag", JSONArray().put(probeTag))
-            .put("outboundTag", if (defaultTag in direct) blockTag else defaultTag))
+            .put("outboundTag", if (defaultTag in proven) defaultTag else blockTag))
         for (i in 0 until originalRules.length()) rules.put(originalRules.get(i))
         routing.put("rules", rules)
         return root.toString()
     }
 
+    private val provenEgressProtocols = setOf(
+        "vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "wireguard", "masque",
+        "blackhole", "block",
+    )
+
+    private fun provenEgressTags(outbounds: List<JSONObject>): Set<String> {
+        val missing = mutableMapOf<String, Int>()
+        val dependents = mutableMapOf<String, MutableList<String>>()
+        val ready = ArrayDeque<String>()
+        for ((tag, matches) in outbounds.groupBy { it.optString("tag") }) {
+            val outbound = matches.singleOrNull() ?: continue
+            if (tag.isBlank() || outbound.optString("protocol").lowercase() !in provenEgressProtocols) continue
+            val detours = egressDetours(outbound)
+            missing[tag] = detours.size
+            for (detour in detours) dependents.getOrPut(detour, ::mutableListOf).add(tag)
+            if (detours.isEmpty()) ready.addLast(tag)
+        }
+        // Only admit routes whose full dependency graph is known. Missing,
+        // disallowed and cyclic detours never enter the ready queue.
+        val proven = mutableSetOf<String>()
+        while (ready.isNotEmpty()) {
+            val tag = ready.removeFirst()
+            proven.add(tag)
+            for (dependent in dependents[tag].orEmpty()) {
+                val remaining = missing.getValue(dependent) - 1
+                missing[dependent] = remaining
+                if (remaining == 0) ready.addLast(dependent)
+            }
+        }
+        return proven
+    }
+
+    private fun egressDetours(outbound: JSONObject): Set<String> = buildSet {
+        for (key in outbound.keys()) {
+            if (key.equals("proxySettings", ignoreCase = true)) {
+                val settings = outbound.optJSONObject(key) ?: continue
+                for (field in settings.keys()) if (field.equals("tag", ignoreCase = true)) {
+                    settings.optString(field).takeIf(String::isNotEmpty)?.let { add(it) }
+                }
+            }
+        }
+        // XHTTP can have an independent socket policy in its download stream,
+        // including inside extra. Inspect transport subobjects as well.
+        val pending = ArrayDeque<Any>()
+        outbound.keys().asSequence().filter { it.equals("streamSettings", ignoreCase = true) }
+            .mapNotNull(outbound::optJSONObject).forEach(pending::addLast)
+        while (pending.isNotEmpty()) {
+            when (val value = pending.removeFirst()) {
+                is JSONObject -> for (key in value.keys()) {
+                    val child = value.get(key)
+                    if (key.equals("dialerProxy", ignoreCase = true) && child is String && child.isNotEmpty()) add(child)
+                    if (child is JSONObject || child is JSONArray) pending.addLast(child)
+                }
+                is JSONArray -> for (index in 0 until value.length()) {
+                    val child = value.get(index)
+                    if (child is JSONObject || child is JSONArray) pending.addLast(child)
+                }
+            }
+        }
+    }
+
+    private fun JSONObject.xrayStringList(key: String): List<String> = when (val value = opt(key)) {
+        is JSONArray -> (0 until value.length()).map(value::getString)
+        is String -> value.split(',')
+        else -> emptyList()
+    }
+
     private fun JSONObject.excludeInternalOutbounds(key: String, helpers: List<String>, original: List<String>) {
         if (helpers.isEmpty()) return
-        val array = optJSONArray(key) ?: return
-        val selectors = (0 until array.length()).map(array::getString)
+        val selectors = xrayStringList(key)
         if (helpers.any { helper -> selectors.any { helper.startsWith(it) } }) {
             put(key, JSONArray(original.filter { tag -> selectors.any { tag.startsWith(it) } }.distinct()))
         }
@@ -538,7 +626,7 @@ object XrayConfigBuilder {
 
     internal fun vmess(json: JSONObject): JSONObject {
         val query = mapOf(
-            "type" to json.optString("net", "tcp"),
+            "type" to ((json.opt("net") as? String) ?: "tcp"),
             "security" to json.optString("tls"),
             "sni" to json.optString("sni"),
             "host" to json.optString("host"),

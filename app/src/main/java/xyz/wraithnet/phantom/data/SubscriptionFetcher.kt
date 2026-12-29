@@ -68,6 +68,7 @@ object SubscriptionFetcher {
             callTimeoutMs = if (manual) 15_000L else 60_000L, vpnRoute = vpnRoute, manual = manual
         ) { response -> readSubscription(response, url, previous) }
         val source = url.toHttpUrl()
+        val saved = previous?.takeIf { it.source == url }
         val links = withContext(Dispatchers.Default) { SubscriptionParser.parse(primary.body).servers }
         val canNegotiate = !usesProviderJson(url) && source.isHttps &&
             source.pathSegments.lastOrNull { it.isNotBlank() } !in listOf(null, "json") &&
@@ -79,7 +80,7 @@ object SubscriptionFetcher {
                 val body = response.body?.byteStream()?.use {
                     PhantomHttp.readUtf8Limited(it, JsonInputBudget.PROFILE_BYTES)
                 } ?: return@get null
-                matchingProviderJson(body, links.map { it.name })
+                matchingProviderJson(body, links.map { it.name }, saved)
             }
         } catch (cancel: kotlinx.coroutines.CancellationException) {
             throw cancel
@@ -89,12 +90,12 @@ object SubscriptionFetcher {
             null
         }
         if (full != null) return primary.copy(body = full)
-        ProviderSubscriptionFormat.requirePreserved(previous?.takeIf { it.source == url }, links)
+        ProviderSubscriptionFormat.requirePreserved(saved, links)
         return primary
     }
 
-    internal fun matchingProviderJson(body: String, names: List<String>): String? =
-        ProviderSubscriptionFormat.matchingJson(body, names)
+    internal fun matchingProviderJson(body: String, names: List<String>, previous: Subscription? = null): String? =
+        ProviderSubscriptionFormat.matchingJson(body, names, previous)
 
     private fun readSubscription(response: okhttp3.Response, url: String,
         previous: Subscription?): DownloadedSubscription {
