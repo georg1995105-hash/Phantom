@@ -148,7 +148,29 @@ class AQuickSubscriptionUiTest {
                 compose.awaitVisible(hasText("Ссылка подписки"))
                 compose.awaitVisible(hasText("Ручной ввод"))
                 compose.awaitVisible(hasText("Из буфера обмена")).performTouchInput { click() }
-                compose.awaitVisible(hasText("Подписка добавлена"))
+                try {
+                    compose.awaitVisible(hasText("Подписка добавлена"))
+                } catch (failure: Throwable) {
+                    // Evidence only after the unchanged 10-second assertion failed.
+                    val candidates = listOf("Из буфера обмена", "Ссылка подписки", "Вставьте ссылку подписки",
+                        "Добавить конфигурацию", "Подписка добавлена", "Эта подписка уже добавлена",
+                        "Нет поддерживаемых серверов", "Не найдено ни одного поддерживаемого сервера",
+                        "Не удалось добавить подписку", "Неверная ссылка добавления подписки", "Ручной ввод")
+                    val states = candidates.mapIndexedNotNull { i, label ->
+                        if (compose.onAllNodes(hasText(label)).fetchSemanticsNodes().isNotEmpty()) i else null
+                    }
+                    val saved = store.read()
+                    val parse = runCatching { xyz.wraithnet.phantom.data.SubscriptionParser.parse(link).servers.size }
+                    android.util.Log.e("PhantomFirstImport", "uiMarkers=$states savedCount=${saved.size} exactSaved=${saved.any { it.source == link }} expectedParsed=${parse.getOrNull()} parseError=${parse.exceptionOrNull()?.javaClass?.simpleName}")
+                    scenario.onActivity { activity ->
+                        android.util.Log.e("PhantomFirstImport", "focused=${activity.hasWindowFocus()} clipMatches=${clipboard.primaryClip?.getItemAt(0)?.text?.toString() == link}")
+                    }
+                    val flags = compose.onAllNodes(androidx.compose.ui.test.SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.Text)).fetchSemanticsNodes().flatMap { it.config[androidx.compose.ui.semantics.SemanticsProperties.Text] }.map { it.text }.filter { text ->
+                        text.length <= 120 && text.all { it.isLetter() || it.isWhitespace() || it in ".,:!?()—-" } && text.any { it in 'А'..'я' }
+                    }.takeLast(25)
+                    android.util.Log.e("PhantomFirstImport", "syntheticErrorLabels=$flags")
+                    throw failure
+                }
                 assertEquals(1, store.read().size)
                 assertEquals("First", store.read().single().servers.single().name)
 
