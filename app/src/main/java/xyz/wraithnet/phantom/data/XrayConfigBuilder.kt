@@ -337,8 +337,9 @@ object XrayConfigBuilder {
                 preceding.add(rule)
                 continue
             }
-            if (owners != listOf(inbound) || rule.optString("type") != "field" ||
-                rule.optString("network") !in setOf("tcp", "tcp,udp", "udp,tcp") ||
+            val networkCoversTcp = rule.isNull("network") ||
+                rule.optString("network") in setOf("tcp", "tcp,udp", "udp,tcp")
+            if (owners != listOf(inbound) || rule.optString("type") != "field" || !networkCoversTcp ||
                 rule.keys().asSequence().any {
                     it !in setOf("type", "inboundTag", "network", "balancerTag", "ruleTag", "webhook")
                 }) return null

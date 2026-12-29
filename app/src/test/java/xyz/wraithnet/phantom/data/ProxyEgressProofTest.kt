@@ -192,6 +192,15 @@ class ProxyEgressProofTest {
         }
     }
 
+    @Test fun dedicatedFallbackWithoutNetworkMatchesItsInbound() {
+        val base = countryFallback()
+        base.getJSONObject("routing").getJSONArray("rules").getJSONObject(3).remove("network")
+        val result = JSONObject(XrayConfigBuilder.withProxyEgressCheck(base.toString(), 38002, "proof-key"))
+        val routing = result.getJSONObject("routing")
+        // All three provider loopbacks get their isolated proof balancers.
+        assertEquals(7, routing.getJSONArray("balancers").length())
+    }
+
     @Test fun cyclicAndDirectCountryFallbacksCannotProveEgress() {
         for (fallback in listOf("loop-se", "direct", "missing")) {
             val base = countryFallback()
