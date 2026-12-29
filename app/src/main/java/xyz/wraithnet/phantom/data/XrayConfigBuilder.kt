@@ -224,14 +224,16 @@ object XrayConfigBuilder {
     }
 
     private data class EgressLoopback(
-        val precedingRules: List<JSONObject>,
-        val exitRule: JSONObject,
+        val outbound: JSONObject,
+        val rules: List<JSONObject>,
+        val requiredBalancers: Set<String>,
     )
 
     private data class EgressBalancer(
         val source: JSONObject,
         val loopback: EgressLoopback,
         val index: Int,
+        val remaining: MutableSet<String> = loopback.requiredBalancers.toMutableSet(),
     )
 
     /**
@@ -264,6 +266,8 @@ object XrayConfigBuilder {
         val accepted = mutableMapOf<String, String>()
         val pending = mutableMapOf<String, MutableList<EgressBalancer>>()
         val ready = ArrayDeque<String>()
+        // Fallbacks that route only to terminal outbounds have no balancer dependencies.
+        ready.addLast("")
         for ((index, balancer) in originalBalancers.withIndex()) {
             val tag = balancer.optString("tag")
             if (tag.isBlank() || counts[tag] != 1) continue
@@ -277,31 +281,36 @@ object XrayConfigBuilder {
                 ready.addLast(tag)
             } else {
                 val loopback = loopbacks[declaredFallback] ?: continue
-                val next = loopback.exitRule.optString("balancerTag")
-                pending.getOrPut(next) { mutableListOf() }.add(EgressBalancer(balancer, loopback, index))
+                val fallback = EgressBalancer(balancer, loopback, index)
+                for (dependency in loopback.requiredBalancers.ifEmpty { setOf("") }) {
+                    pending.getOrPut(dependency) { mutableListOf() }.add(fallback)
+                }
             }
         }
 
-        val precedingOwners = mutableMapOf<JSONObject, MutableList<String>>()
-        val exitRules = mutableListOf<JSONObject>()
+        val scopedOwners = mutableMapOf<JSONObject, MutableList<String>>()
+        val scopedCatchAll = mutableListOf<JSONObject>()
         // Grow from verified terminal routes; a cycle or unknown target never
         // enters the queue. The original balancing strategy and candidates stay intact.
         while (ready.isNotEmpty()) {
             val next = ready.removeFirst()
-            for ((source, loopback, index) in pending.remove(next).orEmpty()) {
+            for (fallback in pending.remove(next).orEmpty()) {
+                fallback.remaining.remove(next)
+                if (fallback.remaining.isNotEmpty()) continue
+                val (source, loopback, index) = fallback
                 val inboundTag = "$scope-in-$index"
                 val outboundTag = "$scope-loop-$index"
                 val balancerTag = "$scope-balancer-$index"
-                outbounds.put(JSONObject().put("tag", outboundTag).put("protocol", "loopback")
-                    .put("settings", JSONObject().put("inboundTag", inboundTag)))
+                val outbound = JSONObject(loopback.outbound.toString()).put("tag", outboundTag)
+                outbound.getJSONObject("settings").put("inboundTag", inboundTag)
+                outbounds.put(outbound)
                 balancers.put(JSONObject(source.toString()).put("tag", balancerTag)
                     .put("fallbackTag", outboundTag))
                 internalTags.add(outboundTag)
-                for (rule in loopback.precedingRules) {
-                    precedingOwners.getOrPut(rule) { mutableListOf() }.add(inboundTag)
+                for (rule in loopback.rules) {
+                    scopedOwners.getOrPut(rule) { mutableListOf() }.add(inboundTag)
                 }
-                exitRules.add(egressRule(loopback.exitRule, listOf(inboundTag), proven, accepted, blockTag))
-                exitRules.add(egressCatchAll(inboundTag, blockTag))
+                scopedCatchAll.add(egressCatchAll(inboundTag, if (defaultTag in proven) defaultTag else blockTag))
                 val originalTag = source.getString("tag")
                 accepted[originalTag] = balancerTag
                 ready.addLast(originalTag)
@@ -309,14 +318,14 @@ object XrayConfigBuilder {
         }
         // Share global predicates across fallback inbounds without changing their order.
         for (rule in providerRules) {
-            val owners = precedingOwners[rule] ?: continue
-            rules.put(egressRule(rule, owners, proven, emptyMap(), blockTag))
+            val owners = scopedOwners[rule] ?: continue
+            rules.put(egressRule(rule, owners, proven, accepted, blockTag))
         }
-        exitRules.forEach { rules.put(it) }
+        scopedCatchAll.forEach { rules.put(it) }
         return accepted
     }
 
-    /** Recognize a dedicated, unconditional TCP fallback used by the provider. */
+    /** Collect paths still reachable after the native loopback assigns its inbound tag. */
     private fun egressLoopback(
         source: JSONObject,
         rules: List<JSONObject>,
@@ -325,27 +334,28 @@ object XrayConfigBuilder {
         if (source.optString("protocol") != "loopback" ||
             source.keys().asSequence().any { it !in setOf("tag", "protocol", "settings") }) return null
         val settings = source.optJSONObject("settings") ?: return null
-        if (settings.length() != 1) return null
+        if (settings.keys().asSequence().any { it !in setOf("inboundTag", "sniffing") }) return null
         val inbound = settings.opt("inboundTag") as? String ?: return null
         if (inbound.isBlank() || inbound == tunTag) return null
 
-        val preceding = mutableListOf<JSONObject>()
+        val applicable = mutableListOf<JSONObject>()
+        val requiredBalancers = mutableSetOf<String>()
         for (rule in rules) {
             val owners = rule.xrayStringList("inboundTag")
             if (owners.isNotEmpty() && inbound !in owners) continue
-            if (!rule.has("balancerTag")) {
-                preceding.add(rule)
-                continue
+            val networks = rule.xrayStringList("network")
+            if (networks.isNotEmpty() && networks.none { it.equals("tcp", ignoreCase = true) }) continue
+
+            applicable.add(rule)
+            if (rule.optString("outboundTag").isEmpty()) {
+                rule.optString("balancerTag").takeIf(String::isNotBlank)?.let(requiredBalancers::add)
             }
-            val networkCoversTcp = rule.isNull("network") ||
-                rule.optString("network") in setOf("tcp", "tcp,udp", "udp,tcp")
-            if (owners != listOf(inbound) || rule.optString("type") != "field" || !networkCoversTcp ||
-                rule.keys().asSequence().any {
-                    it !in setOf("type", "inboundTag", "network", "balancerTag", "ruleTag", "webhook")
-                }) return null
-            return EgressLoopback(preceding, rule)
+            // Rules after an unconditional match cannot affect this TCP route.
+            if (rule.optString("type") == "field" && rule.keys().asSequence().all {
+                    it in setOf("type", "inboundTag", "network", "outboundTag", "balancerTag", "ruleTag", "webhook")
+                }) break
         }
-        return null
+        return EgressLoopback(source, applicable, requiredBalancers)
     }
 
     private fun egressRule(

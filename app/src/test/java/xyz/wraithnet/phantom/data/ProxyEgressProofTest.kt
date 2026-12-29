@@ -201,6 +201,38 @@ class ProxyEgressProofTest {
         assertEquals(7, routing.getJSONArray("balancers").length())
     }
 
+    @Test fun fallbackCanRouteByPolicyToAProxyOrAnotherBalancer() {
+        val base = countryFallback()
+        val routing = base.getJSONObject("routing")
+        val providerRules = routing.getJSONArray("rules")
+        val addedPolicy = JSONObject("""
+            {"type":"field","inboundTag":["reserve-a","auxiliary"],"network":["TCP"],
+             "domain":["domain:example.net"],"balancerTag":"balancer-fi"}
+        """.trimIndent())
+        providerRules.getJSONObject(1).put("inboundTag", JSONArray().put("reserve-a").put("auxiliary"))
+        providerRules.getJSONObject(1).put("network", JSONArray().put("tcp").put("udp"))
+        providerRules.getJSONObject(3).remove("balancerTag")
+        providerRules.getJSONObject(3).put("outboundTag", "nl")
+        val outbounds = base.getJSONArray("outbounds")
+        val loop = (0 until outbounds.length()).map(outbounds::getJSONObject).single { it.getString("tag") == "loop-se" }
+        loop.getJSONObject("settings").put("inboundTag", "reserve-a")
+        routing.put("rules", JSONArray().put(addedPolicy).apply {
+            for (i in 0 until providerRules.length()) put(providerRules.getJSONObject(i))
+        })
+
+        val result = JSONObject(XrayConfigBuilder.withProxyEgressCheck(base.toString(), 38002, "proof-key"))
+        val verified = result.getJSONObject("routing")
+        assertEquals(7, verified.getJSONArray("balancers").length())
+        val isolatedPolicy = verified.getJSONArray("rules").getJSONObject(0)
+        assertEquals("domain:example.net", isolatedPolicy.getJSONArray("domain").getString(0))
+        assertTrue(isolatedPolicy.getString("balancerTag").contains("phantom-egress-proof-key"))
+        val proofRules = verified.getJSONArray("rules")
+        assertTrue((0 until proofRules.length()).map(proofRules::getJSONObject).any {
+            it.optString("outboundTag") == "nl" &&
+                it.getJSONArray("inboundTag").getString(0).contains("phantom-egress-proof-key")
+        })
+    }
+
     @Test fun cyclicAndDirectCountryFallbacksCannotProveEgress() {
         for (fallback in listOf("loop-se", "direct", "missing")) {
             val base = countryFallback()
