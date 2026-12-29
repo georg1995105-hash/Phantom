@@ -6,6 +6,32 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ProxyEgressProofTest {
+    @Test fun standardShareKeysAndBase64SubscriptionsUseTheSameProtectedProof() {
+        val accounts = listOf(
+            "vless://00000000-0000-0000-0000-000000000001@edge.example:443?security=tls&type=xhttp",
+            "trojan://fixture-password@edge.example:443?sni=edge.example",
+            "ss://aes-256-gcm:fixture-password@edge.example:8388",
+            "vmess://" + java.util.Base64.getEncoder().encodeToString(
+                """{"add":"edge.example","port":443,"id":"00000000-0000-0000-0000-000000000001",
+                    "net":"ws","tls":"tls","sni":"edge.example"}""".toByteArray(),
+            ),
+        )
+        val plain = accounts.joinToString("\n")
+        val encoded = java.util.Base64.getEncoder().encodeToString(plain.toByteArray())
+        for (subscription in listOf(plain, encoded)) {
+            val parsed = SubscriptionParser.parse(subscription)
+            assertEquals(setOf("vless", "trojan", "ss", "vmess"), parsed.servers.map { it.scheme }.toSet())
+            for (profile in parsed.servers) {
+                val config = XrayConfigBuilder.build(profile)
+                val strict = JSONObject(XrayConfigBuilder.withProxyEgressCheck(config, 38002, "proof-key"))
+                val rule = strict.getJSONObject("routing").getJSONArray("rules").getJSONObject(0)
+                assertEquals("proxy", rule.getString("outboundTag"))
+                assertEquals("phantom-egress-proof-key", rule.getJSONArray("inboundTag").getString(0))
+            }
+        }
+        assertEquals("vless", SubscriptionParser.parse(accounts.first()).servers.single().scheme)
+    }
+
     @Test fun directExceptionCannotProduceConnectedButStillAppliesToUserTraffic() {
         val source = JSONObject(XrayConfigBuilder.buildSocksBridge(38001, "session-key"))
         val originalRules = JSONArray().put(JSONObject().put("type", "field")
