@@ -47,16 +47,20 @@ class MultipleSubscriptionsUiTest {
         val now = System.currentTimeMillis()
         val server = MockWebServer()
         val releaseResponses = CountDownLatch(1)
-        // This owner already contains a full JSON profile. A successful
-        // refresh must keep JSON rather than exercise a destructive downgrade.
-        val refreshedJson = """{"remarks":"Финляндия","outbounds":[{
+        val releaseSecondResponse = CountDownLatch(1)
+        // A mixed owner already contains the full JSON profile «Автовыбор».
+        // A successful refresh must preserve its label/identity, although the
+        // provider can update the actual endpoint and other configuration.
+        val refreshedJson = """{"remarks":"Автовыбор","outbounds":[{
             "protocol":"vless","settings":{"vnext":[{"address":"c.example","port":443,
             "users":[{"id":"00000000-0000-0000-0000-000000000003"}]}]}}]}"""
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                if (!releaseResponses.await(12, TimeUnit.SECONDS)) {
-                    return MockResponse().setResponseCode(500)
-                }
+                // Both requests must be in flight, but the next UI assertion must
+                // observe the real response for its owner. Never synthesize an
+                // unrelated HTTP 500 because a CI frame happened to be slow.
+                val gate = if (request.path == "/second") releaseSecondResponse else releaseResponses
+                gate.await() // always released in the test's finally block
                 return when (request.path) {
                     "/first" -> MockResponse().setBody("[$refreshedJson]")
                     "/second" -> MockResponse().setResponseCode(503)
@@ -201,8 +205,27 @@ class MultipleSubscriptionsUiTest {
                 compose.awaitVisible(refreshSecond and isEnabled()).performTouchInput { click() }
                 assertEquals("/second", server.takeRequest(8, TimeUnit.SECONDS)?.path)
                 releaseResponses.countDown()
-                compose.awaitVisible(hasText("Ошибка обновления · серверы сохранены"))
+                compose.onNode(hasScrollAction()).performScrollToNode(refreshFirst)
                 compose.awaitVisible(refreshFirst and isEnabled())
+                val afterFirst = store.read()
+                assertEquals(listOf(first.id, second.id), afterFirst.map { it.id })
+                val updatedFirst = afterFirst.single { it.id == first.id }
+                assertEquals("The first owner must store exactly its own successful profile",
+                    1, updatedFirst.servers.size)
+                assertEquals(JSONObject(refreshedJson).toString(), updatedFirst.servers.single().raw)
+                assertEquals("xray", updatedFirst.servers.single().scheme)
+                assertEquals("Автовыбор", updatedFirst.servers.single().name)
+                assertEquals(second.copy(selectedServerId = "same-server-id"),
+                    afterFirst.single { it.id == second.id })
+                releaseSecondResponse.countDown()
+                compose.awaitVisible(hasText("Сервер подписки ответил HTTP 503"))
+                compose.onNode(hasScrollAction()).performScrollToNode(refreshSecond)
+                compose.awaitVisible(refreshSecond and isEnabled())
+                val retainedError = hasText("Ошибка обновления · серверы сохранены")
+                // Filtering only the currently composed viewport can miss this
+                // row below the owner header. Use the real scrollable list.
+                compose.onNode(hasScrollAction()).performScrollToNode(retainedError)
+                compose.awaitVisible(retainedError)
                 val subscriptions = store.read()
                 assertEquals(2, subscriptions.size)
                 assertEquals(JSONObject(refreshedJson).toString(), subscriptions.first().servers.single().raw)
@@ -250,6 +273,7 @@ class MultipleSubscriptionsUiTest {
             }
         } finally {
             releaseResponses.countDown()
+            releaseSecondResponse.countDown()
             server.close()
             store.write(saved)
             prefs.edit().putString("selected_subscription_id", oldSub)

@@ -447,6 +447,46 @@ class DualCoreNativeSmokeTest {
                 assertTrue(prefs.edit().putString("app_route_mode", oldMode)
                     .putStringSet("app_route_packages", oldPackages).commit())
             }
+
+            // A dead Xray owns full recovery. Its dependent worker must be
+            // retired before the timer, even if Android delays Binder death.
+            val xrayPid = context.getSystemService(android.app.ActivityManager::class.java)
+                .runningAppProcesses.orEmpty().single { it.processName == "${context.packageName}:xray" }.pid
+            assertTrue(xrayPid > 0 && xrayPid != Process.myPid())
+            Process.killProcess(xrayPid)
+            val until = android.os.SystemClock.elapsedRealtime() + 10_000L
+            while (android.os.SystemClock.elapsedRealtime() < until &&
+                (workerAliveForTest(recoveredPid) || !VpnRuntimeBridge.snapshot(context).blocking))
+                Thread.sleep(100)
+            assertTrue("Xray crash left its dependent worker running", !workerAliveForTest(recoveredPid))
+            assertTrue("Crash must retain a protective TUN", VpnRuntimeBridge.snapshot(context).blocking)
+
+            // Simulate one settings IPC failure after successful profile lookup.
+            // RELOAD supersedes the crash timer; its own retry must be armed.
+            val keepActive = prefs.all["keep_active"] as? Boolean
+            try {
+                assertTrue(prefs.edit().putString("keep_active", "wrong-type-for-test").commit())
+                context.startService(Intent(context, PhantomVpnService::class.java)
+                    .setAction(PhantomVpnService.ACTION_RELOAD))
+                val deadlineRead = android.os.SystemClock.elapsedRealtime() + 8_000L
+                var state = VpnRuntimeBridge.snapshot(context)
+                while (!state.error.contains("настройки VPN недоступны") &&
+                    android.os.SystemClock.elapsedRealtime() < deadlineRead) {
+                    Thread.sleep(100)
+                    state = VpnRuntimeBridge.snapshot(context)
+                }
+                assertTrue("Transient settings failure lost protection",
+                    state.blocking && state.error.contains("настройки VPN недоступны"))
+            } finally {
+                val restore = prefs.edit()
+                if (keepActive == null) restore.remove("keep_active")
+                else restore.putBoolean("keep_active", keepActive)
+                assertTrue(restore.commit())
+            }
+            val restarted = awaitVerified(35_000)
+            assertEquals(initial.profileDigest, restarted.profileDigest)
+            assertTrue(!restarted.blocking && restarted.connectedSince > initial.connectedSince)
+            assertTrue(workerPid() > 0 && workerPid() != recoveredPid)
         } finally {
             context.startService(Intent(context, PhantomVpnService::class.java)
                 .setAction(PhantomVpnService.ACTION_STOP))

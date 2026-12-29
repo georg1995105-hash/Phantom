@@ -143,14 +143,19 @@ object PhantomUpdates {
         if (!valid) throw InvalidUpdateArtifact(message())
     }
 
-    internal fun automaticInstallSafe(status: String, available: Boolean): Boolean =
-        available && status == PhantomVpnService.STATUS_DISCONNECTED
+    internal fun automaticInstallSafe(status: String, available: Boolean, blocking: Boolean = false,
+        lastShown: Long = 0L, now: Long = System.currentTimeMillis()): Boolean =
+        available && !blocking && status == PhantomVpnService.STATUS_DISCONNECTED &&
+            UpdatePromptPolicy.shouldShow(now, lastShown)
 
     internal fun automaticInstallAllowed(context: Context): Boolean {
-        if (!context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
-                .getBoolean("auto_apk_updates", true)) return false
+        val prefs = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
         val snapshot = VpnRuntimeBridge.snapshot(context)
-        return automaticInstallSafe(snapshot.status, snapshot.available)
+        // The UI can show an offer during download or while Android stages the APK.
+        // Re-read the same prompt limit at every check, including the final commit gate.
+        return prefs.getBoolean("auto_apk_updates", true) &&
+            automaticInstallSafe(snapshot.status, snapshot.available, snapshot.blocking,
+                prefs.getLong(UpdatePromptPolicy.LAST_SHOWN, 0L))
     }
 
     private class AutomaticInstallDeferred : Exception()
@@ -878,27 +883,77 @@ object PhantomUpdates {
     private fun installPrefs(context: Context) =
         context.getSharedPreferences("phantom_ota_install", Context.MODE_PRIVATE)
 
-    fun clearPendingInstall(context: Context) {
-        installPrefs(context).edit().remove("permission_request").apply()
+    internal val installerRecordLock = Any()
+
+    private fun installerRecord(context: Context): JSONObject? = runCatching {
+        installPrefs(context).getString("installer_record", null)?.let(::JSONObject)
+    }.getOrNull()
+
+    internal fun recordedInstallerSession(context: Context): Int? =
+        installerRecord(context)?.optInt("sessionId", -1)?.takeIf { it >= 0 }
+
+    private fun recordMatchesRelease(record: JSONObject?, release: PhantomRelease): Boolean =
+        record != null && record.optString("version") == release.version &&
+            record.optString("sha256").equals(release.sha256, ignoreCase = true)
+
+    internal fun matchesInstallerSession(record: JSONObject?, sessionId: Int, release: PhantomRelease): Boolean =
+        sessionId >= 0 && record?.optInt("sessionId", -1) == sessionId && recordMatchesRelease(record, release)
+
+    internal fun acceptsInstallerResult(recordSessionId: Int?, platformSessionId: Int?, requestedSessionId: Int?): Boolean {
+        if (recordSessionId == null) return requestedSessionId == null
+        if (requestedSessionId != null && requestedSessionId != recordSessionId) return false
+        return (platformSessionId ?: requestedSessionId) == recordSessionId
+    }
+
+    internal fun pendingInstallMatches(current: String?, expected: String?): Boolean =
+        expected == null || current == expected
+
+    private fun pendingInstallMatches(context: Context, expected: String?): Boolean =
+        pendingInstallMatches(installPrefs(context).getString("permission_request", null), expected)
+
+    fun clearPendingInstall(context: Context) = clearPendingInstall(context, expected = null)
+
+    private fun clearPendingInstall(context: Context, expected: String?) {
+        synchronized(installerRecordLock) {
+            if (pendingInstallMatches(context, expected)) {
+                installPrefs(context).edit().remove("permission_request").apply()
+            }
+        }
+    }
+
+    private fun handOffInstall(context: Context, release: PhantomRelease, expected: String?,
+        open: () -> Boolean): Boolean = synchronized(installerRecordLock) {
+        val current = installPrefs(context).getString("permission_request", null)
+        if (!pendingInstallMatches(current, expected) || !open()) return@synchronized false
+        if (current != null && (expected != null ||
+            runCatching { recordMatchesRelease(JSONObject(current), release) }.getOrDefault(false))) {
+            clearPendingInstall(context, current)
+        }
+        true
     }
 
     private fun savePendingInstall(context: Context, release: PhantomRelease) {
         val record = JSONObject().put("version", release.version)
             .put("sha256", release.sha256).put("size", release.sizeBytes)
             .put("beta", release.isBeta).put("personal", release.isPersonal)
-            .put("personalCode", release.personalCode).toString()
-        check(installPrefs(context).edit().putString("permission_request", record).commit()) {
-            "Не удалось сохранить состояние установки"
+            .put("personalCode", release.personalCode)
+            .put("requestId", java.util.UUID.randomUUID().toString()).toString()
+        synchronized(installerRecordLock) {
+            check(installPrefs(context).edit().putString("permission_request", record).commit()) {
+                "Не удалось сохранить состояние установки"
+            }
         }
     }
 
-    private fun recordInstallerStart(context: Context, release: PhantomRelease) {
+    private fun recordInstallerStart(context: Context, release: PhantomRelease, sessionId: Int? = null) {
         xyz.wraithnet.phantom.service.UpdateRecovery.stage(context, release.version)
         val record = JSONObject().put("version", release.version).put("sha256", release.sha256)
-            .put("size", release.sizeBytes).toString()
-        check(installPrefs(context).edit().putString("installer_record", record)
-            .putLong("installer_started", System.currentTimeMillis()).commit()) {
-            "Не удалось сохранить состояние установки"
+            .put("size", release.sizeBytes).apply { sessionId?.let { put("sessionId", it) } }.toString()
+        synchronized(installerRecordLock) {
+            check(installPrefs(context).edit().putString("installer_record", record)
+                .putLong("installer_started", System.currentTimeMillis()).commit()) {
+                "Не удалось сохранить состояние установки"
+            }
         }
     }
 
@@ -916,20 +971,21 @@ object PhantomUpdates {
                 isPersonal = personal, personalCode = if (personal) record.getLong("personalCode") else null)
                 .also { cacheName(it) }
         } catch (_: Exception) {
-            clearPendingInstall(context)
+            clearPendingInstall(context, expected = raw)
             return@withContext false
         }
         val installed = context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
         if (!isNewer(release.version, installed) || !channelAllows(release)) {
-            clearPendingInstall(context)
+            clearPendingInstall(context, expected = raw)
             return@withContext false
         }
         val file = cachedApk(context, release)
         if (!file.isFile) {
-            clearPendingInstall(context)
+            clearPendingInstall(context, expected = raw)
             return@withContext false
         }
-        openInstaller(context, file, release)
+        openInstaller(context, file, release,
+            allowPermissionPrompt = true, requireIdleVpn = false, pendingRequest = raw)
     }
 
     /** Never treat an orphaned committed Android session as an installation success. */
@@ -944,7 +1000,12 @@ object PhantomUpdates {
      * The OS decides whether confirmation is required; never bypass it.
      */
     suspend fun openInstaller(context: Context, apk: File, release: PhantomRelease,
-        allowPermissionPrompt: Boolean = true, requireIdleVpn: Boolean = false): Boolean = withContext(Dispatchers.IO) {
+        allowPermissionPrompt: Boolean = true, requireIdleVpn: Boolean = false): Boolean =
+        openInstaller(context, apk, release, allowPermissionPrompt, requireIdleVpn, pendingRequest = null)
+
+    private suspend fun openInstaller(context: Context, apk: File, release: PhantomRelease,
+        allowPermissionPrompt: Boolean, requireIdleVpn: Boolean,
+        pendingRequest: String?): Boolean = withContext(Dispatchers.IO) {
         // Pin before waiting for another installer. A concurrent download may
         // prune old cache entries, but must not delete this verified candidate.
         synchronized(cacheOwnershipLock) {
@@ -954,14 +1015,16 @@ object PhantomUpdates {
         try {
             installMutex.lock()
             locked = true
+            if (!pendingInstallMatches(context, pendingRequest)) return@withContext false
             require(channelAllows(release)) { "Канал обновлений изменён" }
             verifyReleaseFile(context, apk, release)
             if (requireIdleVpn && !automaticInstallAllowed(context)) return@withContext false
             if (!context.packageManager.canRequestPackageInstalls()) {
                 if (allowPermissionPrompt) {
-                    savePendingInstall(context, release)
+                    if (pendingRequest == null) savePendingInstall(context, release)
                     withContext(Dispatchers.Main) {
-                        if (PhantomUpdateInstallReceiver.isForeground) context.startActivity(
+                        if (PhantomUpdateInstallReceiver.isForeground &&
+                            pendingInstallMatches(context, pendingRequest)) context.startActivity(
                             Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                                 Uri.parse("package:" + context.packageName))
                                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -976,65 +1039,50 @@ object PhantomUpdates {
                 var sessionId = -1
                 try {
                     // Do not stage a second copy while Android is processing one.
-                    val existing = installer.mySessions.firstOrNull {
+                    val committed = installer.mySessions.filter {
                         it.appPackageName == context.packageName && it.isCommitted
                     }
+                    val record = installerRecord(context)
+                    val matching = committed.firstOrNull { matchesInstallerSession(record, it.sessionId, release) }
+                    val existing = matching ?: committed.firstOrNull { it.isActive } ?: committed.firstOrNull()
                     if (existing != null) {
-                        val foreground = PhantomUpdateInstallReceiver.isForeground
-                        val recovered = if (allowPermissionPrompt && foreground) {
+                        val recovered = if (matching != null && allowPermissionPrompt &&
+                            PhantomUpdateInstallReceiver.isForeground) {
                             withContext(Dispatchers.Main) {
-                                PhantomUpdateInstallReceiver.openPendingConfirmation(context, force = true) ||
-                                    runCatching {
-                                        val intent = existing.createDetailsIntent()
-                                            ?: return@runCatching false
-                                        context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                                        true
-                                    }.getOrDefault(false)
+                                handOffInstall(context, release, pendingRequest) {
+                                    if (!PhantomUpdateInstallReceiver.isForeground) return@handOffInstall false
+                                    PhantomUpdateInstallReceiver.openSessionConfirmation(context, matching.sessionId) ||
+                                        runCatching {
+                                            val intent = matching.createDetailsIntent()
+                                                ?: return@runCatching false
+                                            context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                            true
+                                        }.getOrDefault(false)
+                                }
                             }
                         } else false
-                        if (recovered) {
-                            clearPendingInstall(context)
-                            return@withContext true
-                        }
+                        if (recovered) return@withContext true
+                        if (!pendingInstallMatches(context, pendingRequest)) return@withContext false
+                        val foreground = PhantomUpdateInstallReceiver.isForeground
                         if (!allowPermissionPrompt || !foreground) {
                             // No Activity is available in the background. Do not
                             // claim installation has succeeded or stage a rival APK.
-                            if (allowPermissionPrompt) savePendingInstall(context, release)
+                            if (allowPermissionPrompt && pendingRequest == null) savePendingInstall(context, release)
                             return@withContext false
                         }
                         // A committed but inactive session with no recoverable
                         // confirmation (e.g. after process death) blocks all retries.
                         // Abandon it before staging a fresh session from the already
                         // verified APK. Never bypass the Android confirmation.
-                        val canRestage = shouldRestageOrphanedInstallSession(
+                        val canRestage = committed.size == 1 && shouldRestageOrphanedInstallSession(
                             recovered, existing.isActive, foreground, allowPermissionPrompt)
                         val abandoned = canRestage && runCatching {
                             installer.abandonSession(existing.sessionId)
                             true
                         }.getOrDefault(false)
                         if (!abandoned) {
-                            // If Android still owns the committed session (or rejects
-                            // abandon), use the normal Android installer for the
-                            // already verified APK. Never return success without UI.
-                            if (requireIdleVpn) return@withContext false
-                            recordInstallerStart(context, release)
-                            val opened = withContext(Dispatchers.Main) {
-                                runCatching {
-                                    val uri = FileProvider.getUriForFile(context,
-                                        context.packageName + ".updates", apk)
-                                    context.startActivity(Intent(Intent.ACTION_VIEW)
-                                        .setDataAndType(uri, "application/vnd.android.package-archive")
-                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
-                                            Intent.FLAG_GRANT_READ_URI_PERMISSION))
-                                    true
-                                }.getOrDefault(false)
-                            }
-                            if (opened) {
-                                clearPendingInstall(context)
-                                return@withContext true
-                            }
                             PhantomUpdateInstallReceiver.installError.value =
-                                "Android не открыл установку. Повторите попытку."
+                                "Android уже обрабатывает установку. Завершите её и повторите обновление."
                             return@withContext false
                         }
                         VpnEventLog.record(context, "update",
@@ -1063,14 +1111,21 @@ object PhantomUpdates {
                         job.ensureActive()
                         require(channelAllows(release)) { "Канал обновлений изменён" }
                         if (requireIdleVpn && !automaticInstallAllowed(context)) throw AutomaticInstallDeferred()
-                        recordInstallerStart(context, release)
-                        val callback = Intent(context, PhantomUpdateInstallReceiver::class.java)
-                            .setAction(PhantomUpdateInstallReceiver.ACTION_RESULT)
-                        val pending = PendingIntent.getBroadcast(context, sessionId, callback,
-                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
-                        session.commit(pending.intentSender)
+                        val submitted = handOffInstall(context, release, pendingRequest) {
+                            recordInstallerStart(context, release, sessionId)
+                            val callback = Intent(context, PhantomUpdateInstallReceiver::class.java)
+                                .setAction(PhantomUpdateInstallReceiver.ACTION_RESULT)
+                                .putExtra(PhantomUpdateInstallReceiver.EXTRA_REQUESTED_SESSION_ID, sessionId)
+                            val pending = PendingIntent.getBroadcast(context, sessionId, callback,
+                                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
+                            session.commit(pending.intentSender)
+                            true
+                        }
+                        if (!submitted) {
+                            runCatching { installer.abandonSession(sessionId) }
+                            return@withContext false
+                        }
                     }
-                    clearPendingInstall(context)
                     return@withContext true
                 } catch (_: AutomaticInstallDeferred) {
                     if (sessionId >= 0) runCatching { installer.abandonSession(sessionId) }
@@ -1082,24 +1137,31 @@ object PhantomUpdates {
                     if (sessionId >= 0) runCatching { installer.abandonSession(sessionId) }
                     if (isStorageFailure(error)) throw storageError(context, error,
                         storageRequired(context, release, 0L, false, apk))
+                    val noCommittedSession = runCatching {
+                        installer.mySessions.none { it.appPackageName == context.packageName && it.isCommitted }
+                    }.getOrDefault(false)
+                    if (!noCommittedSession) return@withContext false
                 }
             }
             if (requireIdleVpn) return@withContext false
             currentCoroutineContext().ensureActive()
             require(channelAllows(release)) { "Канал обновлений изменён" }
+            if (!pendingInstallMatches(context, pendingRequest)) return@withContext false
             if (!PhantomUpdateInstallReceiver.isForeground) {
-                if (allowPermissionPrompt) savePendingInstall(context, release)
+                if (allowPermissionPrompt && pendingRequest == null) savePendingInstall(context, release)
                 return@withContext false
             }
             val uri = FileProvider.getUriForFile(context, context.packageName + ".updates", apk)
-            recordInstallerStart(context, release)
             withContext(Dispatchers.Main) {
-                context.startActivity(Intent(Intent.ACTION_VIEW)
-                    .setDataAndType(uri, "application/vnd.android.package-archive")
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                handOffInstall(context, release, pendingRequest) {
+                    if (!PhantomUpdateInstallReceiver.isForeground) return@handOffInstall false
+                    recordInstallerStart(context, release)
+                    context.startActivity(Intent(Intent.ACTION_VIEW)
+                        .setDataAndType(uri, "application/vnd.android.package-archive")
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                    true
+                }
             }
-            clearPendingInstall(context)
-            true
         } finally {
             if (locked) installMutex.unlock()
             synchronized(cacheOwnershipLock) {

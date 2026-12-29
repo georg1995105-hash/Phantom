@@ -23,14 +23,17 @@ import java.util.concurrent.TimeUnit
  */
 class PhantomAutoUpdateWorker(context: Context, params: WorkerParameters) :
     CoroutineWorker(context, params) {
+    private fun retryOrFinish(): Result =
+        if (UpdatePromptPolicy.canRetry(runAttemptCount)) Result.retry() else Result.success()
+
     override suspend fun doWork(): Result {
         val ctx = applicationContext
         val prefs = ctx.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
         if (!prefs.getBoolean("auto_apk_updates", true)) return Result.success()
         if (PersonalOta.standalone && !PersonalOta.enrolled(ctx)) return Result.success()
         val manager = ctx.getSystemService(ConnectivityManager::class.java)
-        val network = manager.activeNetwork ?: return Result.retry()
-        val caps = manager.getNetworkCapabilities(network) ?: return Result.retry()
+        val network = manager.activeNetwork ?: return retryOrFinish()
+        val caps = manager.getNetworkCapabilities(network) ?: return retryOrFinish()
         if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
             !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return Result.success()
         // Installing an APK kills its running process; wait for VPN to be idle.
@@ -56,15 +59,14 @@ class PhantomAutoUpdateWorker(context: Context, params: WorkerParameters) :
             if (PhantomUpdates.openInstaller(ctx, apk, next, allowPermissionPrompt = false, requireIdleVpn = true)) {
                 prefs.edit().putLong(UpdatePromptPolicy.LAST_SHOWN, System.currentTimeMillis()).apply()
                 Result.success()
-            } else Result.retry()
+            } else retryOrFinish()
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (error: Exception) {
             // Disk capacity, invalid signatures and incompatible archives do
             // not improve by repeatedly downloading. Retry only transient IO,
             // with a bounded budget; the normal periodic check remains intact.
-            if (PhantomUpdates.transientUpdateFailure(error) && runAttemptCount < 3)
-                Result.retry() else Result.success()
+            if (PhantomUpdates.transientUpdateFailure(error)) retryOrFinish() else Result.success()
         }
     }
 

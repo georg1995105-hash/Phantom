@@ -84,7 +84,7 @@ class PhantomQuickTileService : TileService() {
             return
         }
         runCatching {
-            ContextCompat.startForegroundService(this,
+            startVpnCommand(this,
                 Intent(this, PhantomVpnService::class.java).setAction(PhantomVpnService.ACTION_TILE_TOGGLE))
         }.onFailure { launchApplication(ACTION_TOGGLE_FROM_TILE) }
     }

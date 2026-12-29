@@ -32,10 +32,31 @@ object ShareLinkCodec {
         return bytes.toString(Charsets.UTF_8)
     }
 
+    private val vmessTransports = setOf(
+        "raw", "tcp", "xhttp", "splithttp", "kcp", "mkcp", "grpc", "ws", "websocket",
+        "httpupgrade", "hysteria", "masque", "xdrive",
+    )
+    // Xray also accepts compact UUIDs and an optional dash before each group.
+    private val vmessUuidPrefix = Regex("^-?[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}",
+        RegexOption.IGNORE_CASE)
+
     fun vmess(raw: String): JSONObject {
         val decoded = base64Text(raw.substringAfter("://").substringBefore('#'))
         JsonInputBudget.validate(decoded)
-        return JSONObject(decoded)
+        val json = JSONObject(decoded)
+        require((json.opt("add") as? String)?.isNotBlank() == true) { "Не указан хост VMess" }
+        val id = (json.opt("id") as? String).orEmpty()
+        val idBytes = Utf8Size.of(id)
+        require(id.isNotBlank() &&
+            (idBytes <= 30 || (idBytes in 32L..36L && vmessUuidPrefix.matches(id)))) {
+            "Неверный ID VMess"
+        }
+        val transport = (json.opt("net") as? String).orEmpty()
+        require(transport.isBlank() || transport.lowercase() in vmessTransports) { "Неизвестный транспорт VMess" }
+        json.optString("port", "").takeIf { !json.isNull("port") && it.isNotBlank() }?.let { port ->
+            require(port.toIntOrNull()?.let { it in 1..65535 } == true) { "Неверный порт VMess" }
+        }
+        return json
     }
 
     data class Shadowsocks(
@@ -43,6 +64,15 @@ object ShareLinkCodec {
         val password: String,
         val host: String,
         val port: Int,
+    )
+
+    // Include the aliases accepted by the pinned Xray core.
+    private val shadowsocksMethods = setOf(
+        "aes-128-gcm", "aead_aes_128_gcm",
+        "aes-256-gcm", "aead_aes_256_gcm",
+        "chacha20-poly1305", "aead_chacha20_poly1305", "chacha20-ietf-poly1305",
+        "xchacha20-poly1305", "aead_xchacha20_poly1305", "xchacha20-ietf-poly1305",
+        "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
     )
 
     /** Both SIP002 ss://BASE64(method:password)@host:port and legacy all-base64. */
@@ -59,6 +89,7 @@ object ShareLinkCodec {
         val separator = creds.indexOf(':')
         require(separator > 0) { "Не указан метод шифрования Shadowsocks" }
         val method = creds.substring(0, separator)
+        require(method.lowercase() in shadowsocksMethods) { "Неподдерживаемый метод Shadowsocks" }
         val password = creds.substring(separator + 1)
         require(password.isNotBlank()) { "Не указан пароль Shadowsocks" }
 

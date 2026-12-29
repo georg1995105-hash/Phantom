@@ -11,6 +11,7 @@ import xyz.wraithnet.phantom.data.SubscriptionFetcher
 import xyz.wraithnet.phantom.data.SubscriptionParser
 import xyz.wraithnet.phantom.data.SubscriptionMutations
 import xyz.wraithnet.phantom.data.SubscriptionStore
+import xyz.wraithnet.phantom.data.SubscriptionRefreshTiming
 
 /** Network-constrained periodic refresh, even when the UI is not open. */
 class SubscriptionRefreshWorker(context: Context, parameters: WorkerParameters) :
@@ -23,8 +24,7 @@ class SubscriptionRefreshWorker(context: Context, parameters: WorkerParameters) 
         val stored = try { store.read() } catch (_: Exception) { return@withContext Result.retry() }
         for (old in stored) {
             if (!old.source.startsWith("http")) continue
-            val interval = old.updateIntervalSeconds.coerceAtLeast(900L) * 1000
-            if (now - old.updatedAt < interval) continue
+            if (!SubscriptionRefreshTiming.isDue(now, old.updatedAt, old.updateIntervalSeconds)) continue
             try {
                 val downloaded = SubscriptionFetcher.download(applicationContext, old.source, store.deviceId(old.source), old)
                 val parsed = SubscriptionParser.parse(downloaded.body,

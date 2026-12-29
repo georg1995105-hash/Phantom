@@ -38,6 +38,78 @@ class ProxyEgressProofTest {
         assertEquals("direct", result.getJSONObject("routing").getJSONArray("balancers").getJSONObject(0).getString("fallbackTag"))
     }
 
+    @Test fun ambiguousAndDynamicRoutesCannotBeAttested() {
+        val base = JSONObject(XrayConfigBuilder.buildSocksBridge(38001))
+        val rule = JSONObject("""{"type":"field","outboundTag":"proxy","OutboundTag":"direct","port":443}""")
+        base.getJSONObject("routing").put("rules", JSONArray().put(rule))
+        assertThrows(IllegalArgumentException::class.java) {
+            XrayConfigBuilder.withProxyEgressCheck(base.toString(), 38002, "proof-key")
+        }
+        rule.remove("OutboundTag")
+        base.put("api", JSONObject().put("services", JSONArray().put("RoutingService")))
+        assertThrows(IllegalArgumentException::class.java) {
+            XrayConfigBuilder.withProxyEgressCheck(base.toString(), 38002, "proof-key")
+        }
+    }
+
+    @Test fun onlyProvenOutboundsAndDetoursCanReceiveProofTraffic() {
+        val base = JSONObject(XrayConfigBuilder.buildSocksBridge(38001))
+        val outbounds = base.getJSONArray("outbounds")
+        outbounds.put(JSONObject("""{"tag":"reinject","protocol":"loopback"}"""))
+        outbounds.put(JSONObject("""{"tag":"direct-alias","protocol":"direct"}"""))
+        outbounds.put(JSONObject("""{"tag":"unknown","protocol":"dns"}"""))
+        outbounds.put(JSONObject("""{"tag":"chain","protocol":"vless",
+            "streamSettings":{"sockopt":{"dialerProxy":"proxy"}}}"""))
+        outbounds.put(JSONObject("""{"tag":"bad-chain","protocol":"vless",
+            "streamSettings":{"xhttpSettings":{"extra":{"downloadSettings":{"sockopt":{"dialerProxy":"reinject"}}}}}}"""))
+        outbounds.put(JSONObject("""{"tag":"cycle","protocol":"vless",
+            "streamSettings":{"sockopt":{"dialerProxy":"cycle"}}}"""))
+        val selected = listOf("reinject", "direct-alias", "unknown", "bad-chain", "cycle", "missing", "chain")
+        val originalRules = JSONArray()
+        for ((index, tag) in selected.withIndex()) originalRules.put(JSONObject()
+            .put("type", "field").put("port", 8000 + index).put("outboundTag", tag))
+        base.getJSONObject("routing").put("rules", originalRules)
+
+        val result = JSONObject(XrayConfigBuilder.withProxyEgressCheck(base.toString(), 38002, "proof-key"))
+        val rules = result.getJSONObject("routing").getJSONArray("rules")
+        for (index in 0 until selected.lastIndex) {
+            assertTrue(rules.getJSONObject(index).getString("outboundTag").endsWith("egress-block"))
+        }
+        assertEquals("chain", rules.getJSONObject(selected.lastIndex).getString("outboundTag"))
+        for (index in selected.indices) {
+            assertEquals(originalRules.getJSONObject(index).toString(),
+                rules.getJSONObject(index + selected.size + 1).toString())
+        }
+    }
+
+    @Test fun balancersCannotFallBackToUnsafeDefaultOrSelectReinjection() {
+        val base = JSONObject(XrayConfigBuilder.buildSocksBridge(38001))
+        val outbounds = base.getJSONArray("outbounds")
+        outbounds.put(0, JSONObject("""{"protocol":"freedom","tag":"direct-default"}"""))
+        outbounds.put(JSONObject("""{"protocol":"socks","tag":"proxy-tcp"}"""))
+        outbounds.put(JSONObject("""{"protocol":"loopback","tag":"proxy-reinject"}"""))
+        outbounds.put(JSONObject("""{"protocol":"freedom"}"""))
+        val route = base.getJSONObject("routing")
+        route.put("balancers", JSONArray("""[
+            {"tag":"mixed","selector":"proxy-","fallbackTag":"block"},
+            {"tag":"unsafe-fallback","selector":["proxy-tcp"]},
+            {"tag":"safe","selector":["proxy-tcp"],"fallbackTag":"block"}
+        ]"""))
+        route.put("rules", JSONArray("""[
+            {"type":"field","port":8001,"balancerTag":"mixed"},
+            {"type":"field","port":8002,"balancerTag":"unsafe-fallback"},
+            {"type":"field","port":8003,"balancerTag":"safe"}
+        ]"""))
+
+        val result = JSONObject(XrayConfigBuilder.withProxyEgressCheck(base.toString(), 38002, "proof-key"))
+        val rules = result.getJSONObject("routing").getJSONArray("rules")
+        for (index in listOf(0, 1, 3)) {
+            assertTrue(rules.getJSONObject(index).getString("outboundTag").endsWith("egress-block"))
+        }
+        assertEquals("safe", rules.getJSONObject(2).getString("balancerTag"))
+        assertEquals("mixed", rules.getJSONObject(4).getString("balancerTag"))
+    }
+
     @Test fun bridgeCredentialsAreOnTheActualNativeSchema() {
         val root = JSONObject(XrayConfigBuilder.buildEncryptedBridge(38001, "session-secret"))
         val outbound = root.getJSONArray("outbounds").getJSONObject(0)

@@ -190,13 +190,17 @@ class PhantomVpnService : VpnService() {
     private fun scheduleMobileFlowHandover(oldId: String?, newId: String?) {
         if (oldId == null || newId == null || oldId == newId) return
         val engine = controller ?: return
-        val epoch = commandEpoch.get()
+        // A rejected replacement changes the command epoch but retains this
+        // engine. STOP clears requested, and stopLocked cancels the observer.
         val serial = SystemClock.elapsedRealtimeNanos()
         mobileFlowJob?.cancel()
         mobileFlowJob = ioScope.launch {
             val cm = getSystemService(ConnectivityManager::class.java)
             val signals = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
             val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (network.toString() == newId) signals.trySend(Unit)
+                }
                 override fun onLost(network: Network) {
                     if (network.toString() == oldId) signals.trySend(Unit)
                 }
@@ -207,18 +211,20 @@ class PhantomVpnService : VpnService() {
             // Passive callback, not requestNetwork: no radio is brought up or kept alive.
             val registered = runCatching { cm.registerNetworkCallback(request, cb) }.isSuccess
             try {
-                val deadline = SystemClock.elapsedRealtime() + 20_000L
+                val deadline = SystemClock.elapsedRealtime() + PhysicalHandoverPolicy.WATCH_MS
                 while (isActive && SystemClock.elapsedRealtime() < deadline) {
                     val finished = mutex.withLock {
-                        if (!running || !requested || destroyed || revokedByAndroid || engine !== controller ||
-                            commandEpoch.get() != epoch || lastPhysicalRoute?.substringBefore('|') != newId ||
-                            runCatching { physicalRoute()?.substringBefore('|') }.getOrNull() != newId) {
+                        fun current() = isActive && running && requested && !destroyed && !revokedByAndroid &&
+                            engine === controller && SystemClock.elapsedRealtime() < deadline
+                        if (!current()) return@withLock true
+                        val action = PhysicalHandoverPolicy.observeLoss(
+                            newId, lastPhysicalRoute, runCatching { physicalRoute() }.getOrNull()
+                        ) { runCatching { cm.allNetworks.none { it.toString() == oldId } }.getOrDefault(false) }
+                        if (action == PhysicalHandoverPolicy.Loss.NOTIFY && current() &&
+                            runCatching { physicalRoute()?.substringBefore('|') }.getOrNull() == newId) {
+                            engine.physicalXhttpHandover(serial)
                             true
-                        } else {
-                            val gone = runCatching { cm.allNetworks.none { it.toString() == oldId } }.getOrDefault(false)
-                            if (gone) engine.physicalXhttpHandover(serial)
-                            gone
-                        }
+                        } else action == PhysicalHandoverPolicy.Loss.STALE
                     }
                     if (finished) return@launch
                     withTimeoutOrNull(if (registered) 2_000L else 500L) { signals.receive() }
@@ -292,7 +298,7 @@ class PhantomVpnService : VpnService() {
                                 scheduleReconciliation()
                         }
                         PhysicalHandoverPolicy.Decision.NETWORK_LOST -> {
-                            mobileFlowJob?.cancel()
+                            // Keep the bounded observer if this same destination comes back.
                             controller?.let { active -> lastPhysicalRoute?.substringBefore('|')?.let { missingPhysical = active to it } }
                             // Fail closed: retain TUN while the physical route is unavailable.
                             interruptHealthyPeriod(SystemClock.elapsedRealtime())
@@ -337,7 +343,8 @@ class PhantomVpnService : VpnService() {
                             }
                         }
                         PhysicalHandoverPolicy.Decision.BOOTSTRAP -> {
-                            if (route == lastPhysicalRoute) scheduleReconciliation()
+                            if (route == lastPhysicalRoute || xrayCrashAttempts >= SingBoxRecoveryPolicy.MAX_ATTEMPTS)
+                                scheduleReconciliation()
                             else {
                                 reconcileAttempts = 0
                                 val profile = pendingRaw.ifBlank { lastProfile }
@@ -463,6 +470,7 @@ class PhantomVpnService : VpnService() {
                 endpointFallbackJob?.cancel()
                 ioScope.launch { settingsReady.await(); mutex.withLock {
                     if (epoch == commandEpoch.get() && requested) {
+                        discardSupersededWait()
                         reconcileAttempts = 0
                         xrayCrashAttempts = 0
                         restartLocked(pendingRaw.ifBlank { lastProfile }, epoch)
@@ -495,6 +503,7 @@ class PhantomVpnService : VpnService() {
                     mutex.withLock {
                         if (epoch != commandEpoch.get() || destroyed) return@withLock
                         try {
+                            discardSupersededWait()
                             if (fromTile && profile.getOrNull().isNullOrBlank()) {
                                 if (running || blockingInterface != null)
                                     rejectLiveReplacement("Профиль быстрого доступа недоступен")
@@ -632,9 +641,18 @@ class PhantomVpnService : VpnService() {
         } catch (_: Exception) {
             if (!commandCurrent()) return
             if (running) rejectLiveReplacement("Новые настройки VPN не получены")
-            else if (blockingInterface != null)
+            else if (blockingInterface != null) {
+                // A current explicit START has already resolved this profile snapshot.
+                synchronized(commandIntentLock) {
+                    if (commandCurrent() && pendingExplicitStartEpoch != 0L &&
+                        pendingExplicitStartEpoch == command && raw.isNotBlank()) {
+                        pendingRaw = raw
+                    }
+                }
+                if (!commandCurrent()) return
                 setState(STATUS_DEGRADED, "Трафик заблокирован: настройки VPN недоступны")
-            else {
+                scheduleReconciliation(epoch = command ?: commandEpoch.get())
+            } else {
                 requested = false
                 persist(requested = false)
                 setState(STATUS_ERROR, "Не удалось получить настройки VPN")
@@ -676,6 +694,8 @@ class PhantomVpnService : VpnService() {
                 rejectLiveReplacement(reason)
             } else if (blockingInterface != null) {
                 setState(STATUS_DEGRADED, "Трафик заблокирован: " + reason)
+                // A rejected explicit START has not committed a new pendingRaw.
+                if (command != null && pendingExplicitStartEpoch == command) scheduleReconciliation()
             } else {
                 requested = false
                 persist(requested = false)
@@ -781,16 +801,11 @@ class PhantomVpnService : VpnService() {
             vpnInterface = tun
 
             check(commandCurrent()) { "Подключение отменено" }
-            // Provide an authenticated loopback HTTP inbound on every transport,
-            // including TUIC/AnyTLS. Phantom's UID remains outside Android's TUN;
-            // only explicit manual subscription requests use this proxy.
-            val (subscriptionProxyPort, egressPort) = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { first ->
-                ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { second -> first.localPort to second.localPort }
-            }
+            // Verification and manual subscription refresh share the live
+            // authenticated inbound that rejects direct provider routes.
+            val egressPort = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
             val password = UUID.randomUUID().toString()
-            val runningConfig = XrayConfigBuilder.withProxyEgressCheck(
-                XrayConfigBuilder.withConnectivityCheck(config, subscriptionProxyPort, password),
-                egressPort, password)
+            val runningConfig = XrayConfigBuilder.withProxyEgressCheck(config, egressPort, password)
             check(commandCurrent()) { "Подключение отменено" }
             startupXray = active
             try {
@@ -812,7 +827,7 @@ class PhantomVpnService : VpnService() {
             singBoxRaw = if (singBoxPort != null) raw else null
             singBoxPinnedPort = singBoxPort
             singBoxRecoveryAttempts = 0
-            ActiveVpnSubscriptionProxy.publish(subscriptionProxyPort, password, raw)
+            ActiveVpnSubscriptionProxy.publish(egressPort, password, raw)
             lastProfile = raw
             connectedSince = SystemClock.elapsedRealtime()
             persist(lastProfile = raw, running = true, since = connectedSince)
@@ -859,9 +874,24 @@ class PhantomVpnService : VpnService() {
 
 
 
+    /** A timer from an older command cannot run, but can occupy the retry
+     * slot until its delay expires. Never charge a cancelled native attempt. */
+    private fun discardSupersededWait() {
+        val wait = reconcileJob ?: return
+        reconcileJob = null
+        wait.cancel()
+        if (!running) reconcileAttempts = (reconcileAttempts - 1).coerceAtLeast(0)
+    }
+
     /** Called under the lifecycle mutex after a rejected START/RELOAD. */
     private fun rejectLiveReplacement(reason: String) {
         sendStatus(state, reason)
+        if (!running) {
+            if (blockingInterface != null) scheduleReconciliation()
+            return
+        }
+        // The default callback may have arrived while START was pending.
+        scheduleNetworkCheck()
         // Both settings IPC failure and profile rejection advance commandEpoch.
         // Re-arm work for the original session; never restart Xray or Android TUN.
         if (singBoxPinnedPort != null && singBoxSession == null) {
@@ -880,32 +910,24 @@ class PhantomVpnService : VpnService() {
         ioScope.launch {
             mutex.withLock {
                 if (destroyed || revokedByAndroid || xraySession !== owner) return@withLock
-                xraySession = null
-                val old = controller
-                controller = null
-                verificationSession = null
-                verificationJob?.cancel()
-                endpointFallbackJob?.cancel()
-                reconcileJob?.cancel()
-                reconcileJob = null
                 reconcileAttempts = 0
-                ActiveVpnSubscriptionProxy.clear()
                 xrayCrashAttempts = SingBoxRecoveryPolicy.attemptsAfterHealthyPeriod(
                     xrayCrashAttempts, xrayHealthySince, failedAt) + 1
                 xrayHealthySince = 0L
                 interruptHealthyPeriod(failedAt)
-                running = false
-                // Nothing can consume traffic or supply stats until a fresh worker starts.
-                // Keep the blocking TUN, not a permanent CPU lock during an outage.
-                releaseRuntimeResources()
-                connectedSince = 0L
                 vpnInterface?.let { tun ->
                     runCatching { blockingInterface?.close() }
                     blockingInterface = tun
                     vpnInterface = null
                 }
-                runCatching { old?.stop() }
-                setState(STATUS_DEGRADED, "Xray завершился; трафик заблокирован")
+                // Retire both workers under the same lock. A late sing-box
+                // death must not cancel the full Xray recovery or reset its budget.
+                val reason = "Xray завершился; трафик заблокирован"
+                VpnRuntimeBridge.publish(STATUS_DEGRADED, 0L, reason, blocking = blockingInterface != null)
+                if (!stopLocked(report = false, preserveBlocking = true))
+                    xrayCrashAttempts = SingBoxRecoveryPolicy.MAX_ATTEMPTS
+                if (destroyed || revokedByAndroid || !requested) return@withLock
+                setState(STATUS_DEGRADED, reason)
                 updateNotification("VPN · восстановление")
                 scheduleReconciliation()
             }
@@ -1084,10 +1106,9 @@ class PhantomVpnService : VpnService() {
     }
 
     /** Retry only an unconfirmed/stopped session; never reload a live core because a website failed. */
-    private fun scheduleReconciliation(afterHandover: Boolean = false) {
-        if (destroyed || revokedByAndroid || !requested || reconcileJob?.isActive == true ||
-            runCatching { physicalRoute() }.getOrNull() == null) return
-        val epoch = commandEpoch.get()
+    private fun scheduleReconciliation(afterHandover: Boolean = false, epoch: Long = commandEpoch.get()) {
+        if (destroyed || revokedByAndroid || !requested || epoch != commandEpoch.get() ||
+            reconcileJob?.isActive == true || runCatching { physicalRoute() }.getOrNull() == null) return
         val liveCore = running && controller != null && vpnInterface != null &&
             (singBoxPinnedPort == null || singBoxSession != null)
         val wait = if (!liveCore && xrayCrashAttempts >= SingBoxRecoveryPolicy.MAX_ATTEMPTS) null
@@ -1109,6 +1130,11 @@ class PhantomVpnService : VpnService() {
         reconcileJob = ioScope.launch {
             delay(wait)
             mutex.withLock {
+                if (reconcileJob !== coroutineContext[Job]) return@withLock
+                if (epoch != commandEpoch.get()) {
+                    discardSupersededWait()
+                    return@withLock
+                }
                 reconcileJob = null
                 if (!isActive || destroyed || revokedByAndroid || !requested || epoch != commandEpoch.get() ||
                     runCatching { physicalRoute() }.getOrNull() == null) return@withLock
@@ -1459,6 +1485,9 @@ class PhantomVpnService : VpnService() {
      * The next profile must not begin until the former Go worker has exited.
      */
     private fun stopLocked(report: Boolean = true, preserveBlocking: Boolean = false): Boolean {
+        mobileFlowJob?.cancel()
+        mobileFlowJob = null
+        missingPhysical = null
         automaticRates.clear()
         stallRecovery.cancel()
         handoverProgress = null
