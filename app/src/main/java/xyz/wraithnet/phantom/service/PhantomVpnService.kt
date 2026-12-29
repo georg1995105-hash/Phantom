@@ -807,11 +807,14 @@ class PhantomVpnService : VpnService() {
             vpnInterface = tun
 
             check(commandCurrent()) { "Подключение отменено" }
-            // Verification and manual subscription refresh share the live
-            // authenticated inbound that rejects direct provider routes.
-            val egressPort = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+            // Verification and subscription refresh use separate authenticated
+            // inbounds. Both are fail-closed to direct payloads; the subscription
+            // scope can pass provider direct exceptions through the actual proxy.
+            val (subscriptionProxyPort, egressPort) = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { first ->
+                ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { second -> first.localPort to second.localPort }
+            }
             val password = UUID.randomUUID().toString()
-            val runningConfig = XrayConfigBuilder.withProxyEgressCheck(config, egressPort, password)
+            val runningConfig = XrayConfigBuilder.withProxyEgressCheck(config, egressPort, password, subscriptionProxyPort)
             check(commandCurrent()) { "Подключение отменено" }
             startupXray = active
             try {
@@ -833,7 +836,7 @@ class PhantomVpnService : VpnService() {
             singBoxRaw = if (singBoxPort != null) raw else null
             singBoxPinnedPort = singBoxPort
             singBoxRecoveryAttempts = 0
-            ActiveVpnSubscriptionProxy.publish(egressPort, password, raw)
+            ActiveVpnSubscriptionProxy.publish(subscriptionProxyPort, password, raw, egressPort)
             lastProfile = raw
             connectedSince = SystemClock.elapsedRealtime()
             persist(lastProfile = raw, running = true, since = connectedSince)

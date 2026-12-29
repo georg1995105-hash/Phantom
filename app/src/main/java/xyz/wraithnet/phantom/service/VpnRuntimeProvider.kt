@@ -57,10 +57,11 @@ internal object VpnRuntimeBridge {
         )
     }.getOrDefault(Snapshot(PhantomVpnService.STATUS_DISCONNECTED, 0L, available = false))
 
-    fun routeForDigest(context: Context, digest: String): ActiveVpnSubscriptionProxy.Route? {
+    fun routeForDigest(context: Context, digest: String, strictEgress: Boolean = false): ActiveVpnSubscriptionProxy.Route? {
         if (digest.length != 64) return null
         return runCatching {
-            val data = context.contentResolver.call(uri(context), "route", digest, null) ?: return null
+            val method = if (strictEgress) "strictEgressRoute" else "route"
+            val data = context.contentResolver.call(uri(context), method, digest, null) ?: return null
             val port = data.getInt("port", -1)
             val password = data.getString("password").orEmpty()
             val profileDigest = data.getString("digest").orEmpty()
@@ -101,8 +102,8 @@ class VpnRuntimeProvider : ContentProvider() {
                 putString("shortServerName", s.shortServerName)
             }
         }
-        "route" -> {
-            val route = arg?.let(ActiveVpnSubscriptionProxy::forDigest)
+        "route", "strictEgressRoute" -> {
+            val route = arg?.let { ActiveVpnSubscriptionProxy.forDigest(it, method == "strictEgressRoute") }
             Bundle().apply {
                 if (route != null) {
                     putInt("port", route.port)

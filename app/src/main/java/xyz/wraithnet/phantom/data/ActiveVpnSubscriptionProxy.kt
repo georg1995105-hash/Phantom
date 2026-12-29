@@ -17,25 +17,28 @@ import xyz.wraithnet.phantom.service.VpnRuntimeBridge
 internal object ActiveVpnSubscriptionProxy {
     data class Route(val port: Int, val password: String, val profileDigest: String)
 
-    @Volatile private var active: Route? = null
+    private data class Routes(val subscription: Route, val strictEgress: Route)
+    @Volatile private var active: Routes? = null
 
     private fun digest(raw: String): String = MessageDigest.getInstance("SHA-256")
         .digest(raw.toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
-    fun publish(port: Int, password: String, profileRaw: String) {
-        require(port in 1024..65535 && password.isNotBlank() && profileRaw.isNotBlank())
-        active = Route(port, password, digest(profileRaw))
+    fun publish(port: Int, password: String, profileRaw: String, egressPort: Int = port) {
+        require(port in 1024..65535 && egressPort in 1024..65535 && password.isNotBlank() && profileRaw.isNotBlank())
+        val profileDigest = digest(profileRaw)
+        active = Routes(Route(port, password, profileDigest), Route(egressPort, password, profileDigest))
     }
 
-    internal fun currentDigest(): String? = active?.profileDigest
+    internal fun currentDigest(): String? = active?.subscription?.profileDigest
 
     fun digestForProfile(profileRaw: String): String = digest(profileRaw)
 
     internal fun hasRoute(): Boolean = active != null
 
-    internal fun forDigest(profileDigest: String): Route? =
-        active?.takeIf { it.profileDigest == profileDigest }
+    internal fun forDigest(profileDigest: String, strictEgress: Boolean = false): Route? =
+        active?.let { if (strictEgress) it.strictEgress else it.subscription }
+            ?.takeIf { it.profileDigest == profileDigest }
 
     fun forProfile(context: Context, profileRaw: String): Route? =
         if (profileRaw.isBlank()) null
@@ -46,10 +49,11 @@ internal object ActiveVpnSubscriptionProxy {
 
     fun forProfile(profileRaw: String): Route? {
         if (profileRaw.isBlank()) return null
-        return active?.takeIf { it.profileDigest == digest(profileRaw) }
+        return forDigest(digest(profileRaw))
     }
 
-    fun isActive(route: Route): Boolean = active == route
+    fun isActive(route: Route): Boolean =
+        active?.let { it.subscription == route || it.strictEgress == route } == true
 
     fun clear() {
         active = null

@@ -25,7 +25,7 @@ internal object NetworkCheck {
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: throw CheckInterrupted()
         val network = cm.activeNetwork ?: throw CheckInterrupted()
         val route = if (digest == null) null else
-            VpnRuntimeBridge.routeForDigest(context, digest) ?: throw CheckInterrupted()
+            VpnRuntimeBridge.routeForDigest(context, digest, strictEgress = true) ?: throw CheckInterrupted()
 
         fun valid(): Boolean {
             if (cm.activeNetwork != network || cm.getNetworkCapabilities(network)

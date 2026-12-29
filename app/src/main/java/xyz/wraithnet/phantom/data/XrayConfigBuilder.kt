@@ -158,7 +158,9 @@ object XrayConfigBuilder {
      * Normal TUN requests retain the original routing. Proof accepts only
      * known proxy outbounds and rejects ambiguous routes, including reinjection.
      */
-    internal fun withProxyEgressCheck(config: String, port: Int, password: String): String {
+    internal fun withProxyEgressCheck(config: String, port: Int, password: String,
+        subscriptionPort: Int? = null): String {
+        require(subscriptionPort == null || subscriptionPort != port)
         val root = JSONObject(config)
         // Xray's Go decoder folds field names. Never attest a different graph
         // from the one Xray reads, or one mutable via the runtime API.
@@ -175,6 +177,13 @@ object XrayConfigBuilder {
         val inbound = JSONObject(tun.toString()).put("tag", probeTag)
         configureHttpProbe(inbound, port, password)
         inbounds.put(inbound)
+        val subscriptionTag = subscriptionPort?.let { subPort ->
+            val tag = "phantom-subscription-$password"
+            val sub = JSONObject(tun.toString()).put("tag", tag)
+            configureHttpProbe(sub, subPort, password)
+            inbounds.put(sub)
+            tag
+        }
         val outbounds = root.getJSONArray("outbounds")
         val original = (0 until outbounds.length()).map(outbounds::getJSONObject)
         if (original.first().optString("tag").isEmpty()) original.first().put("tag", "phantom-default-$password")
@@ -208,6 +217,28 @@ object XrayConfigBuilder {
             original, originalBalancers, providerRules, proven, defaultTag, tunTag, blockTag,
             prefix + "phantom-egress-$password-", outbounds, balancers, rules, internalTags,
         )
+        // A provider can deliberately EXCLUDE its subscription origin from ordinary
+        // VPN traffic. The strict health/diagnostic route must continue to block
+        // that exception. A requested subscription refresh must instead use a
+        // proven VPN route, never the payload freedom handler. Skip only unique,
+        // plain direct destinations in this separate authenticated routing scope.
+        // Explicit blackholes, unknown/ambiguous outbounds and unsafe balancers
+        // retain their fail-closed meaning. No domain/provider/country special case.
+        val directTags = if (subscriptionTag == null) emptySet() else
+            original.groupBy { it.optString("tag") }.filter { (tag, entries) ->
+                tag.isNotBlank() && entries.singleOrNull()?.let(::plainFreedomConnector) == true
+            }.keys
+        val subscriptionRules = if (directTags.isEmpty()) providerRules else providerRules.filterNot {
+            !it.has("balancerTag") && (it.opt("outboundTag") as? String) in directTags
+        }
+        // Native loopback redispatches under its own inbound tag. When the rule
+        // policy differs, clone only the separate subscription fallback scope so
+        // it cannot fall back into the strict scope or the provider's direct path.
+        val separateSubscription = subscriptionTag != null && subscriptionRules.size != providerRules.size
+        val subscriptionBalancers = if (!separateSubscription) proofBalancers else isolateEgressBalancers(
+            original, originalBalancers, subscriptionRules, proven, defaultTag, tunTag, blockTag,
+            prefix + "phantom-subscription-$password-", outbounds, balancers, rules, internalTags,
+        )
         for (i in 0 until balancers.length()) {
             balancers.getJSONObject(i).excludeInternalOutbounds("selector", internalTags, tags)
         }
@@ -232,13 +263,25 @@ object XrayConfigBuilder {
                 register(it.xrayStringList("subjectSelector"))
             }
         }
-        for (rule in providerRules) {
-            val owners = rule.xrayStringList("inboundTag")
-            if (owners.isEmpty() || tunTag in owners) {
-                rules.put(egressRule(rule, listOf(probeTag), proven, proofBalancers, blockTag))
+        fun appendRoute(scopeRules: List<JSONObject>, inboundTags: List<String>,
+            mappedBalancers: Map<String, String>) {
+            for (rule in scopeRules) {
+                val owners = rule.xrayStringList("inboundTag")
+                if (owners.isEmpty() || tunTag in owners) {
+                    rules.put(egressRule(rule, inboundTags, proven, mappedBalancers, blockTag))
+                }
+            }
+            inboundTags.forEach { tag ->
+                rules.put(egressCatchAll(tag, if (defaultTag in proven) defaultTag else blockTag))
             }
         }
-        rules.put(egressCatchAll(probeTag, if (defaultTag in proven) defaultTag else blockTag))
+        if (!separateSubscription) {
+            // Identical policies share the proven fallback graph.
+            appendRoute(providerRules, listOfNotNull(probeTag, subscriptionTag), proofBalancers)
+        } else {
+            appendRoute(providerRules, listOf(probeTag), proofBalancers)
+            appendRoute(subscriptionRules, listOf(checkNotNull(subscriptionTag)), subscriptionBalancers)
+        }
         providerRules.forEach { rules.put(it) }
         routing.put("rules", rules)
         return root.toString()
