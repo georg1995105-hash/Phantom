@@ -290,6 +290,102 @@ class ProxyEgressProofTest {
         }
     }
 
+    @Test fun subscriptionDirectExceptionsUseOnlyProvenProxyWithoutChangingHealthOrTunRules() {
+        val base = countryFallback()
+        val routing = base.getJSONObject("routing")
+        val providerRules = routing.getJSONArray("rules")
+        val rules = JSONArray()
+        rules.put(JSONObject().put("type", "field")
+            .put("domain", JSONArray().put("full:never.example")).put("outboundTag", "block"))
+        rules.put(JSONObject().put("type", "field")
+            .put("ip", JSONArray().put("203.0.113.42")).put("outboundTag", "direct"))
+        for (i in 0 until providerRules.length()) rules.put(providerRules.get(i))
+        routing.put("rules", rules)
+        val root = JSONObject(XrayConfigBuilder.withProxyEgressCheck(base.toString(), 38002, "proof-key", 38003))
+        val r = root.getJSONObject("routing")
+        val rr = r.getJSONArray("rules")
+        val bb = r.getJSONArray("balancers")
+        val oo = root.getJSONArray("outbounds")
+        val allOut = (0 until oo.length()).map(oo::getJSONObject)
+        val allBalancers = (0 until bb.length()).map(bb::getJSONObject)
+        val copies = (0 until rr.length() - rules.length()).map(rr::getJSONObject)
+        fun scoped(tag: String) = copies.filter {
+            val tags = it.optJSONArray("inboundTag")
+            tags != null && (0 until tags.length()).any { i -> tags.getString(i) == tag }
+        }
+        fun selected(tag: String) = allBalancers.single { it.getString("tag") == tag }
+        var health = "phantom-egress-proof-key"
+        var subscription = "phantom-subscription-proof-key"
+        for (remote in listOf("proxy", "se", "fi", "nl")) {
+            val healthRules = scoped(health)
+            val subscriptionRules = scoped(subscription)
+            assertEquals("block", subscriptionRules[0].getString("outboundTag"))
+            assertTrue(healthRules[1].getString("outboundTag").endsWith("egress-block"))
+            assertTrue(healthRules[2].getString("outboundTag").endsWith("egress-block"))
+            assertFalse(subscriptionRules.any { it.optString("outboundTag") == "direct" || it.has("ip") })
+            assertEquals("full:never.example", subscriptionRules[0].getJSONArray("domain").getString(0))
+            val hb = selected(healthRules[3].getString("balancerTag"))
+            val sb = selected(subscriptionRules[1].getString("balancerTag"))
+            assertEquals(remote, hb.getJSONArray("selector").getString(0))
+            assertEquals(remote, sb.getJSONArray("selector").getString(0))
+            if (remote != "nl") {
+                val h = allOut.single { it.getString("tag") == hb.getString("fallbackTag") }
+                val sub = allOut.single { it.getString("tag") == sb.getString("fallbackTag") }
+                health = h.getJSONObject("settings").getString("inboundTag")
+                subscription = sub.getJSONObject("settings").getString("inboundTag")
+                assertNotEquals(health, subscription)
+            } else {
+                assertEquals("block", hb.getString("fallbackTag"))
+                assertEquals("block", sb.getString("fallbackTag"))
+            }
+        }
+        for (i in 0 until rules.length()) {
+            assertEquals(rules.getJSONObject(i).toString(), rr.getJSONObject(rr.length() - rules.length() + i).toString())
+        }
+    }
+
+    @Test fun subscriptionCannotTurnUnprovenOrAmbiguousFreedomIntoForwarding() {
+        val base = JSONObject(XrayConfigBuilder.buildSocksBridge(38001))
+        val out = base.getJSONArray("outbounds")
+        out.put(JSONObject().put("tag", "unsafe").put("protocol", "freedom")
+            .put("settings", JSONObject().put("redirect", "127.0.0.1:1234")))
+        // An unknown or special outbound remains an explicit denial. Only
+        // a unique plain direct exception can be skipped.
+        base.getJSONObject("routing").put("rules", JSONArray()
+            .put(JSONObject().put("type", "field").put("domain", JSONArray().put("full:unsafe.example"))
+                .put("outboundTag", "unsafe"))
+            .put(JSONObject().put("type", "field").put("network", "tcp").put("outboundTag", "proxy")))
+        val root = JSONObject(XrayConfigBuilder.withProxyEgressCheck(base.toString(), 38002, "proof-key", 38003))
+        val rr = root.getJSONObject("routing").getJSONArray("rules")
+        val first = (0 until rr.length()).map(rr::getJSONObject).first {
+            val tags = it.optJSONArray("inboundTag")
+            tags != null && (0 until tags.length()).any { i -> tags.getString(i) == "phantom-subscription-proof-key" }
+        }
+        assertTrue(first.getString("outboundTag").endsWith("egress-block"))
+    }
+
+    @Test fun twoAuthenticatedRoutesAreRevokedAtomicallyOnSameProfileReconnect() {
+        val raw = "test-profile"
+        try {
+            ActiveVpnSubscriptionProxy.publish(38001, "session1", raw, 38002)
+            val digest = ActiveVpnSubscriptionProxy.digestForProfile(raw)
+            val sub = requireNotNull(ActiveVpnSubscriptionProxy.forDigest(digest))
+            val proof = requireNotNull(ActiveVpnSubscriptionProxy.forDigest(digest, strictEgress = true))
+            assertEquals(38001, sub.port)
+            assertEquals(38002, proof.port)
+            assertTrue(ActiveVpnSubscriptionProxy.isActive(sub))
+            assertTrue(ActiveVpnSubscriptionProxy.isActive(proof))
+            ActiveVpnSubscriptionProxy.publish(38003, "session2", raw, 38004)
+            assertFalse(ActiveVpnSubscriptionProxy.isActive(sub))
+            assertFalse(ActiveVpnSubscriptionProxy.isActive(proof))
+            assertEquals(38003, ActiveVpnSubscriptionProxy.forDigest(digest)?.port)
+            assertEquals(38004, ActiveVpnSubscriptionProxy.forDigest(digest, true)?.port)
+            ActiveVpnSubscriptionProxy.clear()
+            assertNull(ActiveVpnSubscriptionProxy.forDigest(digest))
+            assertNull(ActiveVpnSubscriptionProxy.forDigest(digest, true))
+        } finally { ActiveVpnSubscriptionProxy.clear() }
+    }
+
     private fun countryFallback(): JSONObject = JSONObject(XrayConfigBuilder.buildSocksBridge(38001)).apply {
         val outbounds = getJSONArray("outbounds")
         for (remote in listOf("se", "fi", "nl")) {
