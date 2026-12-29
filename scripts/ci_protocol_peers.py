@@ -17,7 +17,34 @@ import time
 import uuid
 
 
+def beta083_family_matrix_enabled():
+    # QA-only local peers; no production provider data and no new service.
+    if (os.environ.get("PHANTOM_QA_FAMILY_MATRIX") != "1"
+            or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+            or os.environ.get("GITHUB_REPOSITORY") != "georg1995105-hash/Phantom"
+            or os.environ.get("GITHUB_REF") != "refs/heads/main"
+            or os.environ.get("GITHUB_WORKFLOW_REF") !=
+                "georg1995105-hash/Phantom/.github/workflows/qa-signed-083-family-matrix.yml@refs/heads/main"
+            or os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+            or os.environ.get("GITHUB_ACTOR") != "georg1995105-hash"
+            or os.environ.get("GITHUB_TRIGGERING_ACTOR") != "georg1995105-hash"
+            or os.environ.get("STANDALONE_BETA") != "true"):
+        return False
+    event=json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    if event.get("inputs"):
+        return False
+    root=Path(os.environ.get("GITHUB_WORKSPACE","/nonexistent"))
+    source=root/"signed/source-commit.txt"
+    apk=root/"signed/Phantom.apk"
+    if not source.is_file() or source.read_text().strip()!="a204dc61236eb69ad4865e37d7ba93568623d55f" or not apk.is_file():
+        return False
+    with apk.open("rb") as stream:
+        return hashlib.file_digest(stream,"sha256").hexdigest()=="604ad531205eacffb6153d14a585a2c93c87048b40a69fcdc491ab720c1b4727"
+
+
 def beta083_public_fixture_enabled():
+    if os.environ.get("GITHUB_WORKFLOW_REF") == "georg1995105-hash/Phantom/.github/workflows/qa-signed-083-family-matrix.yml@refs/heads/main":
+        return False
     # Only the trusted private signed proof on a disposable Actions runner.
     # No public production endpoint or test CA is introduced.
     source = Path(os.environ.get("GITHUB_WORKSPACE", "/nonexistent")) / "signed/source-commit.txt"
@@ -100,6 +127,7 @@ def provider_balance(uid, host, port, stream):
 
 
 def prepare(directory, xray, singbox):
+    family_matrix = beta083_family_matrix_enabled()
     cert, key = (str(directory / n) for n in ("cert.pem", "key.pem"))
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                     "-subj", "/CN=localhost", "-keyout", key, "-out", cert], check=True,
@@ -157,6 +185,8 @@ def prepare(directory, xray, singbox):
     for offset, protocol in enumerate(("vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls")):
         port = 34200 + offset
         inbound = {"type": protocol, "listen": "127.0.0.1", "listen_port": port}
+        if family_matrix:
+            inbound["tag"] = "qa-" + protocol
         if protocol == "vmess":
             inbound["users"] = [{"uuid": uid}]
             profile = {"v": "2", "ps": "VMess", "add": host, "port": str(port), "id": uid, "net": "tcp"}
@@ -225,12 +255,17 @@ def prepare(directory, xray, singbox):
         xray_server["routing"]["rules"].append({
             "type": "field", "inboundTag": ["provider-xhttp"], "network": "tcp",
             "port": "443", "domain": ["full:raw.githubusercontent.com"], "outboundTag": "connectivity"})
-    for file, config in (("x.json", xray_server),
-                         ("s.json", {"inbounds": s_in, "outbounds": [{"type": "direct"}],
-                                     "route": {"rules": [
-                                         {"ip_cidr": ["198.18.0.1/32"], "port": [34301, 34303],
-                                          "action": "route-options", "override_address": "127.0.0.1"},
-                                         {"port": [34304], "action": "reject"}]}})):
+    singbox_server = {"inbounds": s_in, "outbounds": [{"type": "direct"}],
+                     "route": {"rules": [
+                         {"ip_cidr": ["198.18.0.1/32"], "port": [34301, 34303],
+                          "action": "route-options", "override_address": "127.0.0.1"},
+                         {"port": [34304], "action": "reject"}]}}
+    if family_matrix:
+        # Keep the existing independent server routing. Only add synthetic
+        # tags and local log counters, never output profile contents.
+        Probe.matrix_access = directory / "family-peer-access.log"
+        singbox_server["log"] = {"level":"info","output":str(Probe.matrix_access),"timestamp":True}
+    for file, config in (("x.json", xray_server), ("s.json", singbox_server)):
         (directory / file).write_text(json.dumps(config))
     return cases, balance, [
         [xray, "run", "-c", str(directory / "x.json")],
@@ -297,6 +332,7 @@ class Probe(http.server.BaseHTTPRequestHandler):
     bridge_tcp = 0
     bridge_lock = threading.Lock()
     subscription_access = None
+    matrix_access = None
     transfer_lock = threading.Lock()
     transfer_events = {}
 
@@ -307,12 +343,34 @@ class Probe(http.server.BaseHTTPRequestHandler):
             Probe.transfer_events.setdefault(proof_id, {}).update(values)
 
     def do_GET(self):
-        if self.path.startswith("/VpnTransferProof/") and Probe.subscription_access is not None:
+        if self.path == "/FamilyMatrixCounts" and Probe.matrix_access is not None:
+            rows = Probe.matrix_access.read_text(errors="replace").splitlines() if Probe.matrix_access.is_file() else []
+            tags=("qa-vmess","qa-trojan","qa-shadowsocks","qa-hysteria2","qa-tuic","qa-anytls","endpoint-fallback","endpoint-fallback-v6")
+            counts={tag:{"refresh":0,"transfer":0} for tag in tags}
+            for line in rows:
+                # Match per inbound tag and exact destination. Logs themselves
+                # never leave the disposable runner.
+                if "connection to " not in line:
+                    continue
+                for tag in tags:
+                    if "["+tag+"]" not in line:
+                        continue
+                    if "connection to raw.githubusercontent.com:443" in line:
+                        counts[tag]["refresh"]+=1
+                    if any("connection to "+dest in line for dest in ("198.18.0.1:34301","127.0.0.1:34301")):
+                        counts[tag]["transfer"]+=1
+            body=json.dumps(counts).encode()
+            self.send_response(200)
+            self.send_header("Content-Length",str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path.startswith("/VpnTransferProof/") and (Probe.subscription_access is not None or Probe.matrix_access is not None):
             proof_id = self.path.rsplit("/", 1)[-1]
             if len(proof_id) != 16 or any(c not in "0123456789abcdef" for c in proof_id):
                 self.send_error(400)
                 return
-            rows = Probe.subscription_access.read_text(errors="replace").splitlines() if Probe.subscription_access.is_file() else []
+            rows = Probe.subscription_access.read_text(errors="replace").splitlines() if Probe.subscription_access is not None and Probe.subscription_access.is_file() else []
             accepted = sum(1 for line in rows if "accepted" in line and
                 ("tcp:198.18.0.1:34301" in line or "tcp:127.0.0.1:34301" in line))
             with Probe.transfer_lock:

@@ -1,0 +1,153 @@
+name: QA signed Beta .83 family matrix (diagnostic only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: phantom-private-beta-build
+  cancel-in-progress: false
+
+jobs:
+  matrix:
+    name: Exact signed .83 independent protocol families and neutral feed refresh (not release acceptance)
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    env:
+      STANDALONE_BETA: 'true'
+      PHANTOM_QA_FAMILY_MATRIX: '1'
+      PROOF_AVD_NAME: phantom-private-upgrade
+      PROOF_API_LEVEL: '37.0'
+    steps:
+      - name: Require existing exact candidate and successful signed replay identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52613829877" | jq -e '
+            .path == ".github/workflows/quick-apk.yml" and .event == "workflow_dispatch" and
+            .head_branch == "main" and .status == "completed" and .conclusion == "failure"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52613829877/jobs?per_page=100" | jq -e '
+            any(.jobs[]; .name == "Build unsigned universal APK" and .conclusion == "success") and
+            any(.jobs[]; .name == "Sign APK with official Phantom key" and .conclusion == "success")' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52613829877/artifacts" | jq -e '
+            [.artifacts[] | select(.name == "phantom-quick-official-signed")] |
+            length == 1 and .[0].id == 18184513084 and
+            .[0].digest == "sha256:78075efb5625fca807a10744ec1f6431b51dc13dec3ff8a7a93072a9e4d56d45" and .[0].expired == false' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52618961640" | jq -e '
+            .path == ".github/workflows/qa-signed-083-replay.yml" and .status == "completed" and .conclusion == "success" and
+            .head_sha == "0920f11484eedad0c9ceda75bab6f3d099109cc1"' >/dev/null
+      - name: Checkout trusted proof only from the workflow revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Load trusted verifier from main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -I -c 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM' ||
+            sudo apt-get install -y --no-install-recommends python3-cryptography
+          gh api "repos/$GITHUB_REPOSITORY/contents/scripts/private_apk.py?ref=$GITHUB_SHA" \
+            --jq .content | base64 -d > "$RUNNER_TEMP/private_apk.py"
+          test -s "$RUNNER_TEMP/private_apk.py"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          repository: ${{ github.repository }}
+          run-id: 52613829877
+          github-token: ${{ github.token }}
+          name: phantom-quick-official-signed
+          path: signed
+      - name: Authenticate candidate
+        env:
+          PHANTOM_OTA_PRIVATE_KEY: ${{ secrets.PHANTOM_OTA_PRIVATE_KEY }}
+          SOURCE_SHA: a204dc61236eb69ad4865e37d7ba93568623d55f
+        run: |
+          set -euo pipefail
+          test "$(cat signed/source-commit.txt)" = "$SOURCE_SHA"
+          /usr/bin/python3 -I "$RUNNER_TEMP/private_apk.py" decrypt signed "$SOURCE_SHA" signed/Phantom.apk.enc signed/Phantom.apk
+          echo "604ad531205eacffb6153d14a585a2c93c87048b40a69fcdc491ab720c1b4727  signed/Phantom.apk" | sha256sum -c -
+      - name: Pin Android command-line tools for valid API37 AVD metadata
+        run: |
+          set -euo pipefail
+          tool_root="$ANDROID_HOME/cmdline-tools"
+          "$tool_root/latest/bin/sdkmanager" --install "cmdline-tools;22.0"
+          test -x "$tool_root/22.0/bin/sdkmanager"
+          python3 - "$tool_root/22.0/source.properties" <<'PYTOOLS'
+          from pathlib import Path
+          import sys
+          properties = {key.strip(): value.strip() for line in Path(sys.argv[1]).read_text().splitlines() if "=" in line for key, value in [line.split("=", 1)]}
+          assert properties["Pkg.Revision"].strip() in ("22.0", "22.0.0")
+          PYTOOLS
+          if [ "$(readlink -f "$tool_root/latest")" != "$(readlink -f "$tool_root/22.0")" ]; then
+            mv "$tool_root/latest" "$RUNNER_TEMP/cmdline-tools-before-proof"
+            ln -s 22.0 "$tool_root/latest"
+          fi
+          printf '%s\n' "$tool_root/latest/bin" >> "$GITHUB_PATH"
+
+      - name: Authenticate exact candidate package and require hardware acceleration
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;35.0.0"
+          packages=(signed/Phantom.apk)
+          for apk in "${packages[@]}"; do
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk" |
+              grep -Fx 'Signer #1 certificate SHA-256 digest: 86bc0b32349dec451d94ed402a1addc1ad3ec6084439cb8dc05aee88e5d8a4ca'
+            expected=xyz.wraithnet.phantom
+            if [[ "$apk" != previous.apk && "$STANDALONE_BETA" == true ]]; then expected+=.beta; fi
+            badging=$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk")
+            [[ "$badging" == "package: name='$expected' "* ]]
+            sha256sum "$apk"
+          done
+          test -c /dev/kvm
+          sudo chmod 666 /dev/kvm
+
+      - name: Prepare local VPN test peers
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/peers"
+          cd "$RUNNER_TEMP/peers"
+          curl -fsSL --retry 3 -o xray.zip https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip
+          curl -fsSL --retry 3 -o singbox.tgz https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-linux-amd64.tar.gz
+          echo 'b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82  xray.zip' | sha256sum -c -
+          echo '699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968  singbox.tgz' | sha256sum -c -
+          unzip -q xray.zip xray
+          tar -xf singbox.tgz --strip-components=1 sing-box-1.14.4-linux-amd64/sing-box
+          export PHANTOM_ENDPOINT_FIXTURE=1
+          export PHANTOM_ENDPOINT_FIXTURE_IPV6=1
+          bash "$GITHUB_WORKSPACE/scripts/ci_endpoint_fixture.sh" start
+          python3 "$GITHUB_WORKSPACE/scripts/ci_protocol_peers.py" "$PWD/xray" "$PWD/sing-box" "$GITHUB_WORKSPACE/app/src/androidTest/assets/peers.json" > peers.log 2>&1 &
+          for attempt in {1..15}; do
+            if curl -fsS http://127.0.0.1:34301/ready; then
+              python3 -c 'import json,sys; peers=json.load(open(sys.argv[1])); assert all(name in peers for name in ("tuic-fallback-v4", "tuic-fallback-v6"))' "$GITHUB_WORKSPACE/app/src/androidTest/assets/peers.json"
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+
+      - name: Test signed Android 17 independent VPN protocol families and neutral feed refresh
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: "37.0"
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          disable-animations: true
+          disk-size: 6144M
+          avd-name: phantom-private-upgrade
+          ram-size: 4096M
+          emulator-options: -dns-server 127.0.0.1 -no-window -gpu software -no-snapshot -noaudio -no-boot-anim -memory 4096
+          pre-emulator-launch-script: bash scripts/ci_avd_preflight.sh
+          script: python3 scripts/ci_signed_family_matrix.py
+      - name: Stop disposable endpoint DNS fixture
+        if: always()
+        run: bash scripts/ci_endpoint_fixture.sh stop
