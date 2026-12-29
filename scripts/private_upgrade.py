@@ -102,6 +102,33 @@ def qa_detour_telemetry_enabled():
         and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted")
 
 
+def qa_transfer_telemetry_enabled():
+    if qa_detour_telemetry_enabled():
+        return True
+    # Observe the exact private .83 canonical Quick only. In contrast to the
+    # diagnostic replay, every original acceptance step will still execute.
+    if (os.environ.get("GITHUB_WORKFLOW_REF") !=
+            "georg1995105-hash/Phantom/.github/workflows/quick-apk.yml@refs/heads/main"
+            or os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+            or os.environ.get("GITHUB_REPOSITORY") != "georg1995105-hash/Phantom"
+            or os.environ.get("GITHUB_REF") != "refs/heads/main"
+            or os.environ.get("GITHUB_ACTOR") != "georg1995105-hash"
+            or os.environ.get("GITHUB_TRIGGERING_ACTOR") != "georg1995105-hash"
+            or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+            or os.environ.get("STANDALONE_BETA") != "true"):
+        return False
+    event=json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    inputs=event.get("inputs") or {}
+    return (inputs.get("source_sha")=="a204dc61236eb69ad4865e37d7ba93568623d55f"
+        and inputs.get("beta_base_run")=="52592559354"
+        and inputs.get("release_channel")=="stable"
+        and str(inputs.get("private_candidate")).lower()=="true"
+        and str(inputs.get("standalone_beta")).lower()=="true"
+        and str(inputs.get("publish_release")).lower()=="false"
+        and str(inputs.get("promote_private")).lower()=="false"
+        and all(inputs.get(k,"") == "" for k in ("private_base_run","candidate_run_id","candidate_apk_sha256")))
+
+
 def qa_transfer_observe(proof_id):
     # Runner-side read-only fixture observation, not an Android VPN request.
     import urllib.request
@@ -113,10 +140,17 @@ def verify_tun_transfer(host="198.18.0.1"):
     # A separate Android UID enters TUN. This synthetic address exists only
     # behind the XHTTP peer, so a direct request cannot pass the check.
     payload = secrets.token_bytes(1048576)
-    telemetry = qa_detour_telemetry_enabled()
+    telemetry = qa_transfer_telemetry_enabled()
+    diagnostic = qa_detour_telemetry_enabled()
     proof_id = secrets.token_hex(8) if telemetry else ""
+    proof_before = None
     if telemetry:
-        proof_before = qa_transfer_observe(proof_id)
+        try:
+            proof_before = qa_transfer_observe(proof_id)
+        except Exception as error:
+            if diagnostic:
+                raise
+            print("QA_TUN_OBSERVATION_UNAVAILABLE before", type(error).__name__, flush=True)
     correlation = f"X-Phantom-Proof-Id: {proof_id}\r\n" if telemetry else ""
     request = (f"POST /VpnTransfer HTTP/1.1\r\nHost: {host}:34301\r\n"
                f"Content-Length: {len(payload)}\r\n{correlation}Connection: close\r\n\r\n").encode() + payload
@@ -127,16 +161,33 @@ def verify_tun_transfer(host="198.18.0.1"):
     ok = (response.returncode == 0 and bool(re.match(rb"HTTP/1\.[01] 200\b", headers)) and
           body == hashlib.sha256(payload).digest() * 32768)
     if telemetry:
-        proof_after = qa_transfer_observe(proof_id)
+        try:
+            proof_after = qa_transfer_observe(proof_id)
+        except Exception as error:
+            if diagnostic:
+                raise
+            proof_after = None
+            print("QA_TUN_OBSERVATION_UNAVAILABLE after",type(error).__name__,flush=True)
         print("QA_TUN_TRACE", json.dumps({
             "id": proof_id, "ok": ok, "exit": response.returncode,
             "stdoutBytes": len(response.stdout), "bodyBytes": len(body),
             "http200": bool(re.match(rb"HTTP/1\.[01] 200\b", headers)),
-            "peerDelta": proof_after["peerAccepted"] - proof_before["peerAccepted"],
-            "origin": proof_after["request"], "elapsedMs": round((time.monotonic()-started)*1000),
+            "peerDelta": proof_after["peerAccepted"]-proof_before["peerAccepted"] if proof_before is not None and proof_after is not None else None,
+            "origin": proof_after["request"] if proof_after is not None else None,
+            "elapsedMs": round((time.monotonic()-started)*1000),
         }, sort_keys=True), flush=True)
     if not ok:
-        if telemetry and not globals().get("qa_following_failed_transfer"):
+        if telemetry and not diagnostic:
+            # Record the canonical first failure; never retry it or alter its
+            # result. Diagnostic collection must not mask the original error.
+            try:
+                failed,tun=snapshot()
+                print("QA_TUN_FAILURE_SESSION",json.dumps({"tun":tun,
+                    "status":failed.get("vpn_status"),
+                    "since":failed.get("vpn_connected_since_elapsed")}),flush=True)
+            except Exception as error:
+                print("QA_TUN_OBSERVATION_UNAVAILABLE session",type(error).__name__,flush=True)
+        if diagnostic and not globals().get("qa_following_failed_transfer"):
             # Never convert the first failure to PASS. Observe one further
             # attempt on that exact same live session before re-raising it.
             globals()["qa_following_failed_transfer"] = True
