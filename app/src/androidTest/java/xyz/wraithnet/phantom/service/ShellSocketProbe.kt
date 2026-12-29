@@ -16,7 +16,8 @@ import java.util.concurrent.TimeUnit
 /** Real shell UID socket IO. UiAutomation Runtime.exec does not parse shell quoting. */
 internal object ShellSocketProbe {
     fun exchange(host: String, port: Int, payload: ByteArray, udp: Boolean = false,
-        timeoutSeconds: Int = 3): ByteArray {
+        timeoutSeconds: Int = 3, maxResponseBytes: Int = 64 * 1024): ByteArray {
+        require(maxResponseBytes in 1..2 * 1024 * 1024)
         require(host.isNotEmpty() && host.all { it in "0123456789abcdefABCDEF:." })
         require(port in 1..65535 && timeoutSeconds in 1..8)
         // toybox replaces -W with -q after stdin EOF; omitted -q becomes an
@@ -42,7 +43,7 @@ internal object ShellSocketProbe {
                 // PFD; waiting for EOF with stdin open deadlocks that cleanup.
                 closer.schedule(Runnable { runCatching { input.close() } },
                     timeoutSeconds + 1L, TimeUnit.SECONDS)
-                return readBounded(streams[0], hardSeconds + 1)
+                return readBounded(streams[0], hardSeconds + 1, maxResponseBytes)
             } finally {
                 runCatching { input.close() }
                 closer.shutdownNow()
@@ -59,11 +60,11 @@ internal object ShellSocketProbe {
             val escaped = payload.joinToString("") { "\\%03o".format(it.toInt() and 255) }
             script.writeText("{ printf '$escaped'; sleep ${timeoutSeconds + 1}; } | $command\n")
             readBounded(instrumentation.uiAutomation.executeShellCommand("sh ${script.absolutePath}"),
-                hardSeconds + 1)
+                hardSeconds + 1, maxResponseBytes)
         } finally { script.delete() }
     }
 
-    private fun readBounded(pipe: ParcelFileDescriptor, timeoutSeconds: Int): ByteArray = pipe.use {
+    private fun readBounded(pipe: ParcelFileDescriptor, timeoutSeconds: Int, maxResponseBytes: Int): ByteArray = pipe.use {
         val descriptor = pipe.fileDescriptor
         val poll = StructPollfd().apply {
             fd = descriptor
@@ -81,7 +82,7 @@ internal object ShellSocketProbe {
             if (ready == 0) continue
             val count = Os.read(descriptor, buffer, 0, buffer.size)
             if (count == 0) return@use result.toByteArray()
-            check(result.size() + count <= 64 * 1024) { "Unexpectedly large shell socket response" }
+            check(result.size() + count <= maxResponseBytes) { "Unexpectedly large shell socket response" }
             result.write(buffer, 0, count)
         }
         error("Shell socket command exceeded its finite deadline")
