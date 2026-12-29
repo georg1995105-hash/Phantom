@@ -347,11 +347,11 @@ object XrayConfigBuilder {
             if (networks.isNotEmpty() && networks.none { it.equals("tcp", ignoreCase = true) }) continue
 
             applicable.add(rule)
-            if (rule.optString("outboundTag").isEmpty()) {
-                rule.optString("balancerTag").takeIf(String::isNotBlank)?.let(requiredBalancers::add)
+            if ((rule.opt("outboundTag") as? String).isNullOrEmpty()) {
+                (rule.opt("balancerTag") as? String)?.takeIf(String::isNotBlank)?.let(requiredBalancers::add)
             }
             // Rules after an unconditional match cannot affect this TCP route.
-            if (rule.optString("type") == "field" && rule.keys().asSequence().all {
+            if (rule.keys().asSequence().all {
                     it in setOf("type", "inboundTag", "network", "outboundTag", "balancerTag", "ruleTag", "webhook")
                 }) break
         }
@@ -368,8 +368,8 @@ object XrayConfigBuilder {
         val copy = JSONObject(original.toString()).put("inboundTag", JSONArray(inboundTags))
         copy.remove("ruleTag")
         copy.remove("webhook")
-        val outbound = copy.optString("outboundTag")
-        val balancer = balancers[copy.optString("balancerTag")]
+        val outbound = (copy.opt("outboundTag") as? String).orEmpty()
+        val balancer = balancers[(copy.opt("balancerTag") as? String).orEmpty()]
         when {
             outbound.isNotEmpty() && outbound in proven -> copy.remove("balancerTag")
             outbound.isEmpty() && balancer != null -> copy.put("balancerTag", balancer)

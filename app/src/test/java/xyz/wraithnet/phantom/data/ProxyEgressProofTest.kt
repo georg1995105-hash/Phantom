@@ -233,10 +233,10 @@ class ProxyEgressProofTest {
         val providerRules = routing.getJSONArray("rules")
         val addedPolicy = JSONObject("""
             {"type":"field","inboundTag":["reserve-a","auxiliary"],"network":["TCP"],
-             "domain":["domain:example.net"],"balancerTag":"balancer-fi"}
+             "domain":["domain:example.net"],"outboundTag":null,"balancerTag":"balancer-fi"}
         """.trimIndent())
         providerRules.getJSONObject(1).put("inboundTag", JSONArray().put("reserve-a").put("auxiliary"))
-        providerRules.getJSONObject(1).put("network", JSONArray().put("tcp").put("udp"))
+        providerRules.getJSONObject(1).put("network", JSONArray().put("tcp").put("udp")).remove("type")
         providerRules.getJSONObject(3).remove("balancerTag")
         providerRules.getJSONObject(3).put("outboundTag", "nl")
         val outbounds = base.getJSONArray("outbounds")
