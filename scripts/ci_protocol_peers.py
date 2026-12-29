@@ -27,7 +27,26 @@ def beta083_public_fixture_enabled():
         return False
     if os.environ.get("GITHUB_REPOSITORY") != "georg1995105-hash/Phantom" or os.environ.get("GITHUB_REF") != "refs/heads/main":
         return False
-    inputs = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["inputs"]
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    if os.environ.get("GITHUB_WORKFLOW_REF") == "georg1995105-hash/Phantom/.github/workflows/qa-signed-083-replay.yml@refs/heads/main":
+        if (os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+                or os.environ.get("GITHUB_ACTOR") != "georg1995105-hash"
+                or os.environ.get("GITHUB_TRIGGERING_ACTOR") != "georg1995105-hash"
+                or event.get("inputs")):
+            return False
+        root = source.parent.parent
+        for relative, expected in {
+            "signed/Phantom.apk": "604ad531205eacffb6153d14a585a2c93c87048b40a69fcdc491ab720c1b4727",
+            "previous-beta.apk": "89a2a3446f29a128a5585472e7d65df674ed3e88dbaaa0b0b82e6b6f889e6892",
+        }.items():
+            candidate = root / relative
+            if not candidate.is_file():
+                return False
+            with candidate.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                    return False
+        return True
+    inputs = event["inputs"]
     return (inputs.get("source_sha") == source.read_text().strip()
         and str(inputs.get("standalone_beta")).lower() == "true"
         and str(inputs.get("private_candidate")).lower() == "true"

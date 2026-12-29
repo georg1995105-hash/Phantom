@@ -290,7 +290,9 @@ def assert_public_fixture_server(refresh_label):
         adb("shell", "input", "swipe", "540", "600", "540", "1680", "350")
     ui(refresh_label, scroll=True)
     if "OfflineSubscriptionCheck" not in public_fixture_ui_labels():
-        ui(refresh_label[len("Обновить подписку "):], scroll=True, click=True)
+        title = refresh_label[len("Обновить подписку "):]
+        if ("Раскрыть подписку " + title) in public_fixture_ui_labels():
+            ui("Раскрыть подписку " + title, click=True)
     ui("OfflineSubscriptionCheck", scroll=True)
 
 
@@ -328,16 +330,47 @@ def choose_signed_personal_upgrade():
     assert not tun, "Expected disconnected synthetic baseline before selection"
     prior = (state.get("selected_server_id"), state.get("selected_subscription_id"))
     assert all(prior), "Disconnected first import must own a stored selection"
+    # Local multi-profile import is not initially selected, so its group is
+    # collapsed by the ordinary dashboard. Explicitly expand the displayed
+    # synthetic group, rather than scrolling for a non-existent server row.
+    group = "PersonalUpgrade"
+    for _ in range(3):
+        adb("shell", "input", "swipe", "540", "600", "540", "1680", "350")
+    ui(group, scroll=True)
+    collapsed = "Раскрыть подписку " + group
+    expanded = "Свернуть подписку " + group
+    labels = public_fixture_ui_labels()
+    if collapsed in labels:
+        ui(collapsed, click=True)
+        ui(expanded, scroll=True)
+        print("BETA_083_SIGNED_LOCAL_GROUP_EXPANDED normalUi=true", flush=True)
+    else:
+        assert expanded in labels, "Expected exact local synthetic group header"
+    ui("Выбрать сервер PersonalUpgrade", scroll=True)
+    ui("Выбрать сервер SwitchPeer", scroll=True)
+    ui("Выбрать сервер OwnerDetour", scroll=True)
+    for _ in range(3):
+        adb("shell", "input", "swipe", "540", "600", "540", "1680", "350")
     ui("Выбрать сервер PersonalUpgrade", scroll=True, click=True)
+    # SubscriptionParser.parseLink uses Java String.hashCode for the original
+    # input, plus its scheme and zero-based position; observe that exact id
+    # before power-on, then check the full raw SHA after Android starts VPN.
+    raw = fixture + "#PersonalUpgrade"
+    hash32 = 0
+    for ch in raw:
+        hash32 = (hash32 * 31 + ord(ch)) & 0xffffffff
+    if hash32 >= 2**31:
+        hash32 -= 2**32
+    expected_server = "vless-0-" + str(hash32)
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
         chosen, tun = snapshot()
         current = (chosen.get("selected_server_id"), chosen.get("selected_subscription_id"))
         assert not tun, "Selection unexpectedly started the disconnected VPN"
-        if all(current) and current[0] != prior[0] and current[1] != prior[1]:
+        if all(current) and current[0] == expected_server and current[0] != prior[0] and current[1] != prior[1]:
             for _ in range(3):
                 adb("shell", "input", "swipe", "540", "600", "540", "1680", "350")
-            print("BETA_083_SIGNED_INITIAL_NORMAL_SELECTION committed=true", flush=True)
+            print("BETA_083_SIGNED_INITIAL_NORMAL_SELECTION committed=true exactServerId=true", flush=True)
             return
         time.sleep(.1)
     raise AssertionError("Normal PersonalUpgrade selection did not commit")
