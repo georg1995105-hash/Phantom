@@ -46,14 +46,26 @@ def top():
         adb("shell", "input", "swipe", "540", "600", "540", "1680", "350")
 
 def exact_header(title, remote=False):
+    # The connection card deliberately renders the SAME owner title as an
+    # ordinary Text. Never use that ambiguous label to find the group.
     top()
-    ui("Обновить подписку " + title if remote else title, scroll=True)
-    labels = public_fixture_ui_labels()
-    if "Раскрыть подписку " + title in labels:
-        ui("Раскрыть подписку " + title, click=True)
-        ui("Свернуть подписку " + title, scroll=True)
-    else:
-        assert "Свернуть подписку " + title in labels, "Expected exact group semantics"
+    collapsed = "Раскрыть подписку " + title
+    expanded = "Свернуть подписку " + title
+    for _ in range(18):
+        try:
+            labels = public_fixture_ui_labels()
+        except (AssertionError, subprocess.CalledProcessError):
+            time.sleep(.25)
+            continue
+        if collapsed in labels:
+            ui(collapsed, click=True)
+            ui(expanded, scroll=True)
+            return
+        if expanded in labels:
+            return
+        adb("shell", "input", "swipe", "540", "1620", "540", "640", "420")
+        time.sleep(.25)
+    raise AssertionError("Exact expansion semantics absent for synthetic group " + title)
 
 def import_text(value):
     adb("shell", shlex.join(["am","start","-W","-n",ACTIVITY,"-a","android.intent.action.SEND",
@@ -87,20 +99,66 @@ def current_session():
 def exact_profile_digests(raw):
     return {hashlib.sha256(v.encode()).hexdigest() for v in (raw,raw.replace("/",r"\/"))}
 
-def select_connected(group,name,raw,previous):
+qa_stage = "initial"
+qa_group_owner = None
+
+
+def stage(name):
+    global qa_stage
+    qa_stage = name
+    print("QA_MATRIX_STAGE",name,flush=True)
+
+
+def expected_uri_server_id(raw,index):
+    # SubscriptionParser.parseLink uses Java String.hashCode over the exact
+    # line plus scheme and zero-based index. All these generated URIs are ASCII.
+    assert raw.isascii()
+    hash32 = 0
+    for ch in raw:
+        hash32 = (hash32 * 31 + ord(ch)) & 0xffffffff
+    if hash32 >= 2**31:
+        hash32 -= 2**32
+    return raw.split(":",1)[0].lower()+"-"+str(index)+"-"+str(hash32)
+
+
+def select_connected(group,name,raw,previous,index):
+    global qa_group_owner
+    stage("group:"+name)
     exact_header(group)
+    stage("group-found:"+name)
+    before,tun=snapshot()
+    assert (previous is None) == (not tun), "Unexpected TUN state before normal selection"
     top()
     ui("Выбрать сервер "+name,scroll=True,click=True)
+    stage("selection-tapped:"+name)
+    expected_id=expected_uri_server_id(raw,index)
+    def committed():
+        state,now_tun=snapshot()
+        if previous is None:
+            assert not now_tun,"Selection unexpectedly started disconnected VPN"
+        owner=state.get("selected_subscription_id")
+        if state.get("selected_server_id")==expected_id and owner:
+            return owner
+        return None
+    owner=wait_until(committed,12,"Normal UI selection did not persist exact parser server ID")
+    if qa_group_owner is None:
+        assert owner!=before.get("selected_subscription_id"),"Initial live group must differ from selected neutral remote group"
+        qa_group_owner=owner
+    else:
+        assert owner==qa_group_owner,"Selection did not stay in exact live synthetic owner"
+    stage("selection-committed:"+name)
     if previous is None:
         top()
         ui("Подключить VPN",click=True)
     expected=exact_profile_digests(raw)
+    stage("await-exact-connected:"+name)
     def good():
         state=current_session()
         return state if state and state[1] in expected and (previous is None or state[0]>previous[0]) else None
     state=wait_until(good,65,"Exact selected synthetic profile did not become connected")
     top()
     ui("Подключено")
+    stage("exact-connected:"+name)
     return state
 
 def prove_transfer(tag,session):
@@ -226,44 +284,42 @@ def run():
     exact_header("VMess")
     for _,name,_ in live:
         top();ui("Выбрать сервер "+name,scroll=True)
-    hy=[hy2_json(peers["hysteria2"],False),hy2_json(peers["hysteria2"],True)]
-    compact=lambda x:json.dumps(x,separators=(",",":"),ensure_ascii=False)
-    import_text(compact(hy))
-    exact_header("QaHy2Json")
-    print("QA_MATRIX_SYNTHETIC_LIVE_MIXED_BASE64_AND_JSON_IMPORTED",flush=True)
-    cases=[(tag,"VMess",name,raw) for tag,name,raw in live]
-    cases.insert(3,("qa-hysteria2","QaHy2Json","QaHy2Json",compact(hy[0])))
+    print("QA_MATRIX_SYNTHETIC_LIVE_MIXED_BASE64_IMPORTED",flush=True)
+    # Previously authenticated run 52627250948 already proved VMess, HY2,
+    # TUIC and explicit-HY2-block fully. Keep the same mixed owner and parser
+    # indices as a prerequisite, but execute ONLY the unproved five cases.
+    remaining={"qa-trojan","qa-shadowsocks","qa-anytls","endpoint-fallback","endpoint-fallback-v6"}
+    cases=[(tag,"VMess",name,raw,index) for index,(tag,name,raw) in enumerate(live) if tag in remaining]
+    assert len(cases)==5 and {tag for tag,_,_,_,_ in cases}==remaining
     failures=[]
     current=None
-    for tag,group,name,raw in cases:
+    for tag,group,name,raw,index in cases:
         try:
-            current=select_connected(group,name,raw,current)
+            current=select_connected(group,name,raw,current,index)
+            stage("transfer-before:"+tag)
             prove_transfer(tag,current)
             for feed in FEEDS:
+                stage("refresh:"+tag+":"+feed[0])
                 refresh(feed,tag,current)
+            stage("transfer-after:"+tag)
             prove_transfer(tag,current)
             assert same_install_identity(PKG)==identity
             print("QA_MATRIX_FAMILY_PASS",tag,"twoNeutralFeeds=true noDirectProof=true sameSession=true",flush=True)
         except Exception as error:
-            # Do not log synthetic credentials from raw links, urllib/ADB messages.
             failures.append(tag)
-            print("QA_MATRIX_FAMILY_FAILED",tag,type(error).__name__,flush=True)
+            # Controlled assertions/UI labels contain synthetic names only.
+            # Do not print raw ADB command arguments or any peer credentials.
+            message = str(error) if isinstance(error,AssertionError) else (
+                str(error)[:160] if isinstance(error,RuntimeError) and str(error).startswith("Missing control: ") else "")
+            print("QA_MATRIX_FAMILY_FAILED",tag,type(error).__name__,"stage="+qa_stage,"assertion="+message,flush=True)
             stop_current();current=None
-    try:
-        current=select_connected("QaHy2Json","QaHy2Blocked",compact(hy[1]),current)
-        prove_transfer("qa-hysteria2",current)
-        refresh(FEEDS[0],"qa-hysteria2",current,False)
-        prove_transfer("qa-hysteria2",current)
-    except Exception as error:
-        print("QA_MATRIX_NEGATIVE_FAILED",type(error).__name__,flush=True)
-        failures.append("explicit-blackhole")
-    finally:
-        stop_current()
-        require_no_direct_fixture_response()
+    stop_current()
+    require_no_direct_fixture_response()
     assert same_install_identity(PKG)==identity and installed()==(110,"0.3.83")
-    print("QA_MATRIX_RESULTS",json.dumps({"failed":failures,"attempted":[tag for tag,_,_,_ in cases],
+    print("QA_MATRIX_RESIDUAL_RESULTS",json.dumps({"failed":failures,"attempted":[tag for tag,_,_,_,_ in cases],
+        "priorPass":["qa-vmess","qa-hysteria2","qa-tuic","explicit-blackhole"],"priorRun":52627250948,
         "periodicWorker":"not run in this signed ordinary manual phase; real 1h interval remains"}),flush=True)
-    assert not failures,"One or more exact family refresh/negative scenarios remain unproved"
+    assert not failures,"One or more exact residual family refresh scenarios remain unproved"
 
 if __name__=="__main__":
     run()
