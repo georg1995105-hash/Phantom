@@ -1,0 +1,121 @@
+name: QA signed replay static policy
+on:
+  push:
+    branches: [qa/083-signed-diagnostic-replay-policy-20261230]
+permissions:
+  contents: read
+jobs:
+  policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 5
+      - run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import ast, hashlib, subprocess, types, json, yaml
+          import sys
+          from unittest.mock import patch, mock_open
+          W='.github/workflows/qa-signed-083-replay.yml'
+          P='scripts/private_upgrade.py'; Q='scripts/ci_protocol_peers.py'
+          BASE='01b25fa55cd024bc2c3abaf16d1a00df7ec8ba31'
+          REPLAY='0920f11484eedad0c9ceda75bab6f3d099109cc1'
+          d=yaml.load(Path(W).read_text(),Loader=yaml.BaseLoader)
+          assert d['on']=={'workflow_dispatch': ''}
+          assert d['permissions']=={'contents':'read','actions':'read'}
+          assert set(d['jobs'])=={'replay'}
+          j=d['jobs']['replay']; assert j['runs-on']=='ubuntu-24.04'
+          assert j['permissions']==d['permissions'] and 'github.actor == github.repository_owner' in j['if']
+          assert 'github.triggering_actor == github.repository_owner' in j['if'] and "refs/heads/main" in j['if']
+          steps=j['steps']; env=[s.get('env',{}) for s in steps]
+          assert [e['PHANTOM_OTA_PRIVATE_KEY'] for e in env if 'PHANTOM_OTA_PRIVATE_KEY' in e]==['${{ secrets.PHANTOM_OTA_PRIVATE_KEY }}']*2
+          assert all('upload-artifact' not in s.get('uses','') and 'setup-java' not in s.get('uses','') for s in steps)
+          assert len([s for s in steps if 'download-artifact' in s.get('uses','')])==2
+          runs=[s['with']['run-id'] for s in steps if 'download-artifact' in s.get('uses','')]
+          assert runs==['52613829877','52592559354']
+          assert not any('signer' in s.get('name','').lower() for s in steps)
+          current=yaml.load(Path('.github/workflows/quick-apk.yml').read_text(),Loader=yaml.BaseLoader)
+          previous=current['jobs']['private-upgrade']['steps']
+          normal=['Pin Android command-line tools for valid API37 AVD metadata','Authenticate both packages and require hardware acceleration','Prepare local VPN test peers','Test Android 17 upgrade with an active VPN','Stop disposable endpoint DNS fixture']
+          for name in normal:
+              s=next(s for s in steps if s.get('name')==name)
+              o=next(s for s in previous if s.get('name')==name)
+              assert s==o, name
+          # Original gate unchanged; earlier version conditions untouched.
+          for f in ('.github/workflows/quick-apk.yml','scripts/release_xray_076.py','scripts/private_apk.py'):
+              assert Path(f).read_bytes()==subprocess.check_output(['git','show',BASE+':'+f])
+          print('REPLAY_READ_ONLY_EXACT_METADATA_AND_ORIGINAL_PROOF_STEPS_OK')
+          def function(path,name):
+              source=Path(path).read_text()
+              tree=ast.parse(source)
+              node=next(x for x in tree.body if isinstance(x,ast.FunctionDef) and x.name==name)
+              return compile(ast.Module(body=[node],type_ignores=[]),path,'exec'),ast.get_source_segment(source,node)
+          # Exercise ordinary expanded/collapsed state and failure on wrong ID/no selection.
+          compiled,source=function(P,'choose_signed_personal_upgrade')
+          fixture='vless://00000000-0000-4000-8000-000000000001@10.0.2.2:443'
+          raw=fixture+'#PersonalUpgrade'
+          h=0
+          for c in raw: h=(h*31+ord(c))&0xffffffff
+          target='vless-0-'+str(h if h<2**31 else h-2**32)
+          for initial,wrong in ((False,False),(True,False),(False,True)):
+              state={'expanded':initial,'current':('old','remote'),'t':0,'calls':[]}
+              def ui(label,scroll=False,click=False):
+                  state['calls'].append((label,click))
+                  if label=='Раскрыть подписку PersonalUpgrade' and click: state['expanded']=True
+                  if label.startswith('Выбрать сервер '):
+                      assert state['expanded']
+                  if label=='Выбрать сервер PersonalUpgrade' and click:
+                      state['current']=('wrong' if wrong else target,'local')
+              def labels(): return {('Свернуть' if state['expanded'] else 'Раскрыть')+' подписку PersonalUpgrade'}
+              def snapshot(): return dict(zip(('selected_server_id','selected_subscription_id'),state['current'])),False
+              def mono(): state['t']+=1; return state['t']
+              g=dict(fixture=fixture,ui=ui,public_fixture_ui_labels=labels,snapshot=snapshot,adb=lambda *a:None,time=types.SimpleNamespace(monotonic=mono,sleep=lambda *a:None))
+              exec(compiled,g)
+              try:
+                  g['choose_signed_personal_upgrade']()
+                  assert not wrong
+              except AssertionError as e:
+                  assert wrong and 'selection did not commit' in str(e)
+              assert all(('Выбрать сервер '+name,False) in state['calls'] for name in ('PersonalUpgrade','SwitchPeer','OwnerDetour'))
+              assert ('Раскрыть подписку PersonalUpgrade',True) in state['calls'] if not initial else ('Раскрыть подписку PersonalUpgrade',True) not in state['calls']
+          print('REPLAY_EXPANSION_EXACT_ID_WRONG_ID_NEGATIVE_OK')
+          # Verify original Quick egress gate unchanged for valid inputs, plus
+          # a diagnostic-only exact replay with both fixed artifact hashes.
+          compiled,source=function(Q,'beta083_public_fixture_enabled')
+          A='a204dc61236eb69ad4865e37d7ba93568623d55f'
+          event={'inputs':{'source_sha':A,'standalone_beta':'true','private_candidate':'true','publish_release':'false','promote_private':'false','beta_base_run':'52592559354','release_channel':'stable'}}
+          class FakePath:
+              def __init__(self,x): self.p=str(x)
+              def __truediv__(self,q): return FakePath(self.p+'/'+str(q))
+              @property
+              def parent(self): return FakePath(self.p.rsplit('/',1)[0])
+              def is_file(self): return self.p in ('/ws/signed/source-commit.txt','/ws/signed/Phantom.apk','/ws/previous-beta.apk')
+              def read_text(self): return A if self.p=='/ws/signed/source-commit.txt' else json.dumps(event)
+              def open(self,*a): return types.SimpleNamespace(__enter__=lambda:self)
+          def opened(self,*a): 
+              class Stream:
+                  def __enter__(self2): return self
+                  def __exit__(self2,*e): pass
+              return Stream()
+          FakePath.open=opened
+          base=dict(GITHUB_WORKSPACE='/ws',STANDALONE_BETA='true',RUNNER_ENVIRONMENT='github-hosted',GITHUB_REPOSITORY='georg1995105-hash/Phantom',GITHUB_REF='refs/heads/main',GITHUB_EVENT_PATH='/event')
+          replay=dict(base,GITHUB_WORKFLOW_REF='georg1995105-hash/Phantom/.github/workflows/qa-signed-083-replay.yml@refs/heads/main',GITHUB_EVENT_NAME='workflow_dispatch',GITHUB_ACTOR='georg1995105-hash',GITHUB_TRIGGERING_ACTOR='georg1995105-hash')
+          def check(env,wrong=None):
+              def digest(f,_):
+                  d='604ad531205eacffb6153d14a585a2c93c87048b40a69fcdc491ab720c1b4727' if f.p.endswith('signed/Phantom.apk') else '89a2a3446f29a128a5585472e7d65df674ed3e88dbaaa0b0b82e6b6f889e6892'
+                  return types.SimpleNamespace(hexdigest=lambda:'0'*64 if wrong and f.p.endswith(wrong) else d)
+              g=dict(Path=FakePath,json=json,os=types.SimpleNamespace(environ=env),hashlib=types.SimpleNamespace(file_digest=digest))
+              exec(compiled,g);return g['beta083_public_fixture_enabled']()
+          assert check(base)
+          event['inputs']['publish_release']='true'; assert not check(base)
+          event={'inputs':None}
+          assert check(replay)
+          for key,val in (('GITHUB_ACTOR','not-owner'),('GITHUB_TRIGGERING_ACTOR','not-owner'),('GITHUB_EVENT_NAME','push'),('GITHUB_REF','refs/heads/qa'),('RUNNER_ENVIRONMENT','self-hosted'),('STANDALONE_BETA','false')):
+              assert not check(dict(replay,**{key:val})),key
+          for art in ('signed/Phantom.apk','previous-beta.apk'): assert not check(replay,art)
+          event={'inputs':{'unwanted':'data'}}; assert not check(replay)
+          print('REPLAY_OWNER_EXACT_HASHES_WRONG_ACTOR_REF_RUNNER_INPUT_NEGATIVES_OK')
+          PY
