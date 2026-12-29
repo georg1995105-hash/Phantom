@@ -110,6 +110,54 @@ def verify_tun_transfer(host="198.18.0.1"):
           flush=True)
 
 
+def owner_detour_profile(link):
+    # The disposable peer is the existing signed XHTTP test fixture. Keep
+    # the payload route on VLESS; freedom only opens the remote transport.
+    from urllib.parse import urlsplit, parse_qs
+    peer = urlsplit(link)
+    args = parse_qs(peer.query)
+    assert peer.scheme == "vless" and peer.hostname and peer.port and peer.username
+    assert args["type"] == ["xhttp"] and args["security"] == ["none"]
+    return {
+        "remarks": "OwnerDetour",
+        "inbounds": [{"tag": "client", "protocol": "socks"}],
+        "outbounds": [
+            {"tag": "proxy", "protocol": "vless",
+             "settings": {"vnext": [{"address": peer.hostname, "port": peer.port,
+                                     "users": [{"id": peer.username, "encryption": "none"}]}]},
+             "streamSettings": {"network": "xhttp", "security": "none",
+                                "xhttpSettings": {"path": args["path"][0]},
+                                "sockopt": {"dialerProxy": "transport-direct"}}},
+            {"tag": "transport-direct", "protocol": "freedom", "settings": {"domainStrategy": "AsIs"}},
+            {"tag": "block", "protocol": "blackhole"},
+        ],
+        "routing": {"rules": [{"type": "field", "inboundTag": ["client"], "outboundTag": "proxy"}]},
+    }
+
+
+def signed_old_detour(previous, profile):
+    compact = json.dumps(profile, separators=(",", ":"), ensure_ascii=False)
+    # JSONObject.toString() preserves the object ordering; Android's JSON
+    # implementation may escape the literal slash in the XHTTP path.
+    expected = {hashlib.sha256(v.encode()).hexdigest()
+                for v in (compact, compact.replace("/", r"\/"))}
+    ui("Выбрать сервер OwnerDetour", scroll=True, click=True)
+    adb("shell", "input", "swipe", "540", "600", "540", "1680", "350")
+    ui("Связь не подтверждена")
+    deadline = time.monotonic() + 65
+    while time.monotonic() < deadline:
+        state, tun = snapshot()
+        since = int(state.get("vpn_connected_since_elapsed") or 0)
+        ref = state.get("vpn_last_profile_ref")
+        if tun and state.get("vpn_status") == "degraded" and since > previous[0] and ref in expected:
+            assert adb("shell", "id", "-u").strip() == "2000"
+            verify_tun_transfer()
+            print("BETA_081_SIGNED_OLD_DETOUR status=degraded real_TUN=true", flush=True)
+            return since, ref
+        time.sleep(1)
+    raise AssertionError("Signed .80 must reproduce the verified detour regression on exactly the imported profile")
+
+
 def snapshot():
     # Only the disposable emulator's VPN state and interface names need root.
     # Never print preference contents. Data probes run as the independent shell UID.
@@ -172,6 +220,12 @@ if not peers.is_file():
     peers = Path("app/src/androidTest/assets/peers.json")
 fixture = json.loads(peers.read_text())["VLESS-XHTTP"]
 beta_upgrade = STANDALONE and Path("previous-beta.apk").is_file()
+beta_081 = STANDALONE and Path("signed/source-commit.txt").read_text().strip() == "9cd1cdbd082c2bf1e3a371dfe02098e2b9b432d8"
+if beta_081:
+    assert beta_upgrade and Path("beta-base/source-commit.txt").read_text().strip() == "b486739fe65b072eff43264fc99c823c12683592"
+    with Path("previous-beta.apk").open("rb") as previous_signed:
+        assert hashlib.file_digest(previous_signed, "sha256").hexdigest() == "1f07252724e5bb4909a3fabd0e8cb8269d2df705b9a2f972f86bf0ab0ffe7f3f"
+    detour = owner_detour_profile(fixture)
 install("previous.apk", "-g")
 old, previous = installed(MAIN)
 if STANDALONE:
@@ -193,6 +247,10 @@ if STANDALONE:
 adb("shell", "appops", "set", PKG, "ACTIVATE_VPN", "allow")
 if beta_upgrade:
     profiles = [fixture + "#" + label for label in ("PersonalUpgrade", "SwitchPeer")]
+    if beta_081:
+        # Import the exact detour once on the original signed .80 installation;
+        # it must survive in-place replacement rather than be re-imported.
+        profiles.append(detour)
     adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY, "-a", "android.intent.action.SEND",
                              "-t", "text/plain", "--es", "android.intent.extra.TEXT", json.dumps(profiles)]))
 else:
@@ -210,6 +268,12 @@ beta_080 = STANDALONE and Path("signed/source-commit.txt").read_text().strip() =
 if beta_080:
     assert target_code == 107 and beta_upgrade and baseline == (106, "0.3.79"), "Expected the verified previous personal Beta"
     before_beta_080_identity = same_install_identity(PKG)
+if beta_081:
+    assert target_code == 108 and baseline == (107, "0.3.80"), "Expected the exact previously delivered personal Beta"
+    before_beta_081_identity = same_install_identity(PKG)
+    old_detour = signed_old_detour(before, detour)
+    ui("Выбрать сервер PersonalUpgrade", scroll=True, click=True)
+    before = active((old_detour[0], hashlib.sha256((fixture + "#PersonalUpgrade").encode()).hexdigest()))
 if ipc_upgrade:
     assert baseline == (103, "0.3.76"), "Official .76 must already be installed"
     before_identity = same_install_identity(PKG)
@@ -241,6 +305,10 @@ if beta_080:
     assert (code, version) == (107, "0.3.80")
     assert same_install_identity(PKG) == before_beta_080_identity, "Private Beta installation identity changed"
     print("BETA_080_SIGNED_IDENTITY same_UID=true same_firstInstallTime=true", flush=True)
+if beta_081:
+    assert (code, version) == (108, "0.3.81")
+    assert same_install_identity(PKG) == before_beta_081_identity, "Private .81 installation identity changed"
+    print("BETA_081_SIGNED_IDENTITY same_UID=true same_firstInstallTime=true", flush=True)
 if beta_upgrade:
     assert code > baseline[0]
     print("Active Phantom Beta upgrade", baseline, "to", version, code, flush=True)
@@ -270,6 +338,7 @@ diagnostic_versions = {
     "5c6f66e49f6f57270c6541c8f4f8973acf365007": (105, "0.3.78"),
     "b6ce5c59c9d8c743cc85eab4effb359bf9d1a79f": (106, "0.3.79"),
     "b486739fe65b072eff43264fc99c823c12683592": (107, "0.3.80"),
+    "9cd1cdbd082c2bf1e3a371dfe02098e2b9b432d8": (108, "0.3.81"),
 }
 if STANDALONE and (expected_beta := diagnostic_versions.get(Path("signed/source-commit.txt").read_text().strip())):
     assert (code, version) == expected_beta
@@ -296,7 +365,16 @@ if STANDALONE and (expected_beta := diagnostic_versions.get(Path("signed/source-
     assert active() == resumed, "Network check changed the active VPN session"
     print("BETA_DIAGNOSTICS verified profile-only action, return, same session and TUN transfer", flush=True)
 if beta_upgrade:
-    timed_switches(version, resumed)
+    switched = timed_switches(version, resumed)
+    if beta_081:
+        # Select the identical old imported detour, now strictly confirmed.
+        ui("Выбрать сервер OwnerDetour", scroll=True, click=True)
+        corrected = active((switched[0], old_detour[1]))
+        adb("shell", "input", "swipe", "540", "600", "540", "1680", "350")
+        ui("Подключено")
+        assert same_install_identity(PKG) == before_beta_081_identity
+        assert corrected[1] == old_detour[1]
+        print("BETA_081_SIGNED_DETOUR_AB oldDegraded=true newConnected=true sameProfile=true tx=1048576 rx=1048576", flush=True)
 ui("Отключить VPN", click=True)
 ui("Отключено")
 for _ in range(20):
