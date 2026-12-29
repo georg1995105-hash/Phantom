@@ -332,13 +332,30 @@ class WideHomeDashboardUiTest {
                     } }
                 }
             }
+            // Establish the exact same real non-touch remote-ready precondition as
+            // tvHomeExitsTouchModeBeforeGivingThePowerButtonRemoteFocus. The
+            // initial focus effect may still be waiting for window focus.
+            val power = hasContentDescription("Подключить VPN")
+            compose.waitUntil(5_000) {
+                compose.onAllNodes(power and isFocused()).fetchSemanticsNodes().size == 1
+            }
+            compose.onNode(power).assertIsFocused()
+            android.util.Log.i("PhantomTvFocusProof", "INITIAL_POWER_FOCUSED")
             val target = hasTestTag("favorite:focus-owner:focus-3")
             compose.onNode(hasScrollAction()).performScrollToNode(target)
-            compose.onNode(target).performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.RequestFocus) { it() }
-            compose.onNode(target).assertIsFocused().performClick()
+            compose.onNode(target).performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.RequestFocus) {
+                assertTrue("Favorite rejected initial remote focus", it())
+            }
+            compose.onNode(target).assertIsFocused()
+            android.util.Log.i("PhantomTvFocusProof", "FAVORITE_FOCUSED_BEFORE_MOVE")
+            // Reorder with the physical remote key pathway, not a semantics click.
+            compose.onNode(target).performKeyInput {
+                pressKey(androidx.compose.ui.input.key.Key.DirectionCenter)
+            }
             compose.waitForIdle()
             compose.onNode(target).assertIsFocused()
             compose.runOnIdle { assertEquals(setOf("focus-owner:focus-3"), favorites) }
+            android.util.Log.i("PhantomTvFocusProof", "FAVORITE_FOCUSED_AFTER_MOVE")
             // The next real remote press must reach the same control after
             // reordering, and removing the favourite moves it back again.
             compose.onNode(target).performKeyInput {
@@ -347,6 +364,7 @@ class WideHomeDashboardUiTest {
             compose.waitForIdle()
             compose.onNode(target).assertIsFocused()
             compose.runOnIdle { assertEquals(emptySet<String>(), favorites) }
+            android.util.Log.i("PhantomTvFocusProof", "FAVORITE_FOCUSED_AFTER_RETURN")
         }
     }
 
