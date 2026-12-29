@@ -19,7 +19,7 @@ import uuid
 
 
 HANDOVER_FIXTURE = os.environ.get("PHANTOM_HANDOVER_FIXTURE") == "1"
-CHECK_HOSTS = ("www.gstatic.com", "cp.cloudflare.com", "example.com")
+CHECK_HOSTS = ("www.gstatic.com", "cp.cloudflare.com", "example.com", "raw.githubusercontent.com", "github.com")
 
 
 def provider_balance(uid, host, port, stream):
@@ -116,6 +116,8 @@ def prepare(directory, xray, singbox):
         if name == "VLESS-XHTTP":
             inbound["tag"] = "provider-xhttp"
             balance = provider_balance(uid, host, port, stream)
+        elif name == "VLESS-XHTTP-REALITY":
+            inbound["tag"] = "provider-xhttp-reality"
         elif HANDOVER_FIXTURE and name == "VLESS-XHTTP-H3":
             inbound["tag"] = "provider-xhttp-h3"
         x_in.append(inbound)
@@ -175,7 +177,7 @@ def prepare(directory, xray, singbox):
                 cases["tuic-fallback-v6"] = link.replace(host, "tuic-v6.phantom.test")
     # All peers bind only to runner loopback. Limit Xray egress to the test
     # origin and, on these inbounds, Phantom's certificate-checked HTTPS probes.
-    probe_tags = ["provider-xhttp"]
+    probe_tags = ["provider-xhttp", "provider-xhttp-reality"]
     if HANDOVER_FIXTURE:
         probe_tags.extend(["provider-xhttp-h3", "provider-hy2"])
     origin_only = {"protocol": "freedom", "settings": {"finalRules": [
@@ -193,7 +195,8 @@ def prepare(directory, xray, singbox):
             {"action": "block"},
         ],
     }}
-    xray_server = {"inbounds": x_in, "outbounds": [origin_only, connectivity, transfer],
+    Probe.subscription_access = directory / "subscription-peer-access.log"
+    xray_server = {"log": {"access": str(Probe.subscription_access), "loglevel": "warning"}, "inbounds": x_in, "outbounds": [origin_only, connectivity, transfer],
                    "routing": {"rules": [
                        {"type": "field", "inboundTag": probe_tags, "network": "tcp",
                         "ip": ["198.18.0.1"], "port": "34301", "outboundTag": "transfer"},
@@ -367,6 +370,17 @@ class Probe(http.server.BaseHTTPRequestHandler):
         self.send_error(400)
 
     def do_GET(self):
+        if self.path == "/SubscriptionRouteCounts":
+            access = Probe.subscription_access
+            rows = access.read_text(errors="replace").splitlines() if access.is_file() else []
+            count = sum(1 for line in rows if "accepted" in line and any(
+                "tcp:" + host + ":443" in line for host in ("raw.githubusercontent.com","github.com")))
+            body = json.dumps({"count": count}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path in ("/HandoverReady", "/HandoverDownload"):
             return self.handover_request()
         if self.path == "/EndpointHoleCounts":
