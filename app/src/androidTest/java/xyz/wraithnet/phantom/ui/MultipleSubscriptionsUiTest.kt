@@ -47,6 +47,7 @@ class MultipleSubscriptionsUiTest {
         val now = System.currentTimeMillis()
         val server = MockWebServer()
         val releaseResponses = CountDownLatch(1)
+        val releaseSecondResponse = CountDownLatch(1)
         // This owner already contains a full JSON profile. A successful
         // refresh must keep JSON rather than exercise a destructive downgrade.
         val refreshedJson = """{"remarks":"Финляндия","outbounds":[{
@@ -54,9 +55,11 @@ class MultipleSubscriptionsUiTest {
             "users":[{"id":"00000000-0000-0000-0000-000000000003"}]}]}}]}"""
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                if (!releaseResponses.await(12, TimeUnit.SECONDS)) {
-                    return MockResponse().setResponseCode(500)
-                }
+                // Both requests must be in flight, but the next UI assertion must
+                // observe the real response for its owner. Never synthesize an
+                // unrelated HTTP 500 because a CI frame happened to be slow.
+                val gate = if (request.path == "/second") releaseSecondResponse else releaseResponses
+                gate.await() // always released in the test's finally block
                 return when (request.path) {
                     "/first" -> MockResponse().setBody("[$refreshedJson]")
                     "/second" -> MockResponse().setResponseCode(503)
@@ -201,8 +204,18 @@ class MultipleSubscriptionsUiTest {
                 compose.awaitVisible(refreshSecond and isEnabled()).performTouchInput { click() }
                 assertEquals("/second", server.takeRequest(8, TimeUnit.SECONDS)?.path)
                 releaseResponses.countDown()
-                compose.awaitVisible(hasText("Ошибка обновления · серверы сохранены"))
+                compose.onNode(hasScrollAction()).performScrollToNode(refreshFirst)
                 compose.awaitVisible(refreshFirst and isEnabled())
+                assertEquals("The first owner must store its own successful response",
+                    JSONObject(refreshedJson).toString(), store.read().first().servers.single().raw)
+                releaseSecondResponse.countDown()
+                compose.onNode(hasScrollAction()).performScrollToNode(refreshSecond)
+                compose.awaitVisible(refreshSecond and isEnabled())
+                val retainedError = hasText("Ошибка обновления · серверы сохранены")
+                // Filtering only the currently composed viewport can miss this
+                // row below the owner header. Use the real scrollable list.
+                compose.onNode(hasScrollAction()).performScrollToNode(retainedError)
+                compose.awaitVisible(retainedError)
                 val subscriptions = store.read()
                 assertEquals(2, subscriptions.size)
                 assertEquals(JSONObject(refreshedJson).toString(), subscriptions.first().servers.single().raw)
@@ -250,6 +263,7 @@ class MultipleSubscriptionsUiTest {
             }
         } finally {
             releaseResponses.countDown()
+            releaseSecondResponse.countDown()
             server.close()
             store.write(saved)
             prefs.edit().putString("selected_subscription_id", oldSub)
