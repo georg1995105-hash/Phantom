@@ -368,7 +368,8 @@ if ipc_upgrade:
 if test_migration:
     assert snapshot()[0].get("beta_apk_updates", "false") == "false", "Legacy beta opt-in survived upgrade"
     print("Legacy beta preference cleared after upgrade", flush=True)
-diagnostic_versions = {\n    "4918afe0e7bd1bf9b587f51059eea6b872b71043": (109, "0.3.82"),
+diagnostic_versions = {
+    "4918afe0e7bd1bf9b587f51059eea6b872b71043": (109, "0.3.82"),
     "5c6f66e49f6f57270c6541c8f4f8973acf365007": (105, "0.3.78"),
     "b6ce5c59c9d8c743cc85eab4effb359bf9d1a79f": (106, "0.3.79"),
     "b486739fe65b072eff43264fc99c823c12683592": (107, "0.3.80"),
