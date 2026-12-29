@@ -255,6 +255,7 @@ object XrayConfigBuilder {
     ): Map<String, String> {
         val tags = original.map { it.optString("tag") }.filter(String::isNotBlank)
         val loopbacks = original.groupBy { it.optString("tag") }.mapNotNull { (tag, entries) ->
+            if (tag.isBlank()) return@mapNotNull null
             val source = entries.singleOrNull() ?: return@mapNotNull null
             val loopback = egressLoopback(source, providerRules, tunTag) ?: return@mapNotNull null
             tag to loopback
@@ -270,12 +271,12 @@ object XrayConfigBuilder {
             val candidates = tags.filter { candidate -> selectors.any(candidate::startsWith) }
             if (candidates.isEmpty() || candidates.any { it !in proven }) continue
 
-            val fallback = (balancer.opt("fallbackTag") as? String).orEmpty().ifEmpty { defaultTag }
-            if (fallback in proven) {
+            val declaredFallback = (balancer.opt("fallbackTag") as? String).orEmpty()
+            if (declaredFallback.ifEmpty { defaultTag } in proven) {
                 accepted[tag] = tag
                 ready.addLast(tag)
             } else {
-                val loopback = loopbacks[fallback] ?: continue
+                val loopback = loopbacks[declaredFallback] ?: continue
                 val next = loopback.exitRule.optString("balancerTag")
                 pending.getOrPut(next) { mutableListOf() }.add(EgressBalancer(balancer, loopback, index))
             }
