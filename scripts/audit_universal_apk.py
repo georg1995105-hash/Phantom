@@ -72,7 +72,57 @@ def elf_metadata(data):
     return bitness, machine, min(alignments), relro_compatible
 
 
-def audit(apk, strict=True):
+def elf_metadata_stream(stream, total):
+    """Same ELF checks while reading only the bounded program-header records."""
+    header = stream.read(64)
+    if len(header) < 64 or header[:4] != bytes((127, 69, 76, 70)) or header[5] != 1:
+        raise ValueError("not a little-endian ELF shared library")
+    bitness=header[4]
+    if bitness not in (1,2):
+        raise ValueError("unsupported ELF class")
+    machine=struct.unpack_from("<H",header,18)[0]
+    if bitness==2:
+        offset=struct.unpack_from("<Q",header,32)[0]
+        entry_size,count=struct.unpack_from("<HH",header,54)
+        align_offset=48
+    else:
+        offset=struct.unpack_from("<I",header,28)[0]
+        entry_size,count=struct.unpack_from("<HH",header,42)
+        align_offset=28
+    required=align_offset+(8 if bitness==2 else 4)
+    if count==0 or count>512 or entry_size<required or offset+entry_size*count>total:
+        raise ValueError("invalid or truncated ELF program-header table")
+    alignments=[];writable_loads=[];relro_segments=[]
+    for i in range(count):
+        stream.seek(offset+i*entry_size)
+        data=stream.read(required)
+        if len(data)!=required:
+            raise ValueError("truncated ELF program headers")
+        kind=struct.unpack_from("<I",data,0)[0]
+        if kind==1:
+            fmt="<Q" if bitness==2 else "<I"
+            address_offset=8 if bitness==2 else 4
+            address_format="<QQ" if bitness==2 else "<II"
+            file_offset,address=struct.unpack_from(address_format,data,address_offset)
+            alignment=struct.unpack_from(fmt,data,align_offset)[0]
+            if alignment and (file_offset-address)%alignment:
+                raise ValueError("PT_LOAD file and virtual addresses differ modulo alignment")
+            alignments.append(alignment)
+            if bitness==2 and struct.unpack_from("<I",data,4)[0]&2:
+                size=struct.unpack_from("<Q",data,40)[0]
+                writable_loads.append((address,address+size))
+        elif bitness==2 and kind==0x6474E552:
+            address=struct.unpack_from("<Q",data,16)[0]
+            size=struct.unpack_from("<Q",data,40)[0]
+            relro_segments.append((address,address+size))
+    if not alignments:
+        raise ValueError("no ELF PT_LOAD segments")
+    relro_compatible=all(end%16384==0 or not any(load_start<=start and end<load_end for load_start,load_end in writable_loads)
+                         for start,end in relro_segments)
+    return bitness,machine,min(alignments),relro_compatible
+
+
+def audit(apk, strict=True, stream_elf=False):
     problems = []
     found = collections.defaultdict(set)
     total_payload = 0
@@ -93,7 +143,11 @@ def audit(apk, strict=True):
             total_payload += member.file_size
             total_packed += member.compress_size
             try:
-                elf_class, machine, alignment, relro_compatible = elf_metadata(archive.read(member))
+                if stream_elf:
+                    with archive.open(member) as native:
+                        elf_class, machine, alignment, relro_compatible = elf_metadata_stream(native, member.file_size)
+                else:
+                    elf_class, machine, alignment, relro_compatible = elf_metadata(archive.read(member))
                 if (elf_class, machine) != ABIS[abi]:
                     problems.append(f"{name}: ELF class/CPU mismatch ({elf_class}, {machine})")
                 if strict and elf_class == 2 and alignment < 16384:
@@ -124,6 +178,7 @@ if __name__ == "__main__":
     parser.add_argument("apk")
     parser.add_argument("--report-only", action="store_true",
                         help="temporary diagnostic: report 16 KiB findings without failing")
+    parser.add_argument("--stream-elf", action="store_true", help="bounded memory for large personal Beta")
     args = parser.parse_args()
-    if not audit(args.apk, strict=not args.report_only):
+    if not audit(args.apk, strict=not args.report_only, stream_elf=args.stream_elf):
         sys.exit(1)
