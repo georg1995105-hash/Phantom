@@ -42,6 +42,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import xyz.wraithnet.phantom.service.PhantomVpnService
 import xyz.wraithnet.phantom.service.PhantomQuickTileService
+import xyz.wraithnet.phantom.service.startVpnCommand
 import xyz.wraithnet.phantom.ui.home.HomeScreen
 import xyz.wraithnet.phantom.ui.theme.PhantomTheme
 import xyz.wraithnet.phantom.ui.theme.PhantomThemeMode
@@ -284,7 +285,7 @@ class MainActivity : ComponentActivity() {
                 }
                 // STOP or a newer selection wins even if encrypting a large profile was slow.
                 if (generation != commandGeneration) return@launch
-                ContextCompat.startForegroundService(this@MainActivity, command)
+                startVpnCommand(this@MainActivity, command)
             } catch (cancel: CancellationException) { throw cancel }
             catch (error: Exception) {
                 if (generation == commandGeneration) {

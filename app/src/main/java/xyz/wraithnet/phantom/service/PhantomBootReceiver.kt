@@ -8,7 +8,6 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.SystemClock
 import android.provider.Settings
-import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -35,7 +34,7 @@ class PhantomBootReceiver : BroadcastReceiver() {
         if (!VpnBootPolicy.mayStart(prefs.getBoolean(VpnBootPolicy.PREF_KEY, false),
                 !profile.isNullOrBlank(), VpnBootPolicy.authorized(context))) return
         runCatching {
-            ContextCompat.startForegroundService(context, Intent(context, PhantomVpnService::class.java)
+            startVpnCommand(context, Intent(context, PhantomVpnService::class.java)
                 .setAction(PhantomVpnService.ACTION_BOOT_START))
         }
     }
@@ -161,9 +160,9 @@ internal object UpdateRecovery {
             }
             failure = "Android отклонил запуск службы VPN"
             val started = runCatching {
-                ContextCompat.startForegroundService(context, Intent(context, PhantomVpnService::class.java)
-                    .setAction(PhantomVpnService.ACTION_UPDATE_RESUME)) != null
-            }.getOrDefault(false)
+                startVpnCommand(context, Intent(context, PhantomVpnService::class.java)
+                    .setAction(PhantomVpnService.ACTION_UPDATE_RESUME))
+            }.isSuccess
             if (started) {
                 dispatchedAt = now
                 report(if (foreground)

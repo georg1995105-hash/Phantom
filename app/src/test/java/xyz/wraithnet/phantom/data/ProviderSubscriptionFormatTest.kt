@@ -107,6 +107,19 @@ class ProviderSubscriptionFormatTest {
         }
     }
 
+    @Test fun unnamedJsonProfileKeepsItsIdentityWhenMixedFeedIsReordered() {
+        val full = config("ignored").apply { remove("remarks") }
+        val link = "vless://id@192.0.2.1:443#FI"
+        val original = SubscriptionParser.parse(JSONArray().put(full).put(link).toString())
+        val reordered = SubscriptionParser.parse(JSONArray().put(link).put(full).toString())
+        assertNotEquals(original.servers.first().name, reordered.servers.last().name)
+        ProviderSubscriptionFormat.requirePreserved(original, reordered.servers)
+        assertThrows(IllegalArgumentException::class.java) {
+            ProviderSubscriptionFormat.requirePreserved(
+                original, SubscriptionParser.parse(JSONArray().put(config("Сервер 1")).put(link).toString()).servers)
+        }
+    }
+
     @Test fun mixedThirdPartyLinksAndBase64RemainUsableWithoutAJsonEndpoint() {
         val text = "vless://id@192.0.2.1:443#A\n" +
             "hysteria2://secret@192.0.2.2:443#B\n" +

@@ -62,16 +62,24 @@ class UniversalSubscriptionImportTest {
         assertTrue(subscription.servers.all { ProtocolSupport.isSupported(it.scheme) })
     }
 
-    @Test fun undecodableVmessAndShadowsocksCannotReplaceAWorkingFeed() {
-        val broken = listOf("vmess://%%%#DE", "ss://broken#DE")
+    @Test fun brokenVmessAndShadowsocksCannotReplaceAWorkingFeed() {
+        fun b64(value: String) = Base64.getEncoder().encodeToString(value.toByteArray())
+        val broken = listOf(
+            "vmess://%%%#DE",
+            "vmess://" + b64("{}"),
+            "vmess://" + b64("""{"add":"vm.example","id":"123","net":"quic"}"""),
+            "vmess://" + b64("""{"add":"vm.example","id":"123","port":65536}"""),
+            "ss://broken#DE",
+            "ss://bogus:secret@example.com:8388",
+        )
         for (line in broken) {
             assertThrows(IllegalArgumentException::class.java) { SubscriptionParser.parse(line) }
         }
-        fun b64(value: String) = Base64.getEncoder().encodeToString(value.toByteArray())
         val good = listOf(
             "vmess://" + b64("""{"add":"vm.example","id":"123","ps":"DE"}"""),
             "ss://" + b64("aes-256-gcm:secret") + "@ss.example:8388",
             "ss://" + b64("aes-256-gcm:secret@legacy.example:8388"),
+            "ss://" + b64("aead_chacha20_poly1305:secret") + "@ss.example:8388",
             vless,
         )
         val feed = b64((broken + good).joinToString("\n"))

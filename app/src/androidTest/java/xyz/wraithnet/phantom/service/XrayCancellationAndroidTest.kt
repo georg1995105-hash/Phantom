@@ -16,7 +16,12 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import xyz.wraithnet.phantom.BuildConfig
+import xyz.wraithnet.phantom.data.ActiveVpnSubscriptionProxy
+import xyz.wraithnet.phantom.data.ServerProfile
+import xyz.wraithnet.phantom.data.Subscription
+import xyz.wraithnet.phantom.data.SubscriptionStore
 import java.net.Socket
+import java.util.UUID
 
 /** Fault injection runs only in debug; the same service/TUN/IPC path is used in release. */
 @RunWith(AndroidJUnit4::class)
@@ -88,6 +93,11 @@ class XrayCancellationAndroidTest {
         assumeTrue("Requires loopback CI protocol peers", "peers.json" in instrumentation.context.assets.list("").orEmpty())
         val peers = JSONObject(instrumentation.context.assets.open("peers.json").bufferedReader().use { it.readText() })
         val raw = peers.getString("VLESS-XHTTP") + "#Germany-XHTTP-FaultProbe"
+        val replacement = ServerProfile("settings-retry", "France-XHTTP-SettingsRetry", "vless",
+            raw = raw.substringBefore('#') + "#France-XHTTP-SettingsRetry")
+        val owner = Subscription(UUID.randomUUID().toString(), "Settings retry", "https://settings-retry.invalid",
+            listOf(replacement))
+        val store = SubscriptionStore(context)
         val prefs = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
         val oldMode = prefs.getString("app_route_mode", null)
         val oldPackages = prefs.getStringSet("app_route_packages", null)?.toSet()
@@ -134,13 +144,69 @@ class XrayCancellationAndroidTest {
                 current.blocking && current.status == PhantomVpnService.STATUS_DEGRADED
             }
             assertBlocked()
+            // A rejected replacement must not leave the old recovery timer
+            // stale or change the protected session's profile.
+            val rejected = java.util.concurrent.CountDownLatch(1)
+            val receiver = object : android.content.BroadcastReceiver() {
+                override fun onReceive(receiverContext: Context?, event: Intent?) {
+                    if (event?.getStringExtra(PhantomVpnService.EXTRA_ERROR)
+                        ?.contains("Сохранённый профиль VPN недоступен") == true) rejected.countDown()
+                }
+            }
+            androidx.core.content.ContextCompat.registerReceiver(context, receiver,
+                android.content.IntentFilter(PhantomVpnService.ACTION_STATUS),
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
+            try {
+                context.startService(Intent(context, PhantomVpnService::class.java)
+                    .setAction(PhantomVpnService.ACTION_START)
+                    .putExtra(PhantomVpnService.EXTRA_PROFILE_REF, "0".repeat(64)))
+                assertTrue("Missing profile not rejected",
+                    rejected.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                assertTrue(VpnRuntimeBridge.snapshot(context).blocking)
+                assertBlocked()
+            } finally {
+                context.unregisterReceiver(receiver)
+            }
             await(35_000, "Owned Xray process did not recover within the bounded retry window") {
                 pid() > 0 && pid() != activePid &&
                     VpnRuntimeBridge.snapshot(context).status == PhantomVpnService.STATUS_CONNECTED
             }
+            assertEquals(live.profileDigest, VpnRuntimeBridge.snapshot(context).profileDigest)
+            assertTunTransfer()
+
+            store.update { it + owner }
+            val previousPid = pid()
+            assertTrue("Xray missing before the second crash", previousPid > 0 && previousPid != Process.myPid())
+            Process.killProcess(previousPid)
+            await(4_000, "Second Xray death did not retain TUN") {
+                VpnRuntimeBridge.snapshot(context).blocking
+            }
+            val keepActive = prefs.all["keep_active"] as? Boolean
+            try {
+                assertTrue(prefs.edit().putString("keep_active", "wrong-type-for-test").commit())
+                start(replacement.raw)
+                await(8_000, "Explicit replacement did not report the settings failure") {
+                    val current = VpnRuntimeBridge.snapshot(context)
+                    current.blocking && current.error.contains("настройки VPN недоступны")
+                }
+                assertBlocked()
+            } finally {
+                val restore = prefs.edit()
+                if (keepActive == null) restore.remove("keep_active")
+                else restore.putBoolean("keep_active", keepActive)
+                assertTrue(restore.commit())
+            }
+            await(35_000, "Explicit replacement was not retried") {
+                val current = VpnRuntimeBridge.snapshot(context)
+                current.status == PhantomVpnService.STATUS_CONNECTED && !current.blocking
+            }
+            val expectedDigest = ActiveVpnSubscriptionProxy.digestForProfile(replacement.raw)
+            assertEquals("Retry returned to the previous profile",
+                expectedDigest, VpnRuntimeBridge.snapshot(context).profileDigest)
             assertTunTransfer()
         } finally {
             runCatching { stop() }
+            store.update { items -> items.filterNot { it.id == owner.id } }
             assertTrue(prefs.edit().putString("app_route_mode", oldMode)
                 .putStringSet("app_route_packages", oldPackages).commit())
         }

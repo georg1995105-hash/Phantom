@@ -24,7 +24,14 @@ internal object SubscriptionRefresh {
             since > 0L && live.connectedSince == since && digest != null && live.profileDigest == digest) {
             "VPN сменился во время обновления"
         }
-        return VpnRuntimeBridge.routeForDigest(context, digest)
+        val route = VpnRuntimeBridge.routeForDigest(context, digest)
             ?: error("VPN сменился во время обновления")
+        // A reconnect can publish new credentials for the same profile.
+        val confirmed = VpnRuntimeBridge.snapshot(context)
+        check(confirmed.available && !confirmed.blocking && confirmed.running &&
+            confirmed.connectedSince == since && confirmed.profileDigest == digest) {
+            "VPN сменился во время обновления"
+        }
+        return route
     }
 }

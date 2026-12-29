@@ -5,7 +5,6 @@ import android.content.Intent
 import android.net.VpnService
 import android.os.Bundle
 import android.widget.Toast
-import androidx.core.content.ContextCompat
 import xyz.wraithnet.phantom.MainActivity
 
 /** Non-exported fallback when an OEM disallows FGS dispatch directly from TileService. */
@@ -25,7 +24,7 @@ class PhantomTileActionActivity : Activity() {
                     .setAction(PhantomQuickTileService.ACTION_CONNECT_FROM_TILE)
                     .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
             } else {
-                ContextCompat.startForegroundService(this, Intent(this, PhantomVpnService::class.java)
+                startVpnCommand(this, Intent(this, PhantomVpnService::class.java)
                     .setAction(PhantomVpnService.ACTION_TILE_TOGGLE))
             }
         } catch (_: Exception) {

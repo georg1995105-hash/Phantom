@@ -2,6 +2,7 @@ package xyz.wraithnet.phantom.data
 
 import org.junit.Assert.*
 import org.junit.Test
+import org.json.JSONObject
 
 class PhantomUpdatesVersionTest {
     @Test fun automaticInstallRequiresConfirmedIdleVpn() {
@@ -12,12 +13,45 @@ class PhantomUpdatesVersionTest {
         }
     }
 
+    @Test fun automaticCommitHonoursInterveningOffersAndTheBlockingTunnel() {
+        val now = 100_000_000L
+        assertTrue(PhantomUpdates.automaticInstallSafe("disconnected", true, now = now))
+        assertFalse(PhantomUpdates.automaticInstallSafe("disconnected", true, blocking = true))
+        assertFalse(PhantomUpdates.automaticInstallSafe("disconnected", true, lastShown = now, now = now + 1))
+        assertTrue(PhantomUpdates.automaticInstallSafe("disconnected", true,
+            lastShown = now, now = now + UpdatePromptPolicy.INTERVAL_MS))
+    }
+
     @Test fun deltaNetworkFailureIsDistinctFromInvalidPatch() {
         assertTrue(PhantomUpdates.retryDeltaAfter(java.io.IOException("connection lost")))
         assertTrue(PhantomUpdates.retryDeltaAfter(PhantomHttp.HttpStatusException(503)))
         assertTrue(PhantomUpdates.retryDeltaAfter(PhantomHttp.HttpStatusException(429)))
         assertFalse(PhantomUpdates.retryDeltaAfter(PhantomHttp.HttpStatusException(404)))
         assertFalse(PhantomUpdates.retryDeltaAfter(IllegalArgumentException("invalid digest")))
+    }
+
+    @Test fun committedSessionMatchesOnlyTheRecordedCandidate() {
+        val release = PhantomRelease("0.3.37", "", "a".repeat(64), 2000L, "")
+        val legacy = JSONObject().put("version", release.version).put("sha256", release.sha256)
+        val record = JSONObject(legacy.toString()).put("sessionId", 10)
+        assertTrue(PhantomUpdates.matchesInstallerSession(record, 10, release))
+        assertFalse(PhantomUpdates.matchesInstallerSession(record, 11, release))
+        assertFalse(PhantomUpdates.matchesInstallerSession(record, 10, release.copy(version = "0.3.38")))
+        assertFalse(PhantomUpdates.matchesInstallerSession(record, 10, release.copy(sha256 = "b".repeat(64))))
+        assertFalse(PhantomUpdates.matchesInstallerSession(legacy, 10, release))
+        assertFalse(PhantomUpdates.matchesInstallerSession(null, 10, release))
+    }
+
+    @Test fun staleInstallerCallbacksCannotAlterTheCurrentSession() {
+        assertTrue(PhantomUpdates.acceptsInstallerResult(10, 10, 10))
+        assertTrue(PhantomUpdates.acceptsInstallerResult(10, null, 10))
+        assertTrue(PhantomUpdates.acceptsInstallerResult(10, 10, null))
+        assertFalse(PhantomUpdates.acceptsInstallerResult(11, 10, 10))
+        assertFalse(PhantomUpdates.acceptsInstallerResult(11, 11, 10))
+        assertFalse(PhantomUpdates.acceptsInstallerResult(11, null, null))
+        assertFalse(PhantomUpdates.acceptsInstallerResult(null, 10, 10))
+        assertTrue(PhantomUpdates.acceptsInstallerResult(null, 10, null))
+        assertTrue(PhantomUpdates.acceptsInstallerResult(null, null, null))
     }
 
     @Test fun committedSessionWithoutConfirmationIsNotReportedSuccessful() {

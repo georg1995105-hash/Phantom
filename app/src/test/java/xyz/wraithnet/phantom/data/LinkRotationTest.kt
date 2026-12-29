@@ -47,7 +47,7 @@ class LinkRotationTest {
         val after = refresh(a, parse(other, rotated))
         assertEquals(a.servers.map { it.id }.reversed(), after.servers.map { it.id })
         fun vmess(host: String): String {
-            val json = """{"ps":"DE","add":"$host","port":443}"""
+            val json = """{"ps":"DE","add":"$host","port":443,"id":"fixture"}"""
             return "vmess://" + java.util.Base64.getEncoder().encodeToString(json.toByteArray()) + "#%20"
         }
         val before = parse(vmess("one.example"))

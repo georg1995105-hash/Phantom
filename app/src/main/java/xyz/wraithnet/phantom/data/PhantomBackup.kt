@@ -159,17 +159,32 @@ object PhantomBackup {
     fun merge(existing: JSONArray, incoming: JSONArray): JSONArray {
         verifySubscriptions(existing)
         verifySubscriptions(incoming)
-        val result = mutableListOf<JSONObject>()
-        for (i in 0 until existing.length()) result.add(existing.getJSONObject(i))
+        val result = MutableList(existing.length()) { existing.getJSONObject(it) }
+        // Match against the original collection. One replacement must not hide
+        // a conflict with the next record, regardless of the archive order.
+        val byId = result.indices.groupBy { result[it].getString("id") }
+        val bySource = result.indices.groupBy { result[it].getString("source").trim() }
+        val ids = mutableSetOf<String>()
+        val sources = mutableSetOf<String>()
+        val replaced = mutableSetOf<Int>()
         for (i in 0 until incoming.length()) {
             val next = incoming.getJSONObject(i)
             val id = next.getString("id")
             val source = next.getString("source").trim()
-            val index = result.indexOfFirst {
-                it.getString("id") == id ||
-                    (source.isNotBlank() && it.getString("source").trim() == source)
+            require(ids.add(id) && (source.isBlank() || sources.add(source))) {
+                "В архиве повторяются подписки. Проверьте копию."
             }
-            if (index >= 0) result[index] = next else result.add(next)
+            val matches = byId[id].orEmpty() +
+                if (source.isBlank()) emptyList() else bySource[source].orEmpty()
+            if (matches.isEmpty()) {
+                result.add(next)
+            } else {
+                val index = matches.first()
+                require(matches.all { it == index } && replaced.add(index)) {
+                    "Подписки в архиве неоднозначно совпадают с сохранёнными. Проверьте копию."
+                }
+                result[index] = next
+            }
         }
         return JSONArray(result).also { verifySubscriptions(it) }
     }

@@ -54,6 +54,38 @@ class PhantomBackupTest {
         assertEquals("two", merged.getJSONObject(0).getString("id"))
     }
 
+    @Test fun mergeRejectsAmbiguousOwnersAndDuplicatesInEitherOrder() {
+        val a = subscription("a", "https://example.org/a")
+        val b = subscription("b", "https://example.org/b")
+        val crossed = subscription("b", " https://example.org/a ")
+        for (local in listOf(listOf(a, b), listOf(b, a))) {
+            assertThrows(IllegalArgumentException::class.java) {
+                PhantomBackup.merge(JSONArray(local), JSONArray().put(crossed))
+            }
+            // Both new rows target the same original, by source and by ID.
+            assertThrows(IllegalArgumentException::class.java) {
+                PhantomBackup.merge(JSONArray().put(crossed), JSONArray(local))
+            }
+        }
+        for (row in listOf(a, b)) {
+            assertThrows(IllegalArgumentException::class.java) {
+                PhantomBackup.merge(JSONArray(), JSONArray().put(row).put(crossed))
+            }
+        }
+    }
+
+    @Test fun blankSourcesAreNotIdentitiesAndExactReplacementsKeepTheirSlot() {
+        val a = subscription("a", "")
+        val b = subscription("b", " ")
+        val c = subscription("c", "https://example.org/c")
+        val update = subscription("c", "https://example.org/c").put("title", "Updated")
+        val result = PhantomBackup.merge(JSONArray().put(a).put(c), JSONArray().put(b).put(update))
+        assertEquals(3, result.length())
+        assertEquals("a", result.getJSONObject(0).getString("id"))
+        assertEquals("Updated", result.getJSONObject(1).getString("title"))
+        assertEquals("b", result.getJSONObject(2).getString("id"))
+    }
+
     @Test fun rejectsWrongFormatAndMalformedProfiles() {
         assertThrows(IllegalArgumentException::class.java) {
             PhantomBackup.parse("""{"format":"something-else","version":1,"settings":{},"subscriptions":[]}""")

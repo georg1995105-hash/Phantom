@@ -4,6 +4,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class UpdatePromptPolicyTest {
+    @Test fun allTransientFailuresShareTheSamePeriodicRetryLimit() {
+        for (attempt in 0..2) assertTrue(UpdatePromptPolicy.canRetry(attempt))
+        assertFalse(UpdatePromptPolicy.canRetry(3))
+        assertFalse(UpdatePromptPolicy.canRetry(4))
+    }
+
     @Test fun firstOfferIsImmediateButRepeatedOffersWaitTwentyFourHours() {
         val first = 1_000_000L
         assertTrue(UpdatePromptPolicy.shouldShow(first, 0))

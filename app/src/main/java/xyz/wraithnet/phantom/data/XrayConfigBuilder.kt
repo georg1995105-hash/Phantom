@@ -155,7 +155,7 @@ object XrayConfigBuilder {
 
     /**
      * A separate diagnostic inbound cannot count a provider direct exception as VPN proof.
-     * Normal TUN and subscription requests retain the original routing verbatim.
+     * Normal TUN requests retain the original routing verbatim.
      * Ambiguous balancers that can select freedom are deliberately unconfirmed.
      */
     internal fun withProxyEgressCheck(config: String, port: Int, password: String): String {
@@ -256,7 +256,7 @@ object XrayConfigBuilder {
 
         return when (profile.scheme.lowercase()) {
             "vless" -> vless(profile.raw)
-            "vmess" -> vmess(profile.raw)
+            "vmess" -> vmess(ShareLinkCodec.vmess(profile.raw))
             "trojan" -> trojan(profile.raw)
             "ss" -> shadowsocks(profile.raw)
             "hysteria", "hysteria2", "hy2" -> hysteria2(profile.raw)
@@ -536,8 +536,7 @@ object XrayConfigBuilder {
         return addStream(outbound, query)
     }
 
-    private fun vmess(raw: String): JSONObject {
-        val json = ShareLinkCodec.vmess(raw)
+    internal fun vmess(json: JSONObject): JSONObject {
         val query = mapOf(
             "type" to json.optString("net", "tcp"),
             "security" to json.optString("tls"),

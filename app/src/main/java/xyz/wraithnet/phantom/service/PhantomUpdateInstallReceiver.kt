@@ -13,16 +13,20 @@ import android.content.pm.PackageManager
 import android.os.Build
 import xyz.wraithnet.phantom.R
 import kotlinx.coroutines.flow.MutableStateFlow
+import xyz.wraithnet.phantom.data.PhantomUpdates
 import xyz.wraithnet.phantom.data.VpnEventLog
 
 /** OS callback for an already verified self-update. */
 class PhantomUpdateInstallReceiver : BroadcastReceiver() {
+    private data class Confirmation(val intent: Intent, val sessionId: Int?)
+
     companion object {
         const val ACTION_RESULT = "xyz.wraithnet.phantom.UPDATE_INSTALL_RESULT"
+        internal const val EXTRA_REQUESTED_SESSION_ID = "xyz.wraithnet.phantom.OTA_REQUESTED_SESSION_ID"
         private const val CHANNEL = "phantom_updates"
         @Volatile var isForeground = false
             private set
-        private var pendingConfirmation: Intent? = null
+        private var pendingConfirmation: Confirmation? = null
         private var confirmationDispatched = false
         internal val installError = MutableStateFlow<String?>(null)
 
@@ -31,13 +35,21 @@ class PhantomUpdateInstallReceiver : BroadcastReceiver() {
             if (visible) openPendingConfirmation(context)
         }
 
-        fun openPendingConfirmation(context: Context, force: Boolean = false): Boolean {
+        fun openPendingConfirmation(context: Context, force: Boolean = false): Boolean =
+            openPendingConfirmation(context, force, sessionId = null)
+
+        internal fun openSessionConfirmation(context: Context, sessionId: Int): Boolean =
+            openPendingConfirmation(context, force = true, sessionId = sessionId)
+
+        private fun openPendingConfirmation(context: Context, force: Boolean, sessionId: Int?): Boolean {
             if (!isForeground) return false
             val confirmation = pendingConfirmation ?: return false
+            val expected = sessionId ?: PhantomUpdates.recordedInstallerSession(context)
+            if (expected != null && confirmation.sessionId != expected) return false
             if (confirmationDispatched && !force) return true
             // Keep the OS-provided intent until a terminal result, so an explicit
             // retry can reopen confirmation without staging another APK.
-            val opened = runCatching { context.startActivity(confirmation) }.isSuccess
+            val opened = runCatching { context.startActivity(confirmation.intent) }.isSuccess
             if (opened) confirmationDispatched = true
             return opened
         }
@@ -45,6 +57,17 @@ class PhantomUpdateInstallReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != ACTION_RESULT) return
+        val platformSessionId = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1).takeIf { it >= 0 }
+        val requestedSessionId = intent.getIntExtra(EXTRA_REQUESTED_SESSION_ID, -1).takeIf { it >= 0 }
+        synchronized(PhantomUpdates.installerRecordLock) {
+            val recordedSessionId = PhantomUpdates.recordedInstallerSession(context)
+            if (PhantomUpdates.acceptsInstallerResult(recordedSessionId, platformSessionId, requestedSessionId)) {
+                handleResult(context, intent, platformSessionId ?: requestedSessionId)
+            }
+        }
+    }
+
+    private fun handleResult(context: Context, intent: Intent, sessionId: Int?) {
         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
         when (status) {
             PackageInstaller.STATUS_SUCCESS -> {
@@ -67,7 +90,7 @@ class PhantomUpdateInstallReceiver : BroadcastReceiver() {
                 else intent.getParcelableExtra(Intent.EXTRA_INTENT)
                 if (confirmation != null) {
                     confirmation.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    pendingConfirmation = confirmation
+                    pendingConfirmation = Confirmation(confirmation, sessionId)
                     confirmationDispatched = false
                     openPendingConfirmation(context)
                     notifyUser(context, "Подтвердите обновление ${context.getString(R.string.app_name)}", confirmation)

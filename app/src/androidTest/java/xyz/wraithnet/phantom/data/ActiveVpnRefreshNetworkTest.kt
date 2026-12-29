@@ -39,25 +39,29 @@ class ActiveVpnRefreshNetworkTest {
                 val loopback = InetAddress.getByName("127.0.0.1")
                 selected.start(loopback, 0)
                 destination.start(loopback, 0)
+                selected.enqueue(MockResponse()) // HTTP CONNECT handshake.
                 selected.enqueue(MockResponse().setBody("through active profile"))
                 destination.enqueue(MockResponse().setBody("direct network: wrong"))
                 val url = destination.url("/subscription").toString()
-                // Real isolated VpnService and Xray route. Only requests to the
-                // synthetic subscription port are redirected to the selected
-                // endpoint; direct requests reach a separate trap server.
+                // The subscription uses a local HTTP outbound as the VPN
+                // endpoint. A second rule would reach it directly without
+                // the dedicated egress policy.
                 val profile = """
                     {"outbounds":[
                         {"tag":"deny","protocol":"blackhole"},
-                        {"tag":"selected","protocol":"freedom",
-                         "settings":{"redirect":"127.0.0.1:${selected.port}"}}
+                        {"tag":"selected","protocol":"http",
+                         "settings":{"servers":[{"address":"127.0.0.1","port":${selected.port}}]}},
+                        {"tag":"direct","protocol":"freedom"}
                     ],"routing":{"rules":[
                         {"type":"field","network":"tcp","port":"${destination.port}",
                          "outboundTag":"selected"},
+                        {"type":"field","network":"tcp","port":"${selected.port}",
+                         "outboundTag":"direct"},
                         {"type":"field","network":"tcp,udp","outboundTag":"deny"}
                     ]}}
                 """.trimIndent()
-                fun request(route: ActiveVpnSubscriptionProxy.Route) = runBlocking {
-                    PhantomHttp.get(context, url, vpnRoute = route,
+                fun request(route: ActiveVpnSubscriptionProxy.Route, target: String = url) = runBlocking {
+                    PhantomHttp.get(context, target, vpnRoute = route,
                         manual = true, callTimeoutMs = 3_000L) { it.body!!.string() }
                 }
                 fun assertRejected(route: ActiveVpnSubscriptionProxy.Route) {
@@ -103,14 +107,19 @@ class ActiveVpnRefreshNetworkTest {
                     val forged = requireNotNull(ActiveVpnSubscriptionProxy.forProfile(profile))
                     assertRejected(forged)
                     assertRejected(owned.copy(password = "wrong"))
+                    assertTrue(runCatching {
+                        request(owned, selected.url("/direct-exception").toString())
+                    }.exceptionOrNull() is IOException)
                     assertEquals(0, selected.requestCount)
                     assertEquals("through active profile", request(owned))
                     assertEquals(0, destination.requestCount)
-                    assertEquals(1, selected.requestCount)
+                    assertEquals(2, selected.requestCount)
+                    assertEquals("CONNECT", selected.takeRequest(1, TimeUnit.SECONDS)?.method)
                     assertEquals("/subscription", selected.takeRequest(1, TimeUnit.SECONDS)?.path)
 
                     // Deterministically revoke the session after the response
                     // has arrived, but before the downloader accepts its body.
+                    selected.enqueue(MockResponse()) // HTTP CONNECT handshake.
                     selected.enqueue(MockResponse().setBody("stale response"))
                     try {
                         runBlocking {
@@ -133,7 +142,7 @@ class ActiveVpnRefreshNetworkTest {
                         assertEquals("Выбранная нода VPN отключена или изменена", expected.message)
                     }
                     assertRejected(owned)
-                    assertEquals(2, selected.requestCount)
+                    assertEquals(4, selected.requestCount)
                     assertEquals(0, destination.requestCount)
                 } finally {
                     ActiveVpnSubscriptionProxy.clear()
