@@ -1,0 +1,17 @@
+name: Isolated personal Beta 2GB container proof
+on:
+  push:
+    branches: [qa/personal-beta-large-container-2gb-20261230]
+permissions:
+  contents: read
+jobs:
+  container-boundary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PHANTOM_TEST_FULL_2GB_ZIP: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: /usr/bin/python3 -m unittest discover -s scripts -p 'test_personal_beta_large_policy.py' -v
