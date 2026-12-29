@@ -27,7 +27,7 @@ jobs:
       - name: Checkout isolated QA definition
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          fetch-depth: 5
+          fetch-depth: 6
           persist-credentials: false
 
       - name: Require exact candidate and baseline on a GitHub-hosted runner
@@ -37,9 +37,10 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$SOURCE_SHA" = 9cd1cdbd082c2bf1e3a371dfe02098e2b9b432d8
-          test "$(git rev-parse HEAD^)" = "a065815f06f13a6b327847a75c1613cbe820a93a"
-          test "$(git rev-parse HEAD^^)" = "b5926e2f8fc36e7bbc2af9268169b5f11499dfe9"
-          test "$(git rev-parse HEAD^^^)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^)" = "2b26818ec27f85665d0ab2b843f3e07a5f0749f3"
+          test "$(git rev-parse HEAD^^)" = "a065815f06f13a6b327847a75c1613cbe820a93a"
+          test "$(git rev-parse HEAD^^^)" = "b5926e2f8fc36e7bbc2af9268169b5f11499dfe9"
+          test "$(git rev-parse HEAD^^^^)" = "$SOURCE_SHA"
           test "$(git rev-parse "$SOURCE_SHA^")" = b486739fe65b072eff43264fc99c823c12683592
           git diff --check HEAD^ HEAD
           test -z "$(git diff --name-only "$SOURCE_SHA" HEAD -- app/src/main app/build.gradle.kts RELEASE_NOTES.md)"
@@ -149,10 +150,10 @@ jobs:
           cat peers.log
           exit 1
 
-      - name: Build exact baseline and candidate with isolated debug HTTPS fixture
+      - name: Build only unchanged candidate for remaining native and actual UI cases
         run: bash scripts/ci_owner_regression.sh build
 
-      - name: On one Android installation require actual old regression and fixed native route
+      - name: Remaining native mixed fallback and actual Home UI outage recovery
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: 35

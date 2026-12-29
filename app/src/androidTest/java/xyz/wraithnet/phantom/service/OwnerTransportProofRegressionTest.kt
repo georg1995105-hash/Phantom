@@ -11,7 +11,8 @@ import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
-import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.performScrollToNode
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -273,15 +274,35 @@ class OwnerTransportProofRegressionTest {
         val store = SubscriptionStore(context)
         val itemId = "owner-native-probe-subscription"
         val raw = provider().toString()
-        store.update { current -> current.map {
-            if (it.id == itemId) it.copy(servers = SubscriptionParser.parse(raw).servers) else it
-        } }
+        val activeId = "owner-native-active-local"
+        val remoteRaw = provider().put("remarks", "Previous owner fixture").toString()
+        val activeOwner = SubscriptionParser.parse(raw).copy(id = activeId,
+            source = "", title = "Active route fixture", updatedAt = System.currentTimeMillis())
+        val remoteOwner = SubscriptionParser.parse(remoteRaw).copy(id = itemId,
+            source = subscriptionUrl, title = "Preserved owner title",
+            customTitle = "Preserved owner title", updatedAt = System.currentTimeMillis())
+        store.update { current -> current.filterNot { it.id == activeId || it.id == itemId } + activeOwner + remoteOwner }
         val saved = store.read().single { it.id == itemId }
         val prefs = context.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
         val oldMode = prefs.getString("app_route_mode", null)
         val oldPackages = prefs.getStringSet("app_route_packages", null)?.toSet()
-        assertTrue(prefs.edit().putString("app_route_mode", "all").remove("app_route_packages").commit())
+        assertEquals(108L, context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode)
+        val oldSelected = prefs.getString("selected_server_id", null)
+        val oldPinned = prefs.getString("pinned_sub_id", null)
+        assertTrue(prefs.edit().putString("app_route_mode", "all").remove("app_route_packages")
+            .putString("selected_server_id", activeOwner.servers.single().id).remove("pinned_sub_id").commit())
+        shell("appops set ${context.packageName} ACTIVATE_VPN allow")
+        assertNull("VPN permission missing", VpnService.prepare(context))
+        assertNotEquals("Transfer must originate from a separate Android UID", Process.myUid(), shell("id -u").trim().toInt())
         val requestId = java.util.UUID.randomUUID().toString()
+        stop()
+        // The existing fixture permits an outage only after a real external
+        // HTTPS check. Prime with the same candidate/profile, then stop.
+        context.startForegroundService(VpnProfileSnapshotStore.startIntent(context, raw))
+        await(40_000, "Candidate could not prime the verified fixture") {
+            val s = VpnRuntimeBridge.snapshot(context)
+            s.status == PhantomVpnService.STATUS_CONNECTED && s.running && !s.blocking
+        }
         stop()
         fixtureControl("/HandoverStart", requestId)
         fixtureControl("/HandoverBlock", requestId)
@@ -307,7 +328,7 @@ class OwnerTransportProofRegressionTest {
                 compose.waitUntil(10_000) {
                     compose.onAllNodes(refresh and isEnabled()).fetchSemanticsNodes().isNotEmpty()
                 }
-                compose.onNode(refresh and isEnabled()).performClick()
+                compose.onNode(refresh and isEnabled()).performTouchInput { click() }
                 compose.waitUntil(20_000) {
                     store.read().single { it.id == itemId }.updatedAt > saved.updatedAt
                 }
@@ -338,7 +359,8 @@ class OwnerTransportProofRegressionTest {
         } finally {
             if (!restored) runCatching { fixtureControl("/HandoverRestore", requestId) }
             stop()
-            prefs.edit().putString("app_route_mode", oldMode).putStringSet("app_route_packages", oldPackages).commit()
+            prefs.edit().putString("app_route_mode", oldMode).putStringSet("app_route_packages", oldPackages)
+                .putString("selected_server_id", oldSelected).putString("pinned_sub_id", oldPinned).commit()
         }
     }
 
@@ -396,12 +418,29 @@ class OwnerTransportProofRegressionTest {
         val cycle = provider()
         cycle.getJSONArray("outbounds").getJSONObject(0).getJSONObject("streamSettings").getJSONObject("sockopt").put("dialerProxy", "proxy")
         proveDeniedNative(cycle)
+        println("PH_OWNER_PREFIX_NATIVE_ZERO redirect=true reinject=true cycle=true")
+    }
+
+    @Test fun nativeMixedFallbackAndLegacyRemainDenied() {
+        assertEquals("after", phase)
+        stop()
+        XrayEnvironment.initialize(context)
         val balancer = provider()
+        // Pinned random fallback requires Observatory. This is native Xray
+        // feature wiring, not a proof-policy change. Observe only the proxy;
+        // the dangerous direct payload fallback is separate from its dialer.
+        balancer.put("observatory", JSONObject().put("subjectSelector", JSONArray().put("proxy"))
+            .put("enableConcurrency", true).put("probeURL", "http://127.0.0.1:34301/Observe")
+            .put("probeInterval", "10s"))
+        balancer.getJSONArray("outbounds").put(JSONObject().put("tag", "mixed-direct").put("protocol", "freedom")
+            .put("settings", JSONObject().put("redirect", "10.0.2.2:34304")))
+
         balancer.getJSONObject("routing")
             .put("rules", JSONArray().put(JSONObject().put("type", "field")
                 .put("inboundTag", JSONArray().put("client")).put("balancerTag", "mixed")))
             .put("balancers", JSONArray().put(JSONObject().put("tag", "mixed")
-                .put("selector", JSONArray().put("proxy").put("socket-direct")).put("fallbackTag", "socket-direct")))
+                .put("selector", JSONArray().put("proxy").put("mixed-direct")).put("fallbackTag", "mixed-direct")
+                .put("strategy", JSONObject().put("type", "random"))))
         proveDeniedNative(balancer)
         // The pinned Xray parser no longer supports legacy proxySettings; our
         // static proof still rejects it even before native config validation.
@@ -421,6 +460,6 @@ class OwnerTransportProofRegressionTest {
             assertTrue("Unexpected legacy rejection: ${failure?.message}",
                 failure?.message.orEmpty().contains("proxySettings", ignoreCase = true))
         } finally { runCatching { core.stopLoop() } }
-        println("PH_OWNER_UNSAFE_NATIVE_ZERO redirect=true reinject=true cycle=true mixedFallback=true legacyRejected=true")
+        println("PH_OWNER_REMAINING_NATIVE_ZERO mixedFallback=true legacyRejected=true")
     }
 }
