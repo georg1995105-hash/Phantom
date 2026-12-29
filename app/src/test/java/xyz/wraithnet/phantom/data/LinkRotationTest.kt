@@ -85,6 +85,15 @@ class LinkRotationTest {
         assertFalse(refresh(after, duplicate).servers.any { it.id == selected.id })
     }
 
+    @Test fun protocolMustBeAStringBeforeReplacingSavedJson() {
+        for (invalid in listOf("null", "42", "false", "[]", "{}", "\"  \"")) {
+            val item = """{"protocol":$invalid}"""
+            for (body in listOf(item, """[{"remarks":"DE","outbounds":[$item]}]""")) {
+                assertTrue(runCatching { SubscriptionParser.parseFeed(body, null, true) }.isFailure)
+            }
+        }
+    }
+
     @Test fun partialCorruptionCannotTurnMixedSubscriptionIntoJsonOnly() {
         val json = """{"remarks":"DE","protocol":"vless"}"""
         for (broken in listOf("vmess://%%%", "vless://host.example:443#FI",

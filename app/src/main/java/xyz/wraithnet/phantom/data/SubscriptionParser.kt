@@ -119,8 +119,8 @@ object SubscriptionParser {
     private fun parseJsonConfig(config: JSONObject, index: Int): ServerProfile {
         val outbounds = config.optJSONArray("outbounds")
         require(if (config.has("outbounds")) outbounds != null && outbounds.length() > 0 &&
-            (0 until outbounds.length()).all { !outbounds.optJSONObject(it)?.optString("protocol").isNullOrBlank() }
-            else config.optString("protocol").isNotBlank()) {
+            (0 until outbounds.length()).all { !(outbounds.optJSONObject(it)?.opt("protocol") as? String).isNullOrBlank() }
+            else !(config.opt("protocol") as? String).isNullOrBlank()) {
             "Не найден профиль Xray JSON. Нужна полная конфигурация Xray или поддерживаемые ссылки серверов."
         }
         val remark = jsonLabel(config) ?: "Сервер ${index + 1}"
