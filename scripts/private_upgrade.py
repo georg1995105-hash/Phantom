@@ -158,6 +158,56 @@ def signed_old_detour(previous, profile):
     raise AssertionError("Signed .80 must reproduce the verified detour regression on exactly the imported profile")
 
 
+BETA_082_SOURCE = "4918afe0e7bd1bf9b587f51059eea6b872b71043"
+BETA_081_SOURCE = "9cd1cdbd082c2bf1e3a371dfe02098e2b9b432d8"
+BETA_081_APK_SHA256 = "0c589acdf84eea3ba8a5f17d089892b327d678068b93a1eaede69e181254c892"
+
+
+def require_beta082_pair(source, baseline_source, baseline_digest, standalone, beta_upgrade):
+    assert standalone and beta_upgrade, "Beta .82 requires the original installed standalone Beta"
+    assert source == BETA_082_SOURCE, "Unreviewed source for Beta .82"
+    assert baseline_source == BETA_081_SOURCE, "Expected exact delivered Beta .81 source"
+    assert baseline_digest == BETA_081_APK_SHA256, "Expected exact delivered, signed Beta .81 APK"
+
+
+def require_beta082_identity(version, identity, original_identity):
+    assert version == (109, "0.3.82"), "Wrong signed Beta .82 package version"
+    assert identity == original_identity, "Private .82 UID or firstInstallTime changed"
+
+
+def require_no_direct_fixture_response():
+    # The fixture IP is synthetic and only exists through the XHTTP server.
+    # This independent shell-UID request must not reach it with VPN stopped.
+    links = adb("shell", "su", "0", "ip", "-o", "link", "show")
+    assert not re.search(r"(?m)^\d+:\s+tun\d+(?=[:@\s])", links), "VPN unexpectedly active in negative control"
+    result = subprocess.run(
+        ["adb", "shell", "-T", "toybox", "nc", "-w", "3", "-W", "5", "198.18.0.1", "34301"],
+        input=b"GET /ready HTTP/1.1\r\nHost: 198.18.0.1:34301\r\nConnection: close\r\n\r\n",
+        capture_output=True, timeout=12)
+    assert not re.search(rb"(?i)(usage:|not found|invalid option|permission denied)", result.stderr), "Negative-control command invalid"
+    assert not result.stdout, "Synthetic origin reachable outside VPN"
+    print("BETA_082_SIGNED_DIRECT_ORIGIN_DENIED", flush=True)
+
+
+def signed_connected_detour(previous, profile):
+    compact = json.dumps(profile, separators=(",", ":"), ensure_ascii=False)
+    expected = {hashlib.sha256(v.encode()).hexdigest() for v in (compact, compact.replace("/", r"\/"))}
+    ui("Выбрать сервер OwnerDetour", scroll=True, click=True)
+    adb("shell", "input", "swipe", "540", "600", "540", "1680", "350")
+    deadline = time.monotonic() + 65
+    while time.monotonic() < deadline:
+        state, tun = snapshot()
+        since = int(state.get("vpn_connected_since_elapsed") or 0)
+        ref = state.get("vpn_last_profile_ref")
+        if tun and state.get("vpn_status") == "connected" and since > previous[0] and ref in expected:
+            assert adb("shell", "id", "-u").strip() == "2000"
+            verify_tun_transfer()
+            ui("Подключено")
+            return since, ref
+        time.sleep(1)
+    raise AssertionError("Signed Beta detour did not confirm HTTPS and TUN on the exact imported profile")
+
+
 def snapshot():
     # Only the disposable emulator's VPN state and interface names need root.
     # Never print preference contents. Data probes run as the independent shell UID.
@@ -226,6 +276,15 @@ if beta_081:
     with Path("previous-beta.apk").open("rb") as previous_signed:
         assert hashlib.file_digest(previous_signed, "sha256").hexdigest() == "1f07252724e5bb4909a3fabd0e8cb8269d2df705b9a2f972f86bf0ab0ffe7f3f"
     detour = owner_detour_profile(fixture)
+beta_082 = STANDALONE and Path("signed/source-commit.txt").read_text().strip() == BETA_082_SOURCE
+if beta_082:
+    # The existing private Quick verifier has already authenticated both certificates.
+    assert beta_upgrade
+    with Path("previous-beta.apk").open("rb") as previous_signed:
+        require_beta082_pair(Path("signed/source-commit.txt").read_text().strip(),
+            Path("beta-base/source-commit.txt").read_text().strip(),
+            hashlib.file_digest(previous_signed, "sha256").hexdigest(), STANDALONE, beta_upgrade)
+    detour = owner_detour_profile(fixture)
 install("previous.apk", "-g")
 old, previous = installed(MAIN)
 if STANDALONE:
@@ -251,6 +310,11 @@ if beta_upgrade:
         # Import the exact detour once on the original signed .80 installation;
         # it must survive in-place replacement rather than be re-imported.
         profiles.append(detour)
+    if beta_082:
+        profiles.append(detour)
+        # Negative control before any connection. The app is separately installed
+        # on this disposable emulator and has not activated VPN.
+        require_no_direct_fixture_response()
     adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY, "-a", "android.intent.action.SEND",
                              "-t", "text/plain", "--es", "android.intent.extra.TEXT", json.dumps(profiles)]))
 else:
@@ -274,6 +338,22 @@ if beta_081:
     old_detour = signed_old_detour(before, detour)
     ui("Выбрать сервер PersonalUpgrade", scroll=True, click=True)
     before = active((old_detour[0], hashlib.sha256((fixture + "#PersonalUpgrade").encode()).hexdigest()))
+if STANDALONE and (target_code == 109 or re.search(r'versionName = "([^"]+)"', gradle)[1] == "0.3.82"):
+    assert beta_082, "Version .82/109 requires the reviewed exact-source signed-upgrade proof"
+if beta_082:
+    assert target_code == 109 and baseline == (108, "0.3.81"), "Expected delivered .81 -> .82"
+    before_beta_082_identity = same_install_identity(PKG)
+    ui("Вкладка Настройки", click=True)
+    ui("Тема оформления", scroll=True, click=True)
+    ui("Светлая", scroll=True, click=True)
+    adb("shell", "input", "keyevent", "KEYCODE_BACK")
+    ui("Светлая", scroll=True)
+    ui("Вкладка Главная", click=True)
+    ui("Подключено")
+    old_beta_082_detour = signed_connected_detour(before, detour)
+    ui("Выбрать сервер PersonalUpgrade", scroll=True, click=True)
+    before = active((old_beta_082_detour[0], hashlib.sha256((fixture + "#PersonalUpgrade").encode()).hexdigest()))
+    print("BETA_082_SIGNED_BASELINE prior=.81 detourConnected=true lightThemeSet=true", flush=True)
 if ipc_upgrade:
     assert baseline == (103, "0.3.76"), "Official .76 must already be installed"
     before_identity = same_install_identity(PKG)
@@ -309,6 +389,9 @@ if beta_081:
     assert (code, version) == (108, "0.3.81")
     assert same_install_identity(PKG) == before_beta_081_identity, "Private .81 installation identity changed"
     print("BETA_081_SIGNED_IDENTITY same_UID=true same_firstInstallTime=true", flush=True)
+if beta_082:
+    require_beta082_identity((code, version), same_install_identity(PKG), before_beta_082_identity)
+    print("BETA_082_SIGNED_IDENTITY same_UID=true same_firstInstallTime=true", flush=True)
 if beta_upgrade:
     assert code > baseline[0]
     print("Active Phantom Beta upgrade", baseline, "to", version, code, flush=True)
@@ -323,6 +406,12 @@ resumed = active(before)
 print("Same XHTTP profile resumed and transferred data before reopening Phantom", flush=True)
 adb("shell", "am", "start", "-W", "-n", ACTIVITY)
 ui("PersonalUpgrade")
+if beta_082:
+    ui("Вкладка Настройки", click=True)
+    ui("Светлая", scroll=True)
+    ui("Вкладка Главная", click=True)
+    ui("Подключено")
+    print("BETA_082_SIGNED_LIGHT_THEME_RETAINED", flush=True)
 if ipc_upgrade:
     assert (code, version) == (104, "0.3.77")
     assert same_install_identity(PKG) == before_identity, "UID/firstInstallTime changed on replacement"
@@ -339,6 +428,7 @@ diagnostic_versions = {
     "b6ce5c59c9d8c743cc85eab4effb359bf9d1a79f": (106, "0.3.79"),
     "b486739fe65b072eff43264fc99c823c12683592": (107, "0.3.80"),
     "9cd1cdbd082c2bf1e3a371dfe02098e2b9b432d8": (108, "0.3.81"),
+    BETA_082_SOURCE: (109, "0.3.82"),
 }
 if STANDALONE and (expected_beta := diagnostic_versions.get(Path("signed/source-commit.txt").read_text().strip())):
     assert (code, version) == expected_beta
@@ -375,6 +465,11 @@ if beta_upgrade:
         assert same_install_identity(PKG) == before_beta_081_identity
         assert corrected[1] == old_detour[1]
         print("BETA_081_SIGNED_DETOUR_AB oldDegraded=true newConnected=true sameProfile=true tx=1048576 rx=1048576", flush=True)
+    if beta_082:
+        corrected = signed_connected_detour(switched, detour)
+        assert corrected[1] == old_beta_082_detour[1], "Different detour profile after replacement"
+        require_beta082_identity((code, version), same_install_identity(PKG), before_beta_082_identity)
+        print("BETA_082_SIGNED_DETOUR_AB baseline=.81 candidate=.82 sameProfile=true tx=1048576 rx=1048576", flush=True)
 ui("Отключить VPN", click=True)
 ui("Отключено")
 for _ in range(20):
@@ -384,10 +479,15 @@ for _ in range(20):
 else:
     raise AssertionError("Explicit UI disconnect did not persist")
 
+if beta_082:
+    require_no_direct_fixture_response()
+
 # A same-version package replacement also sends MY_PACKAGE_REPLACED.
 adb("shell", "input", "keyevent", "KEYCODE_HOME")
 install("signed/Phantom.apk", "-r")
 assert installed() == (code, version)
+if beta_082:
+    require_beta082_identity((code, version), same_install_identity(PKG), before_beta_082_identity)
 for _ in range(15):
     time.sleep(1)
     assert stopped(), "Package replacement reactivated a manually stopped VPN"
