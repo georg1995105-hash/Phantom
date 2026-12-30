@@ -6,6 +6,8 @@ import java.net.URI
 
 /** Builds an Xray TUN configuration from one Xray-compatible share link. */
 object XrayConfigBuilder {
+    private val directProtocols = setOf("freedom", "direct")
+
     internal fun forLatency(config: String, port: Int, password: String): String {
         val root = JSONObject(config)
         // Keep the same inbound tag and routing, including provider balancers.
@@ -38,7 +40,7 @@ object XrayConfigBuilder {
             listOfNotNull(stream?.optJSONObject("sockopt"), download?.optJSONObject("sockopt"))
         }
         for ((index, outbound) in original.withIndex()) {
-            if (outbound.optString("protocol") != "freedom") continue
+            if (outbound.optString("protocol").lowercase() !in directProtocols) continue
             val tag = outbound.optString("tag")
             val detours = sockets.filter { tag.isNotEmpty() && it.optString("dialerProxy") == tag }
             val chains = original.mapNotNull { it.optJSONObject("proxySettings") }
@@ -64,10 +66,8 @@ object XrayConfigBuilder {
                 val rule = rules.getJSONObject(i)
                 val helper = dnsDetours[rule.optString("outboundTag")]
                 if (helper != null && rule.has("outboundTag")) {
-                    val inbounds = rule.optJSONArray("inboundTag")
-                    val relevant = dnsTags.filter { tag ->
-                        inbounds == null || (0 until inbounds.length()).any { inbounds.optString(it) == tag }
-                    }
+                    val inbounds = rule.xrayStringList("inboundTag")
+                    val relevant = dnsTags.filter { inbounds.isEmpty() || it in inbounds }
                     if (relevant.isNotEmpty()) updated.put(JSONObject(rule.toString())
                         .put("inboundTag", JSONArray(relevant)).put("outboundTag", helper))
                 }
@@ -147,8 +147,9 @@ object XrayConfigBuilder {
         inbounds.put(probe)
         val rules = root.optJSONObject("routing")?.optJSONArray("rules") ?: JSONArray()
         for (i in 0 until rules.length()) {
-            val tags = rules.getJSONObject(i).optJSONArray("inboundTag") ?: continue
-            if ((0 until tags.length()).any { tags.optString(it) == tun.getString("tag") }) tags.put(probeTag)
+            val rule = rules.getJSONObject(i)
+            val tags = rule.xrayStringList("inboundTag")
+            if (tun.getString("tag") in tags) rule.put("inboundTag", JSONArray(tags + probeTag))
         }
         return root.toString()
     }
@@ -467,7 +468,7 @@ object XrayConfigBuilder {
      * outbound target to the configured remote VLESS destination, not the
      * original request. Keep this exception deliberately narrow. */
     private fun plainFreedomConnector(outbound: JSONObject): Boolean {
-        if (outbound.optString("protocol") != "freedom" ||
+        if (outbound.optString("protocol").lowercase() !in directProtocols ||
             outbound.keys().asSequence().any { it !in setOf("tag", "protocol", "settings") }) return false
         if (outbound.isNull("settings")) return true
         val settings = outbound.optJSONObject("settings") ?: return false
@@ -557,7 +558,10 @@ object XrayConfigBuilder {
             requireNotNull(value.opt(index) as? String) { "Invalid Xray string list" }
         }
         is String -> value.split(',')
-        else -> emptyList()
+        else -> {
+            require(isNull(key)) { "Invalid Xray string list" }
+            emptyList()
+        }
     }
 
     private fun JSONObject.excludeInternalOutbounds(key: String, helpers: List<String>, original: List<String>) {
@@ -690,9 +694,9 @@ object XrayConfigBuilder {
             ?: clients.minByOrNull { clientProtocols.indexOf(it.optString("protocol").lowercase()) }
         if (explicitTuns.isEmpty() && selected != null) {
             for (i in 0 until rules.length()) {
-                val tags = rules.optJSONObject(i)?.optJSONArray("inboundTag") ?: continue
-                fun matches(inbound: JSONObject): Boolean =
-                    (0 until tags.length()).any { tags.optString(it) == inbound.optString("tag") }
+                val tags = rules.getJSONObject(i).xrayStringList("inboundTag").toSet()
+                if (tags.isEmpty()) continue
+                fun matches(inbound: JSONObject): Boolean = inbound.optString("tag") in tags
                 require(clients.all { matches(it) == matches(selected) }) {
                     "Xray JSON задаёт разные маршруты для локальных входов. Нужен явный TUN-вход"
                 }
@@ -712,8 +716,7 @@ object XrayConfigBuilder {
                 oldInbounds?.optJSONObject(i)?.optString("tag")?.takeIf(String::isNotBlank)?.let(::add)
             }
             for (i in 0 until rules.length()) {
-                val tags = rules.optJSONObject(i)?.optJSONArray("inboundTag") ?: continue
-                for (j in 0 until tags.length()) add(tags.optString(j))
+                addAll(rules.getJSONObject(i).xrayStringList("inboundTag"))
             }
         }
         require(sourceTag.isBlank() || sourceTag !in dnsTags) {
@@ -740,15 +743,9 @@ object XrayConfigBuilder {
         // never be aliased onto the chosen TUN.
         root.put("inbounds", JSONArray().put(tun))
         if (smoothAuto) tuneAutomaticPool(root, autoRates, onAutoPool)
-        // Fail clearly on profiles created for removed transport networks.
-        // Do not rewrite third-party profiles: that could alter their security semantics.
         for (i in 0 until outbounds.length()) {
-            val oldNetwork = outbounds.optJSONObject(i)?.optJSONObject("streamSettings")
-                ?.optString("network")?.lowercase() ?: continue
-            require(oldNetwork !in setOf("quic", "h2", "h3", "http")) {
-                "Этот Xray JSON использует удалённый транспорт $oldNetwork. " +
-                    "Нужна серверная конфигурация XHTTP/H3 или Hysteria2."
-            }
+            val outbound = outbounds.getJSONObject(i)
+            if (!outbound.isNull("streamSettings")) validateStream(outbound.getJSONObject("streamSettings"))
         }
         // Full provider JSON owns its transport tuning. Share links still get
         // Phantom's defaults, but imported outbounds must not be rewritten.
@@ -798,7 +795,7 @@ object XrayConfigBuilder {
         for (index in 0 until outbounds.length()) {
             val item = outbounds.optJSONObject(index) ?: return
             val tag = item.optString("tag")
-            if (tag == fallback) blockedFallback = item.optString("protocol") == "blackhole"
+            if (tag == fallback) blockedFallback = item.optString("protocol").lowercase() in setOf("blackhole", "block")
             if ((0 until selectors.length()).none { tag.startsWith(selectors.optString(it)) }) continue
             if (item.optString("protocol") != "vless" ||
                 item.optJSONObject("streamSettings")?.optString("network") != "xhttp") return
@@ -845,7 +842,7 @@ object XrayConfigBuilder {
     private fun hysteria2(raw: String): JSONObject {
         val uri = ShareLinkCodec.endpointUri(raw)
         val q = query(uri)
-        val host = requireNotNull(uri.host) { "У Hysteria2 нет адреса сервера" }
+        val host = requireNotNull(uri.host) { "У Hysteria2 нет адреса сервера" }.removeSurrounding("[", "]")
         val auth = decode(uri.rawUserInfo ?: "")
         require(auth.isNotBlank()) { "В ссылке Hysteria2 нет пароля" }
         val stream = JSONObject()
@@ -862,19 +859,23 @@ object XrayConfigBuilder {
                 .apply { applyCertificateOptions(q) })
         val finalmask = mobileQuic()
         finalmask.getJSONObject("quicParams").put("keepAlivePeriod", 15)
+        // Xray 26.11.9 requires the port-hopping dialer to be the FIRST UDP mask.
+        val masks = JSONArray()
+        q["mport"]?.takeIf(String::isNotBlank)?.let { ports ->
+            val interval = q["mportHopInt"]?.toIntOrNull()?.coerceAtLeast(5) ?: 30
+            masks.put(JSONObject().put("type", "udphop").put("settings", JSONObject()
+                .put("mode", "intervalRemote").put("remotePorts", ShareLinkCodec.checkedHopPorts(ports))
+                .put("interval", interval)))
+        }
         if (q["obfs"]?.lowercase() == "salamander") {
             val password = q["obfs-password"].orEmpty()
             require(password.isNotBlank()) { "У Salamander отсутствует пароль" }
-            finalmask.put("udp", JSONArray().put(JSONObject().put("type", "salamander")
-                .put("settings", JSONObject().put("password", password))))
+            masks.put(JSONObject().put("type", "salamander")
+                .put("settings", JSONObject().put("password", password)))
         } else if (!q["obfs"].isNullOrBlank()) {
-            error("Эта маскировка Hysteria2 пока не поддерживается")
+            throw IllegalArgumentException("Эта маскировка Hysteria2 пока не поддерживается")
         }
-        q["mport"]?.takeIf { it.isNotBlank() }?.let {
-            finalmask.getJSONObject("quicParams").put("udpHop",
-                JSONObject().put("ports", it).put("interval",
-                    q["mportHopInt"]?.toIntOrNull()?.coerceAtLeast(5) ?: 30))
-        }
+        if (masks.length() > 0) finalmask.put("udp", masks)
         stream.put("finalmask", finalmask)
         return JSONObject()
             .put("protocol", "hysteria")
@@ -962,14 +963,35 @@ object XrayConfigBuilder {
                 .put("password", credentials.password))))
     }
 
+    // Pinned Xray uses "method" before "network" and may dial an independent XHTTP download.
+    private fun validateStream(stream: JSONObject) {
+        val key = if (!stream.isNull("method")) "method" else "network"
+        val network = if (stream.isNull(key)) "tcp" else stream.optString(key).lowercase()
+        requireTransport(network)
+        val security = stream.optString("security").lowercase()
+        require(security in setOf("", "none", "tls", "reality")) { "Неизвестный режим защиты Xray" }
+        require(security != "reality" || network in setOf("raw", "tcp", "xhttp", "splithttp", "grpc")) {
+            "Этот транспорт не поддерживает REALITY"
+        }
+        val xhttp = stream.optJSONObject("xhttpSettings") ?: stream.optJSONObject("splithttpSettings") ?: return
+        val mode = xhttp.optString("mode")
+        require(mode in setOf("", "auto", "stream-up", "stream-one", "packet-up")) { "Неверный режим XHTTP" }
+        val options = if (xhttp.isNull("extra")) xhttp else xhttp.getJSONObject("extra")
+        if (!options.isNull("downloadSettings")) {
+            require(mode != "stream-one") { "Режим stream-one не поддерживает отдельный канал скачивания" }
+            validateStream(options.getJSONObject("downloadSettings"))
+        }
+    }
+
+    private fun requireTransport(network: String) {
+        require(network !in setOf("quic", "h2", "h3", "http")) {
+            "Старый транспорт $network удалён из Xray. Используйте XHTTP с ALPN h3 или Hysteria2."
+        }
+        require(network in ShareLinkCodec.xrayTransports) { "Неизвестный транспорт Xray" }
+    }
+
     private fun addStream(outbound: JSONObject, query: Map<String, String>): JSONObject {
         val requested = (query["type"] ?: query["network"] ?: "tcp").lowercase()
-        // Standalone QUIC/H2/H3 networks were removed from Xray. For QUIC-backed
-        // sessions use Hysteria2 or XHTTP with TLS ALPN h3 instead of generating
-        // configs that cannot possibly start.
-        require(requested !in setOf("quic", "h2", "h3", "http")) {
-            "Старый транспорт $requested удалён из Xray. Используйте XHTTP с ALPN h3 или Hysteria2."
-        }
         val network = when (requested) {
             "splithttp" -> "xhttp"
             "kcp" -> "mkcp"
@@ -1029,6 +1051,7 @@ object XrayConfigBuilder {
             "", "none" -> stream.put("security", "none")
             else -> throw IllegalArgumentException("Неизвестный режим защиты соединения. Проверьте параметр security в ссылке.")
         }
+        validateStream(stream)
         return outbound.put("streamSettings", stream)
     }
 

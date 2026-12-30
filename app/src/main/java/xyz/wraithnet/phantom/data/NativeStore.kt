@@ -312,7 +312,7 @@ internal class NativeStore(context: Context,
 
     private suspend fun deliver(subscription: JSONObject): Boolean = withContext(Dispatchers.IO) {
         if (!subscription.optBoolean("active")) return@withContext false
-        val source = subscription.optString("url").takeIf { it.startsWith("https://") } ?: return@withContext false
+        val source = subscription.optString("url").takeIf { it.startsWith("https://", ignoreCase = true) } ?: return@withContext false
         val ownerToken = SubscriptionDevicesApi.shortUuid(source)
         fun ownsSubscription(sub: Subscription): Boolean =
             sub.source == source || (ownerToken != null && SubscriptionDevicesApi.shortUuid(sub.source) == ownerToken)
@@ -322,11 +322,14 @@ internal class NativeStore(context: Context,
         if (existing != null && vault.read().optJSONObject("imported")?.optString(existing.id) == marker) {
             return@withContext true
         }
-        val downloaded = SubscriptionFetcher.download(app, existing?.source ?: source, store.deviceId(existing?.source ?: source))
+        val route = SubscriptionRefresh.currentRoute(app)
+        val address = existing?.source ?: source
+        val downloaded = SubscriptionFetcher.download(app, address, store.deviceId(address), existing, vpnRoute = route)
         val parsed = SubscriptionParser.parse(downloaded.body, downloaded.title)
         require(parsed.servers.isNotEmpty())
-        val saved = SubscriptionMutations.downloaded(parsed, downloaded, source, existing)
+        val saved = SubscriptionMutations.downloaded(parsed, downloaded, address, existing)
         val result = store.update { current ->
+            SubscriptionRefresh.requireCurrent(app, route)
             if (existing != null) SubscriptionMutations.replaceDownloaded(current, existing, saved, strict = true)
             else {
                 check(current.none(::ownsSubscription))

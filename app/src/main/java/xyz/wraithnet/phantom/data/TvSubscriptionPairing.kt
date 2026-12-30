@@ -254,6 +254,8 @@ object TvSubscriptionPairing {
         }
     }
 
+    class MissingConfirmation : java.io.IOException()
+
     suspend fun send(context: Context, qr: String, source: String, title: String?): Boolean =
         withContext(Dispatchers.IO) {
             val target = offer(qr)
@@ -290,7 +292,16 @@ object TvSubscriptionPairing {
                 output.writeInt(bytes.size)
                 output.write(bytes)
                 output.flush()
-                DataInputStream(socket.getInputStream()).readUnsignedByte() == 1
+                try {
+                    when (DataInputStream(socket.getInputStream()).readUnsignedByte()) {
+                        1 -> true
+                        0 -> false
+                        else -> throw MissingConfirmation()
+                    }
+                } catch (_: java.io.IOException) {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    throw MissingConfirmation()
+                }
                 }
             }
         }

@@ -44,3 +44,46 @@ internal class TrafficStall {
         return true
     }
 }
+
+/**
+ * Diagnostic only. One aggregate downlink must not erase a silent upload on
+ * another outbound. No per-flow information or provider tag leaves the worker.
+ * These hints may request a single HTTPS observation, never a recovery round.
+ */
+internal class UploadResponseWatch {
+    private class Send(val first: Long, var last: Long, var bytes: Long)
+    private val pending = mutableMapOf<String, Send>()
+    private var lastProbe: Long? = null
+
+    fun sample(deltas: Map<String, TrafficBytes>?, total: TrafficBytes?, now: Long): Boolean {
+        if (deltas == null || total == null) {
+            pending.clear()
+            return false
+        }
+        // Never diagnose an interval spent asleep or without counter samples.
+        pending.entries.removeAll { now - it.value.last !in 0L..45_000L }
+        var signal = false
+        for ((tag, delta) in deltas) {
+            if (delta.download > 0) {
+                pending.remove(tag)
+                continue
+            }
+            if (delta.upload <= 0) continue
+            val send = pending.getOrPut(tag) { Send(now, now, 0) }
+            send.bytes = (send.bytes + delta.upload.coerceAtMost(PhysicalHandoverPolicy.TRANSFER_BYTES))
+                .coerceAtMost(PhysicalHandoverPolicy.TRANSFER_BYTES)
+            send.last = now
+            // The aggregate detector already covers small writes without other downloads.
+            if (total.download > 0 && send.bytes < PhysicalHandoverPolicy.TRANSFER_BYTES &&
+                now - send.first >= 12_000L) signal = true
+        }
+        // Wait until writes stop. A large request body need not receive a reply mid-send.
+        if (pending.values.any { it.bytes >= PhysicalHandoverPolicy.TRANSFER_BYTES && now - it.last >= 12_000L })
+            signal = true
+        if (!signal) return false
+        pending.clear()
+        if (lastProbe?.let { now - it < 90_000L } == true) return false
+        lastProbe = now
+        return true
+    }
+}

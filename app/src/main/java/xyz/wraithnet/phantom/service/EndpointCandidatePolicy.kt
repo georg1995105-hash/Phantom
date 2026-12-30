@@ -1,8 +1,15 @@
 package xyz.wraithnet.phantom.service
 
+import xyz.wraithnet.phantom.data.TrafficBytes
+
 /** A bounded search within ONE configured node; it never selects another profile. */
 internal object EndpointCandidatePolicy {
     const val MAX_ATTEMPTS = 4
+
+    /** Call only for a proven candidate and the still-current, unconfirmed worker. */
+    fun mayReplace(replies: List<Result<Long>>, verifying: Boolean, before: TrafficBytes?, after: TrafficBytes?): Boolean =
+        !verifying && replies.size >= 2 && replies.none { (it.getOrNull() ?: -1L) > 0L } &&
+            PhysicalHandoverPolicy.quiet(before, after)
 
     fun ordered(answers: List<String>): List<String> {
         val distinct = answers.distinct()

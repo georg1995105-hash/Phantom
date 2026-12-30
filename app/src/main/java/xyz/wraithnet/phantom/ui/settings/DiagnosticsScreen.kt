@@ -56,7 +56,7 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
         }
     ) { inset ->
         Column(Modifier.fillMaxSize().padding(inset)) {
-            Text("Последние события на этом устройстве. Конфигурации и ключи не сохраняются.",
+            Text("Проверка связи показывает ответ контрольных сайтов через прокси. DNS и UDP других приложений она не проверяет.",
                 modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
                 fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp),

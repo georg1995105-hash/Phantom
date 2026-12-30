@@ -11,6 +11,7 @@ import xyz.wraithnet.phantom.data.AppRouting
 import xyz.wraithnet.phantom.data.LanRouting
 import xyz.wraithnet.phantom.data.FragmentationOptions
 import xyz.wraithnet.phantom.data.VpnDnsSettings
+import xyz.wraithnet.phantom.data.VpnEventLog
 import xyz.wraithnet.phantom.data.VpnResumeProfile
 import xyz.wraithnet.phantom.data.ProfileSelection
 import xyz.wraithnet.phantom.data.SubscriptionStore
@@ -77,6 +78,14 @@ internal object VpnSettingsBridge {
             ?.getBoolean("saved", false) == true
     }
 
+    /** The app process owns the diagnostic history too. Never flush a stale :vpn copy. */
+    fun record(context: Context, state: String, reason: String) {
+        runCatching {
+            context.contentResolver.call(uri(context), "event", state,
+                Bundle().apply { putString("reason", reason.take(400)) })
+        }
+    }
+
     fun read(context: Context): Snapshot {
         val b = requireNotNull(context.contentResolver.call(uri(context), "snapshot", null, null)) {
             "Не удалось получить настройки VPN из процесса приложения"
@@ -109,6 +118,10 @@ class VpnSettingsProvider : ContentProvider() {
     @Synchronized
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         val context = requireNotNull(context)
+        if (method == "event") {
+            VpnEventLog.record(context, arg.orEmpty(), extras?.getString("reason").orEmpty())
+            return Bundle.EMPTY
+        }
         if (method == "tileProfile") {
             // The default process alone selects subscriptions and owns their preferences.
             val raw = PhantomQuickTileService.selectedProfile(context)

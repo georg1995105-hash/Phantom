@@ -2,8 +2,24 @@ package xyz.wraithnet.phantom.service
 
 import org.junit.Assert.*
 import org.junit.Test
+import xyz.wraithnet.phantom.data.TrafficBytes
 
 class EndpointCandidatePolicyTest {
+    @Test fun replacementRequiresRepeatedFailureAndQuietTrafficAfterBothProbes() {
+        val start = TrafficBytes(42, 23)
+        val failure = Result.failure<Long>(java.net.SocketTimeoutException())
+        val bothFailed = listOf(failure, failure)
+        val mixed = listOf(failure, Result.success(123L))
+        assertFalse(EndpointCandidatePolicy.mayReplace(mixed, false, start, start))
+        assertFalse(EndpointCandidatePolicy.mayReplace(mixed.reversed(), false, start, start))
+        assertFalse(EndpointCandidatePolicy.mayReplace(listOf(failure), false, start, start))
+        assertFalse(EndpointCandidatePolicy.mayReplace(bothFailed, true, start, start))
+        assertFalse(EndpointCandidatePolicy.mayReplace(bothFailed, false, null, null))
+        assertFalse(EndpointCandidatePolicy.mayReplace(bothFailed, false, start, start.copy(upload = 24)))
+        assertFalse(EndpointCandidatePolicy.mayReplace(bothFailed, false, start, start.copy(download = 43)))
+        assertTrue(EndpointCandidatePolicy.mayReplace(bothFailed, false, start, start.copy()))
+    }
+
     @Test fun blackholedFirstAIsNotRetriedBeforeAlternative() {
         assertEquals(listOf("127.0.0.1", "127.0.0.2"),
             EndpointCandidatePolicy.ordered(listOf("127.0.0.2", "127.0.0.1")))

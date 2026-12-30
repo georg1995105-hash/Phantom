@@ -2,6 +2,47 @@ package xyz.wraithnet.phantom.data
 
 /** Decodes the optional standard profile-title response header, plain or base64 encoded. */
 object SubscriptionHeaders {
+    private val inlineKeys = setOf("profile-title", "profile-update-interval", "subscription-userinfo", "announce")
+
+    // Read only leading comment lines. Inline data cannot introduce a URL, a device
+    // identity, a personal account label or an instruction to change the subscription.
+    internal fun inline(decoded: String): Map<String, String> {
+        if (!decoded.startsWith('#')) return emptyMap()
+        val values = mutableMapOf<String, String>()
+        val seen = mutableSetOf<String>()
+        for (line in decoded.lineSequence().take(32)) {
+            if (line.length > 2048) break
+            val comment = line.trim()
+            if (comment.isEmpty()) continue
+            if (!comment.startsWith('#')) break
+            val name = comment.drop(1).substringBefore(':', "").trim().lowercase()
+            if (name !in inlineKeys) continue
+            val value = comment.substringAfter(':').trim()
+            if (!seen.add(name)) {
+                values.remove(name)
+                continue
+            }
+            if (value.isBlank() || value.any { it.isISOControl() || it == '\uFFFD' }) continue
+            when (name) {
+                "profile-title" -> {
+                    val title = decodeTitle(value) ?: continue
+                    if (title.length > 256 || title.any { it.isISOControl() || it in '\u202A'..'\u202E' ||
+                            it in '\u2066'..'\u2069' } ||
+                        value.startsWith("base64:", ignoreCase = true) && title == value) continue
+                }
+                "profile-update-interval" -> if ((value.toLongOrNull() ?: 0L) !in 1L..168L) continue
+                "announce" -> if (value != "0" && decodeAnnouncement(value) == null) continue
+            }
+            values[name] = value
+        }
+        return values
+    }
+
+    internal fun userInfo(value: String?, key: String): Long? = value
+        ?.splitToSequence(';')
+        ?.firstOrNull { it.trim().startsWith("$key=", ignoreCase = true) }
+        ?.substringAfter('=')?.trim()?.toLongOrNull()?.takeIf { it >= 0 }
+
     /**
      * First-party subscription-tab label, not a second profile-title.
      * Rejects plain text, malformed bytes and unreplaced templates. The existing

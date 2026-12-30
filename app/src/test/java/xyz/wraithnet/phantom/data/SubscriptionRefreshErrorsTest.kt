@@ -7,6 +7,16 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class SubscriptionRefreshErrorsTest {
+    @Test fun ambiguousJsonRefreshExplainsWhySavedProfilesAreKept() {
+        assertEquals("Не удалось различить одноимённые серверы. Сохранённая подписка оставлена без изменений.",
+            SubscriptionRefreshErrors.describe(IllegalArgumentException(
+                "Не удалось подтвердить JSON-профили с одинаковыми именами."), true))
+    }
+    @Test fun incompatibleRefreshExplainsPreservationWithoutProviderData() {
+        assertEquals("Провайдер прислал несовместимый профиль. Сохранённая подписка оставлена без изменений.",
+            SubscriptionRefreshErrors.describe(IllegalArgumentException(
+                "Профиль сервера несовместим с Phantom. https://private.test/token"), true))
+    }
     @Test fun vpnChangedDoesNotLookLikeBadSubscriptionServer() {
         assertEquals("Активная VPN-нода отключилась или изменилась. Переподключите VPN.",
             SubscriptionRefreshErrors.describe(IllegalStateException("VPN сменился во время обновления"), true))

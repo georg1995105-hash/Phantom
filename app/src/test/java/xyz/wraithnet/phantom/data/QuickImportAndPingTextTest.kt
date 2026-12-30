@@ -4,6 +4,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class QuickImportAndPingTextTest {
+    @Test fun mixedCaseSchemesPreserveProviderTokens() {
+        val url = "HTTPS://example.org/Sub%2FID?Token=Aa"
+        assertTrue(SubscriptionQuickImport.isRemote(url))
+        assertTrue(SubscriptionQuickImport.isSubscriptionLink(url))
+        assertEquals(url, SubscriptionQuickImport.unwrap(
+            "phantom://import?url=HTTPS%3A%2F%2Fexample.org%2FSub%252FID%3FToken%3DAa"))
+        assertFalse(SubscriptionQuickImport.isRemote("httpx://example.org"))
+    }
+
     @Test fun acceptedCopiedUrlsAndShareLinks() {
         assertTrue(SubscriptionQuickImport.isSubscriptionLink("  https://vpn.example.com/sub?id=1  "))
         assertTrue(SubscriptionQuickImport.isSubscriptionLink("http://127.0.0.1:8080/sub"))

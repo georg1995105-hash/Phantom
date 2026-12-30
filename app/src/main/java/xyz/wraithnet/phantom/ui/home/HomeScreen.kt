@@ -75,6 +75,8 @@ import xyz.wraithnet.phantom.data.Subscription
 import xyz.wraithnet.phantom.data.ActiveVpnSubscriptionProxy
 import xyz.wraithnet.phantom.data.SubscriptionFetcher
 import xyz.wraithnet.phantom.data.SubscriptionDevicesApi
+import xyz.wraithnet.phantom.data.SubscriptionRefreshQueue
+import xyz.wraithnet.phantom.data.VpnProfilePreflight
 import xyz.wraithnet.phantom.data.SubscriptionRefreshErrors
 import xyz.wraithnet.phantom.data.SubscriptionRefresh
 import xyz.wraithnet.phantom.data.SubscriptionRefreshTiming
@@ -148,7 +150,7 @@ private object OtaUiState {
 }
 
 private fun isSubscriptionLink(source: String): Boolean =
-    source.startsWith("https://", ignoreCase = true) || source.startsWith("http://", ignoreCase = true)
+    SubscriptionQuickImport.isRemote(source)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -577,14 +579,18 @@ fun HomeScreen(
         scope.launch {
             var added = false
             val message = try {
-                val remote = source.startsWith("https://") || source.startsWith("http://")
+                val summary = SubscriptionParser.ImportSummary()
+                val remote = isSubscriptionLink(source)
                 val importRoute = if (remote) withContext(Dispatchers.IO) {
                     SubscriptionRefresh.currentRoute(context)
                 } else null
                 val downloaded = if (remote) SubscriptionFetcher.download(context, source,
-                    withContext(Dispatchers.IO) { store.deviceId(source) }, vpnRoute = importRoute) else null
+                    withContext(Dispatchers.IO) { store.deviceId(source) }, vpnRoute = importRoute, summary = summary) else null
                 val parsed = withContext(Dispatchers.Default) {
-                    SubscriptionParser.parse(downloaded?.body ?: source, customTitle ?: downloaded?.title)
+                    SubscriptionParser.parseFeed(downloaded?.body ?: source, customTitle ?: downloaded?.title,
+                        refreshing = false, summary = if (remote) null else summary).also {
+                        if (downloaded == null) VpnProfilePreflight.validateSubscription(it.servers)
+                    }
                 }
                 val subscription = (if (downloaded != null)
                     SubscriptionMutations.downloaded(parsed, downloaded, source)
@@ -612,7 +618,7 @@ fun HomeScreen(
                 // Import has finished before the success snackbar is shown.
                 // A second tap must be able to report a duplicate immediately.
                 added = true
-                "Подписка добавлена"
+                summary.message(subscription.servers.size)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -742,16 +748,15 @@ fun HomeScreen(
         onDispose { tvPairListener?.close() }
     }
 
-    suspend fun refresh(item: Subscription, quiet: Boolean = false) {
-        if (!item.source.startsWith("http")) {
-            if (!quiet) snackbar.showSnackbar("Для обновления нужна URL-ссылка подписки")
-            return
+    suspend fun refreshOwner(item: Subscription, quiet: Boolean): String? {
+        if (!isSubscriptionLink(item.source)) {
+            return "Для обновления нужна URL-ссылка подписки"
         }
-        if (item.id in refreshing) return
+        if (item.id in refreshing) return null
         lastAttempt[item.id] = System.currentTimeMillis()
         refreshing = refreshing + item.id
         val checkingNode = !quiet && PhantomVpnService.isTunnelActive(vpnStatus)
-        val message = try {
+        return try {
             // Commit only a fully prepared result. A timeout must not interrupt storage.
             val (updated, vpnRoute) = SubscriptionRefresh.withBudget(manual = !quiet) {
                 val route = withContext(Dispatchers.IO) {
@@ -791,9 +796,18 @@ fun HomeScreen(
         } finally {
             refreshing = refreshing - item.id
         }
+    }
+
+    suspend fun refresh(item: Subscription, quiet: Boolean = false) {
+        var message: String? = null
+        val started = SubscriptionRefreshQueue.shared.run(item.id, automatic = quiet) {
+            if (!quiet || subscriptions.any { it.id == item.id && it.source == item.source &&
+                    it.updatedAt == item.updatedAt }) message = refreshOwner(item, quiet)
+        }
         if (!quiet) {
+            val text = if (started) message ?: return else "Подписка уже обновляется"
             snackbar.currentSnackbarData?.dismiss()
-            snackbar.showSnackbar(message)
+            snackbar.showSnackbar(text)
         }
     }
 
@@ -923,7 +937,7 @@ fun HomeScreen(
         while (true) {
             val now = System.currentTimeMillis()
             subscriptions.filter { item ->
-                item.source.startsWith("http") &&
+                isSubscriptionLink(item.source) &&
                     SubscriptionRefreshTiming.isDue(now, item.updatedAt, item.updateIntervalSeconds) &&
                     now - (lastAttempt[item.id] ?: 0L) >= 15 * 60_000L &&
                     item.id !in refreshing
@@ -1618,7 +1632,7 @@ fun HomeScreen(
                 ) {
                     Text("Телевизор и телефон должны быть в одной локальной сети. " +
                         "В Phantom на телефоне нажмите QR, отсканируйте код на ТВ " +
-                        "и выберите подписку для отправки.",
+                        "и выберите подписку для отправки. Оба устройства должны быть в одной сети без изоляции клиентов.",
                         style = MaterialTheme.typography.bodyMedium)
                     tvPairCode?.let { code ->
                         val image = remember(code) {
@@ -1698,8 +1712,13 @@ fun HomeScreen(
                                             } catch (cancel: CancellationException) {
                                                 throw cancel
                                             } catch (error: Exception) {
-                                                pairingSendError = error.message
-                                                    ?: "Не удалось связаться с телевизором"
+                                                pairingSendError = when (error) {
+                                                    is TvSubscriptionPairing.MissingConfirmation ->
+                                                        "Подтверждение не получено. Перед повтором проверьте список подписок на ТВ."
+                                                    is java.io.IOException ->
+                                                        "Не удалось связаться с ТВ. Проверьте общую сеть Wi-Fi и изоляцию устройств."
+                                                    else -> error.message ?: "Не удалось связаться с телевизором"
+                                                }
                                             } finally {
                                                 pairingSending = false
                                             }
@@ -1920,7 +1939,7 @@ fun HomeScreen(
             onDismissRequest = { deleteId = null },
             title = { Text(if (subscriptions.firstOrNull { it.id == id }
                     ?.servers?.size == 1 && subscriptions.firstOrNull { it.id == id }
-                    ?.source?.startsWith("http") == false) "Удалить ключ?"
+                    ?.source?.let(::isSubscriptionLink) == false) "Удалить ключ?"
                     else "Удалить подписку?") },
             text = { Text("Конфигурация будет удалена с устройства.") },
             confirmButton = { TextButton(onClick = {

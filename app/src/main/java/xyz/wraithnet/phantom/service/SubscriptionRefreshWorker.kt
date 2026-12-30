@@ -6,7 +6,11 @@ import androidx.work.WorkerParameters
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import xyz.wraithnet.phantom.data.Subscription
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.ensureActive
+import xyz.wraithnet.phantom.data.SubscriptionQuickImport
+import xyz.wraithnet.phantom.data.SubscriptionRefreshQueue
 import xyz.wraithnet.phantom.data.SubscriptionFetcher
 import xyz.wraithnet.phantom.data.SubscriptionParser
 import xyz.wraithnet.phantom.data.SubscriptionMutations
@@ -20,37 +24,36 @@ class SubscriptionRefreshWorker(context: Context, parameters: WorkerParameters) 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val store = SubscriptionStore(applicationContext)
         val now = System.currentTimeMillis()
-        val replacements = mutableMapOf<String, Pair<Subscription, Subscription>>()
-        var failure = false
         val stored = try { store.read() } catch (_: Exception) { return@withContext Result.retry() }
-        val route = try { SubscriptionRefresh.currentRoute(applicationContext) }
-            catch (_: IllegalStateException) { return@withContext Result.retry() }
-        for (old in stored) {
-            if (!old.source.startsWith("http")) continue
-            if (!SubscriptionRefreshTiming.isDue(now, old.updatedAt, old.updateIntervalSeconds)) continue
-            try {
-                val downloaded = SubscriptionFetcher.download(applicationContext, old.source, store.deviceId(old.source), old, vpnRoute = route)
-                val parsed = SubscriptionParser.parse(downloaded.body,
-                    old.customTitle ?: downloaded.title ?: old.title)
-                replacements[old.id] = old to SubscriptionMutations.downloaded(
-                    parsed, downloaded, old.source, old)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                failure = true
-            }
-        }
-        if (replacements.isNotEmpty()) {
-            // Reconcile against the latest committed subscriptions in one
-            // transaction. Never resurrect a deleted item or overwrite a URL
-            // that the user changed while this worker downloaded updates.
-            try { store.update { current ->
-                SubscriptionRefresh.requireCurrent(applicationContext, route)
-                replacements.values.fold(current) { latest, (original, downloaded) ->
-                    SubscriptionMutations.replaceDownloaded(latest, original, downloaded)
+        val completed = stored.filter {
+            SubscriptionQuickImport.isRemote(it.source) &&
+                SubscriptionRefreshTiming.isDue(now, it.updatedAt, it.updateIntervalSeconds)
+        }.map { old ->
+            async {
+                try {
+                    SubscriptionRefreshQueue.shared.run(old.id, automatic = true) {
+                        // A queued request must not contact a removed or replaced provider.
+                        if (store.read().none { it.id == old.id && it.source == old.source &&
+                                it.updatedAt == old.updatedAt }) return@run
+                        val route = SubscriptionRefresh.currentRoute(applicationContext)
+                        val downloaded = SubscriptionFetcher.download(applicationContext, old.source,
+                            store.deviceId(old.source), old, vpnRoute = route)
+                        val parsed = SubscriptionParser.parse(downloaded.body,
+                            old.customTitle ?: downloaded.title ?: old.title)
+                        val updated = SubscriptionMutations.downloaded(parsed, downloaded, old.source, old)
+                        ensureActive()
+                        store.update { current ->
+                            SubscriptionRefresh.requireCurrent(applicationContext, route)
+                            SubscriptionMutations.replaceDownloaded(current, old, updated)
+                        }
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    false
                 }
-            } } catch (_: Exception) { failure = true }
-        }
-        if (failure) Result.retry() else Result.success()
+            }
+        }.awaitAll()
+        if (completed.all { it }) Result.success() else Result.retry()
     }
 }

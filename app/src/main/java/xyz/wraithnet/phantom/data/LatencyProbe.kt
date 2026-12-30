@@ -63,9 +63,9 @@ object LatencyProbe {
     internal suspend fun measureServer(
         context: Context, server: ServerProfile, target: String = "https://www.gstatic.com/generate_204",
     ): ServerPing {
-        val hysteria = withContext(Dispatchers.Default) { hysteriaEntries(server) }
+        val (members, hysteria) = withContext(Dispatchers.Default) { udpEntries(server) }
         val elapsed = when {
-            hysteria.isNotEmpty() -> firstReply(hysteria) { member ->
+            members.isNotEmpty() -> firstReply(members) { member ->
                 xraySlots.withPermit {
                     checkTraffic(context, member, target, timeoutMs(context).coerceAtLeast(6_000))
                 }
@@ -74,22 +74,32 @@ object LatencyProbe {
                 checkTraffic(context, server, target, timeoutMs(context).coerceAtLeast(6_000))
             else -> measureTcp(context, server)
         }
-        return ServerPing(elapsed, hysteria.isNotEmpty())
+        return ServerPing(elapsed, hysteria)
     }
 
     /** Only the primary HY2 pool, without fallback transports or direct routes. */
-    internal fun hysteriaEntries(server: ServerProfile): List<ServerProfile> {
+    internal fun hysteriaEntries(server: ServerProfile): List<ServerProfile> =
+        udpEntries(server).let { (members, hy) -> if (hy) members else emptyList() }
+
+    internal fun udpEntries(server: ServerProfile): Pair<List<ServerProfile>, Boolean> {
         if (!server.raw.trimStart().startsWith("{")) {
-            return listOfNotNull(server.takeIf { ProtocolSupport.isHysteria(it.scheme) })
+            val hy = ProtocolSupport.isHysteria(server.scheme)
+            val udp = hy || (server.scheme.lowercase() in setOf("vless", "vmess", "trojan") &&
+                TcpEndpoint.needsUdpProbe(XrayConfigBuilder.shareOutbound(server)))
+            return listOfNotNull(server.takeIf { udp }) to hy
         }
         val root = JSONObject(server.raw)
         val entries = XrayOutboundLabels.configuredEntries(root)
         fun isHy2(entry: JSONObject) = ProtocolSupport.isHysteria(entry.optString("protocol")) ||
             ProtocolSupport.isHysteria(entry.optJSONObject("streamSettings")?.optString("network").orEmpty())
-        if (entries.isEmpty() || !isHy2(entries.first())) return emptyList()
+        val first = entries.firstOrNull() ?: return emptyList<ServerProfile>() to false
+        val hy = isHy2(first)
+        if (!hy && !TcpEndpoint.needsUdpProbe(first)) return emptyList<ServerProfile>() to false
         // Bound native starts even for an untrusted, very large selector. Never
         // detach a required upstream proxy or accept TCP as a QUIC measurement.
-        val members = entries.asSequence().filter(::isHy2).filter { entry ->
+        val members = entries.asSequence().filter {
+            if (hy) isHy2(it) else TcpEndpoint.needsUdpProbe(it)
+        }.filter { entry ->
             !entry.has("proxySettings") &&
                 entry.optJSONObject("streamSettings")?.optJSONObject("sockopt")?.optString("dialerProxy").isNullOrBlank()
         }.take(4).map { entry ->
@@ -100,7 +110,7 @@ object LatencyProbe {
             server.copy(raw = isolated.toString())
         }.toList()
         require(members.isNotEmpty())
-        return members
+        return members to hy
     }
 
     private suspend fun measureTcp(context: Context, server: ServerProfile): Long? {

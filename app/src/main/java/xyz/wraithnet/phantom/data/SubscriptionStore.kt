@@ -251,14 +251,19 @@ class SubscriptionStore(context: Context) {
         // full reader can reconstruct the collection.
         check(decode(protected).size == items.size) { "Не удалось проверить сохранение подписок" }
         val values = mutableMapOf<String, String?>(CURRENT to protected)
+        val owners = items.associate { it.id to it.source }
+        val removed = previous.filter { owners[it.id] != it.source }
         if (old != null) {
-            values[PREVIOUS] = if (SubscriptionCipher.isEncrypted(old)) old else cipher.protectSnapshot(old)
+            // Deletion and URL replacement are final even if CURRENT later becomes
+            // unreadable. Keep the prior version of all surviving owners and picks.
+            values[PREVIOUS] = if (removed.isNotEmpty() || prefs.contains(PICKS)) {
+                val survivors = previous.filter { owners[it.id] == it.source }
+                cipher.protectSnapshot(JSONArray(survivors.map(::toJson)).toString())
+            } else if (SubscriptionCipher.isEncrypted(old)) old else cipher.protectSnapshot(old)
         }
         commitValues(values, "Не удалось сохранить подписки")
         // A deleted owner is not a valid recovery target. Resume also checks live membership,
         // so an interrupted cleanup or a racing IPC write cannot authorize a stale snapshot.
-        val keptIds = items.mapTo(HashSet()) { it.id }
-        val removed = previous.filterNot { it.id in keptIds }
         if (removed.isNotEmpty()) forgetDeletedProfile(removed)
     }
 

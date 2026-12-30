@@ -33,10 +33,13 @@ object SubscriptionQuickImport {
         require(decoded != null && decoded.length in 1..16_384 &&
             decoded.none { it.isWhitespace() || it.isISOControl() || it == '\uFFFD' }) { error }
         val target = runCatching { URI(decoded) }.getOrNull()
-        require(target != null && target.scheme in setOf("https", "http") &&
+        require(target != null && isRemote(decoded) &&
             !target.host.isNullOrBlank() && target.rawUserInfo == null) { error }
         return decoded
     }
+
+    internal fun isRemote(source: String): Boolean =
+        source.startsWith("https://", ignoreCase = true) || source.startsWith("http://", ignoreCase = true)
 
     fun isSubscriptionLink(value: String): Boolean {
         val link = runCatching { unwrap(value) }.getOrElse { return false }
@@ -44,7 +47,7 @@ object SubscriptionQuickImport {
             link.any { it == '\n' || it == '\r' || it.isWhitespace() }) return false
         val scheme = link.substringBefore("://", "").lowercase(Locale.ROOT)
         if (scheme in shareSchemes) return link.substringAfter("://").isNotBlank()
-        if (scheme !in setOf("http", "https")) return false
+        if (!isRemote(link)) return false
         val uri = runCatching { URI(link) }.getOrNull() ?: return false
         return !uri.host.isNullOrBlank()
     }

@@ -5,6 +5,15 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class XrayTransportCountersTest {
+    @Test fun directAndBlockAliasesAreNeverLiveProxyTransports() {
+        val sample = XrayTransportCounters.fromConfig("""{"outbounds":[
+            {"tag":"d","protocol":"direct"}, {"tag":"b","protocol":"block"},
+            {"tag":"block","protocol":"vless"}]}""")
+        assertNull(sample.observed("d,downlink,10;b,uplink,33"))
+        assertEquals(7L, sample.sample("b,uplink,33;block,uplink,7", 0L).delta?.upload)
+        assertEquals("TCP", sample.observed("block,uplink,7"))
+    }
+
     private val counters = XrayTransportCounters.fromConfig("""
         {"outbounds":[
           {"tag":"first","protocol":"vless","streamSettings":{"network":"raw"}},
@@ -12,6 +21,13 @@ class XrayTransportCountersTest {
           {"tag":"direct","protocol":"freedom"}
         ]}
     """.trimIndent())
+
+    @Test fun methodOverridesNetworkForUploadClassification() {
+        val sample = XrayTransportCounters.fromConfig("""{"outbounds":[
+            {"tag":"p","protocol":"vless","streamSettings":{"method":"xhttp","network":"tcp"}}]}""")
+        assertEquals("XHTTP", sample.observed("p,uplink,100"))
+        assertEquals(true, sample.onlyXhttpUpload("p,uplink,100"))
+    }
 
     @Test fun labelFollowsTheOutboundThatCarriedTraffic() {
         assertEquals("TCP", counters.observed("second,downlink,0;first,uplink,83"))

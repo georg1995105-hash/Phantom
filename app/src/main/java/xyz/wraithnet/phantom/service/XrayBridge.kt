@@ -171,7 +171,7 @@ internal class XrayBridge(private val context: Context, val alternate: Boolean =
 
     data class TrafficSample(
         val bytes: TrafficBytes, val transport: String?, val rate: AutomaticRates.Sample? = null,
-        val xhttpTx: Boolean = false,
+        val xhttpTx: Boolean = false, val checkResponse: Boolean = false,
     )
 
     fun traffic(): TrafficSample? {
@@ -187,7 +187,8 @@ internal class XrayBridge(private val context: Context, val alternate: Boolean =
                         TrafficBytes(down, up), message.data.getString(XrayWorkerService.TRANSPORT),
                         message.data.getString(XrayWorkerService.RATE_TAG)?.let {
                             AutomaticRates.Sample(it, message.data.getLong(XrayWorkerService.RATE_BYTES))
-                        }, message.data.getBoolean(XrayWorkerService.XHTTP_TX)))
+                        }, message.data.getBoolean(XrayWorkerService.XHTTP_TX),
+                        message.data.getBoolean(XrayWorkerService.CHECK_RESPONSE)))
                 }
                 done.countDown()
             }

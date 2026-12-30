@@ -9,7 +9,6 @@ import libv2ray.CoreController
 import libv2ray.Libv2ray
 import xyz.wraithnet.phantom.BuildConfig
 import xyz.wraithnet.phantom.data.TrafficBytes
-import xyz.wraithnet.phantom.data.TrafficRates
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -169,8 +168,9 @@ open class XrayWorkerService : Service() {
                     } else if (!submit {
                         try {
                             val report = runCatching { core?.queryAllOutboundTrafficStats() }.getOrNull()
-                            val delta = report?.let(TrafficRates::bytesFromReport)
                             val now = SystemClock.elapsedRealtime()
+                            val sample = transports.sample(report, now)
+                            val delta = sample.delta
                             val previous = lastStatsAt
                             lastStatsAt = if (delta == null) null else now
                             val rate = if (previous != null && report != null && delta != null)
@@ -187,6 +187,7 @@ open class XrayWorkerService : Service() {
                                 putLong(UPLOAD, bytes?.upload ?: -1L)
                                 if (bytes != null && report != null) {
                                     putString(TRANSPORT, transports.stableLabel(report))
+                                    putBoolean(CHECK_RESPONSE, sample.checkResponse)
                                     if (delta != null && delta.download == 0L && delta.upload > 0L)
                                         putBoolean(XHTTP_TX, transports.onlyXhttpUpload(report))
                                 }
@@ -246,6 +247,7 @@ open class XrayWorkerService : Service() {
         const val UPLOAD = "upload"
         const val TRANSPORT = "transport"
         const val XHTTP_TX = "xhttpTx"
+        const val CHECK_RESPONSE = "checkResponse"
         const val AUTO_TAGS = "autoTags"
         const val RATE_TAG = "rateTag"
         const val RATE_BYTES = "rateBytes"

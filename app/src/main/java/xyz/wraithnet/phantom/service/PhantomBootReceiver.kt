@@ -36,6 +36,9 @@ class PhantomBootReceiver : BroadcastReceiver() {
         runCatching {
             startVpnCommand(context, Intent(context, PhantomVpnService::class.java)
                 .setAction(PhantomVpnService.ACTION_BOOT_START))
+        }.onFailure {
+            VpnEventLog.record(context, "error",
+                "Android не запустил VPN после включения телефона. Откройте Phantom для подключения.")
         }
     }
 }

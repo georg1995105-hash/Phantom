@@ -10,6 +10,29 @@ import org.junit.runner.RunWith
 /** Real SharedPreferences recovery and serializable UI/Worker mutations. */
 @RunWith(AndroidJUnit4::class)
 class SubscriptionStoreSafetyTest {
+    @Test fun damagedCurrentNeverRestoresDeletedOwners() {
+        val context = object : android.content.ContextWrapper(InstrumentationRegistry.getInstrumentation().targetContext) {
+            override fun getSharedPreferences(name: String, mode: Int) =
+                super.getSharedPreferences("delete-rollback-$name", mode)
+        }
+        val prefs = context.getSharedPreferences("phantom_data", Context.MODE_PRIVATE)
+        assertTrue(prefs.edit().clear().commit())
+        try {
+            val store = SubscriptionStore(context)
+            val a = SubscriptionParser.parse("vless://00000000-0000-0000-0000-000000000001@a.invalid:443#A")
+            val b = SubscriptionParser.parse("vless://00000000-0000-0000-0000-000000000002@b.invalid:443#B")
+            store.write(listOf(a, b))
+            for (expected in listOf(listOf(b), emptyList())) {
+                store.write(expected)
+                assertTrue(SubscriptionCipher.isEncrypted(prefs.getString("subscriptions_previous", null)!!))
+                assertTrue(prefs.edit().putString("subscriptions", "{broken").commit())
+                assertEquals(expected, SubscriptionStore(context).read())
+            }
+        } finally {
+            assertTrue(prefs.edit().clear().commit())
+        }
+    }
+
     @Test fun unchangedSelectionKeepsTheEncryptedSnapshotAndChangedSelectionRemainsRecoverable() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val prefs = context.getSharedPreferences("phantom_data", Context.MODE_PRIVATE)

@@ -11,31 +11,24 @@ internal data class TcpEndpoint(val host: String, val port: Int) {
                 return emptyList()
             }
             if (!profile.raw.trimStart().startsWith("{")) {
+                if (profile.scheme.lowercase() in setOf("vless", "vmess", "trojan") &&
+                    needsUdpProbe(XrayConfigBuilder.shareOutbound(profile))) return emptyList()
                 // Old backups may lack the parsed address or port. Recover them from the share link.
                 val entry = if (profile.address.isNotBlank() && profile.port != null) profile
                     else SubscriptionParser.parse(profile.raw).servers.single()
                 return listOfNotNull(of(entry.address, entry.port ?: 443))
             }
             val config = JSONObject(profile.raw)
-            val outbounds = config.optJSONArray("outbounds") ?: return listOfNotNull(publishedEntry(config))
-            val entries = (0 until outbounds.length()).mapNotNull(outbounds::optJSONObject)
-                .filterNot { it.optString("protocol") in setOf("freedom", "blackhole", "dns", "loopback") }
-                .filterNot { it.has("proxySettings") ||
-                    !it.optJSONObject("streamSettings")?.optJSONObject("sockopt")?.optString("dialerProxy").isNullOrEmpty() }
-            if (entries.size <= 1) return entries.mapNotNull(::publishedEntry)
-            val balancers = config.optJSONObject("routing")?.optJSONArray("balancers") ?: return emptyList()
-            val prefixes = mutableSetOf<String>()
-            val fallbacks = mutableSetOf<String>()
-            for (index in 0 until balancers.length()) {
-                val balancer = balancers.optJSONObject(index) ?: continue
-                balancer.optString("fallbackTag").takeIf(String::isNotBlank)?.let(fallbacks::add)
-                val selectors = balancer.optJSONArray("selector") ?: continue
-                for (i in 0 until selectors.length()) selectors.optString(i).takeIf(String::isNotBlank)?.let(prefixes::add)
-            }
-            return entries.filter {
-                val tag = it.optString("tag")
-                tag in fallbacks || prefixes.any(tag::startsWith)
-            }.mapNotNull(::publishedEntry).distinct()
+            return XrayOutboundLabels.configuredEntries(config).mapNotNull(::publishedEntry).distinct()
+        }
+
+        internal fun needsUdpProbe(outbound: JSONObject): Boolean {
+            val stream = outbound.optJSONObject("streamSettings") ?: return false
+            val network = stream.optString("method", stream.optString("network")).lowercase()
+            if (network in setOf("kcp", "mkcp")) return true
+            val alpn = stream.optJSONObject("tlsSettings")?.optJSONArray("alpn")
+            return network in setOf("xhttp", "splithttp") && stream.optString("security").equals("tls", true) &&
+                alpn?.length() == 1 && alpn.optString(0) == "h3"
         }
 
         private fun publishedEntry(outbound: JSONObject): TcpEndpoint? {
@@ -43,7 +36,9 @@ internal data class TcpEndpoint(val host: String, val port: Int) {
             if (protocol !in setOf("vless", "vmess", "trojan", "shadowsocks", "socks", "http",
                     "anytls")) return null
             val stream = outbound.optJSONObject("streamSettings")
-            if (ProtocolSupport.isHysteria(stream?.optString("network").orEmpty())) return null
+            if (ProtocolSupport.isHysteria(stream?.optString("network").orEmpty()) || needsUdpProbe(outbound) ||
+                outbound.has("proxySettings") ||
+                !stream?.optJSONObject("sockopt")?.optString("dialerProxy").isNullOrEmpty()) return null
             val settings = outbound.optJSONObject("settings") ?: outbound
             val peers = settings.optJSONArray(if (protocol in setOf("vmess", "vless")) "vnext" else "servers")
             val peer = if (peers == null) settings else peers.optJSONObject(0)?.takeIf { peers.length() == 1 } ?: return null
@@ -119,9 +114,7 @@ internal data class TcpEndpoint(val host: String, val port: Int) {
                         !it.optString("domainStrategy", "AsIs").equals("AsIs", true) || it.has("addressPortStrategy")
                 } == true) return null
             if (network == "xhttp" || network == "splithttp") {
-                // Xray 26.11.9 decideHTTPVersion uses H3 only with exactly one ALPN.
-                val alpn = stream?.optJSONObject("tlsSettings")?.optJSONArray("alpn")
-                if (stream?.optString("security").equals("tls", true) && alpn?.length() == 1 && alpn.optString(0) == "h3") return null
+                if (needsUdpProbe(outbound)) return null
                 val settings = stream?.optJSONObject("xhttpSettings") ?: stream?.optJSONObject("splithttpSettings")
                 if ((settings?.optJSONObject("extra") ?: settings)?.has("downloadSettings") == true) return null
             }

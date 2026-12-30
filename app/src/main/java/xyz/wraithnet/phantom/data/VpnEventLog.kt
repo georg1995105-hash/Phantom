@@ -23,10 +23,25 @@ object VpnEventLog {
             "disconnected" -> "Отключено"
             "error" -> "Ошибка"
             "ping" -> "Проверка пинга"
+            "transport" -> "Проверка связи"
+            "degraded" -> "Связь не подтверждена"
+            "storage" -> "Хранилище VPN"
+            "endpoint" -> "Адрес сервера"
             "update" -> "Загрузка обновления"
             else -> "Событие"
         }
-        val safeReason = if (state in setOf("error", "ping", "update")) scrub(message) else ""
+        val safeReason = when (state) {
+            "error", "ping", "update", "transport", "storage", "endpoint" -> scrub(message)
+            // Native errors may include a provider payload. Only emit fixed categories.
+            "degraded" -> when {
+                message.startsWith("Нет физического подключения") -> "Нет подключения к сети"
+                message.startsWith("Локальный мост") -> "Локальный мост недоступен"
+                message.contains("HTTPS через VPN не подтвердился") -> "Контрольные сайты не ответили через прокси"
+                message.contains("трафик заблокирован", ignoreCase = true) -> "Трафик заблокирован"
+                else -> ""
+            }
+            else -> ""
+        }
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val existing = runCatching {
             JSONArray(prefs.getString(KEY, "[]") ?: "[]")
@@ -64,6 +79,7 @@ object VpnEventLog {
         }.plus(listOfNotNull(last)).sortedByDescending { it.timeMillis }.take(LIMIT)
     }.getOrDefault(emptyList())
 
+    @Synchronized
     fun clear(context: Context) {
         context.getSharedPreferences(RECOVERY, Context.MODE_PRIVATE).edit().clear().apply()
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY).apply()

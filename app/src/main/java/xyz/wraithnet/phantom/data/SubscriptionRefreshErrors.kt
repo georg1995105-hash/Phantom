@@ -12,9 +12,16 @@ internal object SubscriptionRefreshErrors {
     fun describe(failure: Throwable, throughVpn: Boolean): String {
         val chain = generateSequence(failure) { it.cause }.take(8).toList()
         val text = chain.mapNotNull { it.message }.joinToString(" ").lowercase(Locale.ROOT)
+        if (text.contains("не удалось подтвердить json-профили с одинаковыми именами")) {
+            return "Не удалось различить одноимённые серверы. Сохранённая подписка оставлена без изменений."
+        }
         if (text.contains("vpn сменился") || text.contains("запущенная нода") ||
             text.contains("выбранная нода vpn")) {
             return "Активная VPN-нода отключилась или изменилась. Переподключите VPN."
+        }
+        if (text.contains("несовместим с phantom") || text.contains("не сохранил формат профилей") ||
+            text.contains("повреждённая ссылка сервера") || text.contains("неподдерживаемый транспорт")) {
+            return "Провайдер прислал несовместимый профиль. Сохранённая подписка оставлена без изменений."
         }
         val http = Regex("""\bhttp\s+(\d{3})\b""").find(text)?.groupValues?.getOrNull(1)
         if (http != null) return "Сервер подписки ответил HTTP $http"

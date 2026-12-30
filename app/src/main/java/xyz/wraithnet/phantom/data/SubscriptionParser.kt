@@ -8,7 +8,19 @@ object SubscriptionParser {
     fun parse(input: String, title: String? = null): Subscription =
         parseFeed(input, title, false)
 
-    internal fun parseFeed(input: String, title: String?, refreshing: Boolean): Subscription {
+    /** Ephemeral counts only. No rejected URLs, credentials or provider text in notices. */
+    internal class ImportSummary {
+        var unsupported = 0
+        var malformed = 0
+
+        fun message(accepted: Int): String {
+            if (unsupported == 0 && malformed == 0) return "Подписка добавлена"
+            return "Добавлено серверов — $accepted. Пропущено неподдерживаемых ссылок — $unsupported, повреждённых — $malformed."
+        }
+    }
+
+    internal fun parseFeed(input: String, title: String?, refreshing: Boolean,
+        summary: ImportSummary? = null): Subscription {
         require(input.length <= JsonInputBudget.PROFILE_BYTES &&
             Utf8Size.of(input) <= JsonInputBudget.PROFILE_BYTES) { "Подписка слишком большая" }
         val normalized = input.trim().removePrefix("\uFEFF").trimStart()
@@ -16,8 +28,16 @@ object SubscriptionParser {
 
         val decoded = decodeIfBase64(normalized)
         JsonInputBudget.validate(decoded)
+        val metadata = SubscriptionHeaders.inline(decoded)
+        fun hasPlugin(line: String) = runCatching { ShareLinkCodec.hasShadowsocksPlugin(line) }.getOrDefault(false)
         fun entry(line: String, index: Int): ServerProfile? {
             val server = parseLink(line, index)
+            if (summary != null && server == null && !line.startsWith('#')) {
+                val scheme = line.substringBefore(":", "").lowercase()
+                if (scheme == "ss" && hasPlugin(line)) summary.unsupported++
+                else if (scheme in supported) summary.malformed++
+                else if (line.contains("://")) summary.unsupported++
+            }
             // Initial imports may skip malformed siblings. During refresh a
             // damaged supported entry must not silently delete a saved route.
             require(!refreshing || server != null || line.substringBefore(":", "").lowercase() !in supported) {
@@ -40,14 +60,27 @@ object SubscriptionParser {
             decoded.startsWith("{") -> parseJsonObject(JSONObject(decoded), ::arrayEntry)
             else -> parseLinks(decoded, ::entry)
         }
-        require(servers.isNotEmpty()) { "Не найдено ни одного поддерживаемого сервера" }
+        require(servers.isNotEmpty()) {
+            if (decoded.startsWith("ss://", ignoreCase = true) && hasPlugin(decoded))
+                "Плагины Shadowsocks пока не поддерживаются"
+            else if (decoded.lineSequence().any { it.trimStart().startsWith("proxies:") ||
+                    it.trimStart().startsWith("proxy-groups:") })
+                "Формат Clash YAML не поддерживается. Запросите Xray JSON или список ссылок."
+            else "Не найдено ни одного поддерживаемого сервера"
+        }
         require(servers.size <= 5000) { "В одной подписке поддерживается не более 5000 серверов" }
 
         return Subscription(
             id = UUID.randomUUID().toString(),
-            title = title ?: inferTitle(servers),
+            title = title ?: SubscriptionHeaders.decodeTitle(metadata["profile-title"]) ?: inferTitle(servers),
             source = normalized,
             servers = servers,
+            updateIntervalSeconds = SubscriptionRefreshTiming.providerIntervalSeconds(metadata["profile-update-interval"]) ?: 3600,
+            announcement = SubscriptionHeaders.decodeAnnouncement(metadata["announce"]),
+            uploadBytes = SubscriptionHeaders.userInfo(metadata["subscription-userinfo"], "upload"),
+            downloadBytes = SubscriptionHeaders.userInfo(metadata["subscription-userinfo"], "download"),
+            totalBytes = SubscriptionHeaders.userInfo(metadata["subscription-userinfo"], "total"),
+            expiresAt = SubscriptionHeaders.userInfo(metadata["subscription-userinfo"], "expire"),
         )
     }
 
@@ -84,7 +117,7 @@ object SubscriptionParser {
         // A decoded payload is mandatory in both Xray share-link builders.
         // Skip broken entries without losing the usable siblings of a mixed feed.
         if ((scheme == "ss" && ss == null) || (scheme == "vmess" && vmess == null)) return null
-        val host = ss?.host ?: vmess?.optString("add") ?: uri?.host.orEmpty()
+        val host = ss?.host ?: vmess?.optString("add") ?: uri?.host.orEmpty().removeSurrounding("[", "]")
         val name = fragment?.takeIf(String::isNotBlank) ?: vmess?.optString("ps")?.takeIf(String::isNotBlank)
         require(name == null || name.length <= 4096) { "Название сервера слишком длинное" }
         return ServerProfile(
@@ -118,6 +151,8 @@ object SubscriptionParser {
 
     private fun parseJsonConfig(config: JSONObject, index: Int): ServerProfile {
         val outbounds = config.optJSONArray("outbounds")
+        if (outbounds?.optJSONObject(0)?.let { it.has("type") && !it.has("protocol") } == true)
+            throw IllegalArgumentException("Формат sing-box JSON не поддерживается. Запросите Xray JSON или список ссылок.")
         require(if (config.has("outbounds")) outbounds != null && outbounds.length() > 0 &&
             (0 until outbounds.length()).all { !(outbounds.optJSONObject(it)?.opt("protocol") as? String).isNullOrBlank() }
             else !(config.opt("protocol") as? String).isNullOrBlank()) {
@@ -144,7 +179,7 @@ object SubscriptionParser {
             .ifBlank { config.optString("tag") }
             .takeIf(String::isNotBlank)
 
-    private fun decodeIfBase64(value: String): String {
+    internal fun decodeIfBase64(value: String): String {
         if (value.startsWith("http://") || value.startsWith("https://") || value.contains("://")) return value
         return runCatching {
             val decoded = ShareLinkCodec.base64Text(value).trim().removePrefix("\uFEFF").trimStart()

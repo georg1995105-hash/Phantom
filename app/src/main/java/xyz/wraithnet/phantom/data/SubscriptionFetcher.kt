@@ -55,6 +55,7 @@ object SubscriptionFetcher {
         previous: Subscription? = null,
         vpnRoute: ActiveVpnSubscriptionProxy.Route? = null,
         manual: Boolean = false,
+        summary: SubscriptionParser.ImportSummary? = null,
     ): DownloadedSubscription {
         val headers = mapOf(
             "User-Agent" to "Phantom/${BuildConfig.VERSION_NAME}",
@@ -70,10 +71,13 @@ object SubscriptionFetcher {
         ) { response -> readSubscription(response, url, previous) }
         val source = url.toHttpUrl()
         val saved = previous?.takeIf { it.source == url }
-        val links = withContext(Dispatchers.Default) { SubscriptionParser.parseFeed(primary.body, null, saved != null).servers }
+        val links = withContext(Dispatchers.Default) { SubscriptionParser.parseFeed(primary.body, null, saved != null, summary).servers }
+        val names = links.map { it.name }
+        val savedJson = saved?.servers?.any { it.scheme == "xray" } == true
+        val duplicates = names.toSet().size != names.size
         val canNegotiate = !usesProviderJson(url) && source.isHttps &&
             source.pathSegments.lastOrNull { it.isNotBlank() } !in listOf(null, "json") &&
-            links.none { it.scheme == "xray" }
+            links.none { it.scheme == "xray" } && (!duplicates || savedJson)
         val candidate = source.newBuilder().encodedPath(source.encodedPath.trimEnd('/') + "/json").build()
         val full = if (!canNegotiate) null else try {
             withContext(Dispatchers.IO) { SubscriptionRefresh.requireCurrent(context, vpnRoute) }
@@ -82,7 +86,9 @@ object SubscriptionFetcher {
                 val body = response.body?.byteStream()?.use {
                     PhantomHttp.readUtf8Limited(it, JsonInputBudget.PROFILE_BYTES)
                 } ?: return@get null
-                matchingProviderJson(body, links.map { it.name }, saved)
+                ProviderSubscriptionFormat.matchingJson(body, names, saved) {
+                    VpnProfilePreflight.validateSubscription(it, saved)
+                }
             }
         } catch (cancel: kotlinx.coroutines.CancellationException) {
             throw cancel
@@ -91,16 +97,21 @@ object SubscriptionFetcher {
         } catch (_: IllegalArgumentException) {
             null
         }
+        if (full == null) withContext(Dispatchers.Default) {
+            require(!canNegotiate || !duplicates || !savedJson) {
+                "Не удалось подтвердить JSON-профили с одинаковыми именами. Сохранённая подписка оставлена без изменений."
+            }
+            ProviderSubscriptionFormat.requirePreserved(saved, links)
+            VpnProfilePreflight.validateSubscription(links, saved)
+        }
         withContext(Dispatchers.IO) { SubscriptionRefresh.requireCurrent(context, vpnRoute) }
-        if (full != null) return primary.copy(body = full)
-        ProviderSubscriptionFormat.requirePreserved(saved, links)
-        return primary
+        return if (full != null) primary.copy(body = full) else primary
     }
 
     internal fun matchingProviderJson(body: String, names: List<String>, previous: Subscription? = null): String? =
         ProviderSubscriptionFormat.matchingJson(body, names, previous)
 
-    private fun readSubscription(response: okhttp3.Response, url: String,
+    internal fun readSubscription(response: okhttp3.Response, url: String,
         previous: Subscription?): DownloadedSubscription {
         val bytes = response.body?.byteStream() ?: error("Пустой ответ сервера подписки")
         val body = bytes.use { PhantomHttp.readUtf8Limited(it, JsonInputBudget.PROFILE_BYTES) }
@@ -114,17 +125,23 @@ object SubscriptionFetcher {
                 (parsed.optJSONObject(it)?.optJSONArray("outbounds")?.length() ?: 0) > 0
             }) { "Сервер не вернул профили Xray JSON" }
         }
+        val normalized = body.trim().removePrefix("\uFEFF").trimStart()
+        val decoded = if (normalized.startsWith('[') || normalized.startsWith('{')) normalized
+            else SubscriptionParser.decodeIfBase64(normalized)
+        val inline = SubscriptionHeaders.inline(decoded)
+        fun field(name: String): String? = response.header(name) ?: inline[name]
+        val usage = field("subscription-userinfo")
         return DownloadedSubscription(
-            body = body,
-            title = SubscriptionHeaders.decodeTitle(response.header("profile-title")),
+            body = decoded,
+            title = SubscriptionHeaders.decodeTitle(field("profile-title")),
             updateIntervalSeconds = SubscriptionRefreshTiming.providerIntervalSeconds(
-                response.header("profile-update-interval")),
-            uploadBytes = parseUserInfo(response.header("subscription-userinfo"), "upload"),
-            downloadBytes = parseUserInfo(response.header("subscription-userinfo"), "download"),
-            totalBytes = parseUserInfo(response.header("subscription-userinfo"), "total"),
-            expiresAt = parseUserInfo(response.header("subscription-userinfo"), "expire") ?: previous?.expiresAt,
-            announcement = if (response.header("announce") == null) previous?.announcement
-                else SubscriptionHeaders.decodeAnnouncement(response.header("announce")),
+                field("profile-update-interval")),
+            uploadBytes = SubscriptionHeaders.userInfo(usage, "upload"),
+            downloadBytes = SubscriptionHeaders.userInfo(usage, "download"),
+            totalBytes = SubscriptionHeaders.userInfo(usage, "total"),
+            expiresAt = SubscriptionHeaders.userInfo(usage, "expire") ?: previous?.expiresAt,
+            announcement = if (field("announce") == null) previous?.announcement
+                else SubscriptionHeaders.decodeAnnouncement(field("announce")),
             supportUrl = if (response.header("support-url") == null) previous?.supportUrl
                 else SubscriptionHeaders.safeHttpUrl(response.header("support-url")),
             webPageUrl = if (response.header("profile-web-page-url") == null) previous?.webPageUrl
@@ -135,11 +152,4 @@ object SubscriptionFetcher {
                 else null,
         )
     }
-
-    private fun parseUserInfo(value: String?, key: String): Long? = value
-        ?.split(';')
-        ?.firstOrNull { it.trim().startsWith("$key=", ignoreCase = true) }
-        ?.substringAfter('=')
-        ?.trim()
-        ?.toLongOrNull()
 }

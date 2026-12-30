@@ -78,7 +78,9 @@ class TcpEndpointTest {
             assertTrue(TcpEndpoint.listEntries(profile(link)).isEmpty())
         }
         val h3 = "vless://00000000-0000-4000-8000-000000000001@edge.test:8443?type=xhttp&security=tls&alpn=h3"
-        assertEquals(listOf(TcpEndpoint("edge.test", 8443)), TcpEndpoint.listEntries(profile(h3)))
+        assertTrue(TcpEndpoint.listEntries(profile(h3)).isEmpty())
+        assertEquals(h3, LatencyProbe.udpEntries(profile(h3)).first.single().raw)
+        assertEquals(listOf(peer), TcpEndpoint.listEntries(profile("$key?type=xhttp&security=tls&alpn=h2,h3")))
         val first = XrayConfigBuilder.shareOutbound(profile(key)).put("tag", "pool-first")
         val second = XrayConfigBuilder.shareOutbound(profile("hy2://secret@edge.test:8443")).put("tag", "fallback")
         val unrelated = XrayConfigBuilder.shareOutbound(profile("hy2://secret@other.test:443")).put("tag", "other")
@@ -87,6 +89,27 @@ class TcpEndpointTest {
         assertEquals(listOf(peer), TcpEndpoint.listEntries(profile(root.toString())))
         root.remove("routing")
         assertTrue(TcpEndpoint.listEntries(profile(root.toString())).isEmpty())
+    }
+
+    @Test fun onlyTheConfiguredPoolCanSupplyTheDisplayedLatency() {
+        val primary = XrayConfigBuilder.shareOutbound(profile(key)).put("tag", "primary")
+        val backup = XrayConfigBuilder.shareOutbound(profile(key.replace("[2001:db8::7]", "fast.test"))).put("tag", "backup")
+        val root = JSONObject("""{"inbounds":[{"protocol":"socks","tag":"a"}],
+            "routing":{"rules":[{"inboundTag":"b","balancerTag":"other"},{"inboundTag":"a","balancerTag":"auto"}],
+            "balancers":[{"tag":"auto","selector":["primary"],"fallbackTag":"backup"},
+                         {"tag":"other","selector":["backup"]}]}}""")
+            .put("outbounds", JSONArray().put(backup).put(primary))
+        assertEquals(listOf(peer), TcpEndpoint.listEntries(profile(root.toString())))
+        root.getJSONObject("routing").getJSONArray("balancers").getJSONObject(0).put("selector", "primary")
+        root.getJSONObject("routing").getJSONArray("rules").getJSONObject(1)
+            .put("network", JSONArray().put("tcp").put("udp"))
+        assertEquals(listOf(peer), TcpEndpoint.listEntries(profile(root.toString())))
+        primary.put("streamSettings", JSONObject("""{"network":"xhttp","security":"tls","tlsSettings":{"alpn":["h3"]}}"""))
+        val row = profile(root.toString())
+        assertTrue(TcpEndpoint.listEntries(row).isEmpty())
+        val isolated = JSONObject(LatencyProbe.udpEntries(row).first.single().raw).getJSONArray("outbounds")
+        assertEquals(1, isolated.length())
+        assertEquals("primary", isolated.getJSONObject(0).getString("tag"))
     }
 
     @Test fun independentTcpDoesNotSelectAnArbitraryBalancerOrUdpNode() {

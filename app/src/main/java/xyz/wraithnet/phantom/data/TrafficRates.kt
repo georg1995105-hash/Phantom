@@ -24,7 +24,12 @@ data class TrafficBytes(val download: Long = 0, val upload: Long = 0) {
 object TrafficRates {
     fun fromXrayReport(report: String, elapsedMs: Long): TrafficRate? = bytesFromReport(report)?.rate(elapsedMs)
 
-    fun bytesFromReport(report: String): TrafficBytes? {
+    fun bytesFromReport(report: String): TrafficBytes? =
+        bytesFromReport(report, setOf("block")) { _, _ -> }
+
+    /** Runtime reports use the actual blackhole tags from this exact configuration. */
+    internal fun bytesFromReport(report: String, ignoredTags: Set<String>,
+        observe: (String, TrafficBytes) -> Unit): TrafficBytes? {
         var upload = 0L
         var download = 0L
         for (entry in report.split(';')) {
@@ -33,12 +38,14 @@ object TrafficRates {
             if (parts.size != 3) return null
             val value = parts[2].toLongOrNull() ?: return null
             if (value < 0L) return null
-            if (parts[0] == "block") continue
+            if (parts[0] in ignoredTags) continue
             when (parts[1]) {
                 "uplink" -> upload = (upload + value).takeIf { it >= upload } ?: Long.MAX_VALUE
                 "downlink" -> download = (download + value).takeIf { it >= download } ?: Long.MAX_VALUE
                 else -> return null
             }
+            if (value > 0) observe(parts[0], if (parts[1] == "uplink")
+                TrafficBytes(upload = value) else TrafficBytes(download = value))
         }
         return TrafficBytes(download, upload)
     }

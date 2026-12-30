@@ -2,13 +2,30 @@ package xyz.wraithnet.phantom.service
 
 import org.json.JSONObject
 import xyz.wraithnet.phantom.data.XrayOutboundLabels
+import xyz.wraithnet.phantom.data.TrafficBytes
+import xyz.wraithnet.phantom.data.TrafficRates
 
 /** Use the dominant observed transport and keep brief background samples from changing the label. */
 internal class XrayTransportCounters(
     private val byTag: Map<String, String>,
     private val transportNames: Map<String, String> = emptyMap(),
     private val configuredLabel: String? = null,
+    private val blockedTags: Set<String> = emptySet(),
 ) {
+    private val responseWatch = UploadResponseWatch()
+
+    data class Sample(val delta: TrafficBytes?, val checkResponse: Boolean)
+
+    fun sample(report: String?, now: Long): Sample {
+        val byOutbound = mutableMapOf<String, TrafficBytes>()
+        val total = report?.let {
+            TrafficRates.bytesFromReport(it, blockedTags) { tag, bytes ->
+                if (tag in byTag) byOutbound[tag] = (byOutbound[tag] ?: TrafficBytes()) + bytes
+            }
+        }
+        return Sample(total, responseWatch.sample(byOutbound, total, now))
+    }
+
     private var displayed: String? = null
     private var pending: String? = null
 
@@ -30,7 +47,7 @@ internal class XrayTransportCounters(
         var seen = false
         for (entry in report.split(';')) {
             val fields = entry.split(',')
-            if (fields.size != 3 || fields[0] == "block" || fields[1] != "uplink") continue
+            if (fields.size != 3 || fields[0] in blockedTags || fields[1] != "uplink") continue
             if ((fields[2].toLongOrNull() ?: return false) <= 0L) continue
             val label = byTag[fields[0]] ?: return false
             if ((transportNames[label] ?: label) != "XHTTP") return false
@@ -61,18 +78,20 @@ internal class XrayTransportCounters(
             val root = JSONObject(json)
             val outbounds = root.getJSONArray("outbounds")
             val names = mutableMapOf<String, String>()
+            val blocked = mutableSetOf<String>()
             val labels = buildMap {
                 for (i in 0 until outbounds.length()) {
                     val outbound = outbounds.optJSONObject(i) ?: continue
                     val tag = outbound.optString("tag")
                     if (tag.isBlank() || tag.any { it in ",;>" }) continue
+                    if (outbound.optString("protocol").lowercase() in setOf("blackhole", "block")) blocked.add(tag)
                     val description = XrayOutboundLabels.describe(outbound)?.let { "$it · JSON" } ?: continue
                     put(tag, description)
                     names[description] = XrayOutboundLabels.transport(outbound)
                 }
             }
             XrayTransportCounters(labels, names,
-                XrayOutboundLabels.configured(root)?.let { "$it · JSON" })
+                XrayOutboundLabels.configured(root)?.let { "$it · JSON" }, blocked)
         }.getOrElse { XrayTransportCounters(emptyMap()) }
     }
 }

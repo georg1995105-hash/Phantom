@@ -91,6 +91,16 @@ class LatencyProbeAndroidTest {
         assertNull(LatencyProbe.checkTraffic(instrumentation.targetContext, wrong, target, 2_000))
     }
 
+    @Test fun h3ListPingNeverAcceptsABareTcpListener() = runBlocking {
+        val ctx = instrumentation.targetContext
+        java.net.ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { listener ->
+            val row = SubscriptionParser.parse(
+                "vless://00000000-0000-4000-8000-000000000001@127.0.0.1:${listener.localPort}?type=xhttp&security=tls&alpn=h3"
+            ).servers.single()
+            assertNull(LatencyProbe.measureServer(ctx, row, target).milliseconds)
+        }
+    }
+
     @Test fun hysteriaListPingNeverAcceptsABareTcpListener() = runBlocking {
         val ctx = instrumentation.targetContext
         java.net.ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { listener ->
