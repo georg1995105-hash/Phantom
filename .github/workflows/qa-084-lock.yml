@@ -1,0 +1,85 @@
+name: Verify private Beta 084 build policy
+on:
+  push:
+    branches: [qa/084-verify-private-lock-20261230]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  policy:
+    if: github.actor == github.repository_owner && github.triggering_actor == github.actor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify native lock, baseline and rejection cases without signing access
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 6c517918fe5db380d47784ba9f29fccc5c1de42d
+          test "$(git rev-parse HEAD^^)" = e19491e260c0587126888321e38759a7a19ac1c1
+          test "$(git diff --name-only HEAD^^ HEAD^)" = scripts/release_xray_076.py
+          git diff --check HEAD^^ HEAD
+          python3 - <<'PY'
+          import ast, json, os, runpy, subprocess, tempfile, pathlib
+          from unittest.mock import patch
+          p='scripts/release_xray_076.py'
+          prev=subprocess.check_output(['git','show','HEAD^^:'+p],text=True)
+          new=pathlib.Path(p).read_text()
+          def fixed(src):
+              return [ast.dump(x) for x in ast.parse(src).body if isinstance(x,ast.FunctionDef) and x.name not in ('main','require_private_beta')]
+          assert fixed(new)==fixed(prev)
+          original={};exec(compile(prev,p,'exec'),original)
+          g=runpy.run_path(p)['main'].__globals__
+          assert all(g[k]==v for k,v in original.items() if k.isupper())
+          product='675e9d8abd252aaa4b2abf6bfd05aa8d7dfea74a'
+          assert g['BETA_084']==product
+          def gh(path):return json.loads(subprocess.check_output(['gh','api','repos/georg1995105-hash/Phantom/'+path]))
+          a=gh('actions/artifacts/18193636941')
+          assert a['workflow_run']['id']==52635807687 and not a['expired']
+          assert a['digest']=='sha256:f3fe99fbb687665d5dddd5a2672fc6c0cba54f8602baabe886d120b445dc286f'
+          assert gh('actions/runs/52635807687')['conclusion']=='success'
+          c=gh('compare/'+g['BETA_083']+'...'+product)
+          assert c['behind_by']==0 and c['ahead_by']==1
+          assert all(f['filename'].startswith('app/src/') or f['filename'] in ['docs/site-content.json','app/build.gradle.kts','RELEASE_NOTES.md'] for f in c['files'])
+          assert next(f['patch'] for f in c['files'] if f['filename']=='app/build.gradle.kts').count('\n+')==2
+          calls=[]
+          g['fetch']=lambda x:calls.append('fetch') or 'pinned'
+          g['verify']=lambda x,k:calls.append(k)
+          good=dict(source_sha=product,standalone_beta='true',private_candidate='true',release_channel='stable',publish_release='false',beta_base_run='52635807687',promote_private='false')
+          apk="package: name='xyz.wraithnet.phantom.beta' versionCode='111' versionName='0.3.84'"
+          def invoke(inputs,mode,answer,source=product):
+              pathlib.Path('event.json').write_text(json.dumps({'inputs':inputs}))
+              os.environ.update(GITHUB_EVENT_PATH='event.json',GITHUB_OUTPUT='outputs',SOURCE_SHA=source,ANDROID_HOME='/tmp')
+              with patch('subprocess.check_output',return_value=answer+'\n'):
+                  g['main'](['helper',mode,'test'])
+          def fail(*args):
+              n=len(calls)
+              try: invoke(*args)
+              except SystemExit: assert len(calls)==n
+              else: raise AssertionError('unsafe inputs accepted')
+          with tempfile.TemporaryDirectory() as td:
+              os.chdir(td)
+              pathlib.Path('app').mkdir()
+              pathlib.Path('app/build.gradle.kts').write_text('versionName = "0.3.84"\n')
+              invoke(good,'select',product)
+              invoke(good,'verify-apk',apk)
+              assert calls==['fetch','apk']
+              for k,v in dict(source_sha='f'*40,standalone_beta='false',private_candidate='false',release_channel='beta',publish_release='true',promote_private='true',beta_base_run='52592559354',candidate_run_id='5',private_base_run='5',candidate_apk_sha256='0'*64).items():
+                  bad=dict(good,**{k:v})
+                  fail(bad,'select',product)
+                  fail(bad,'verify-apk',apk)
+              for wrong in [apk.replace('.beta',''),apk.replace('111','112'),apk.replace('0.3.84','0.3.85')]:fail(good,'verify-apk',wrong)
+              fail(good,'select','a'*40)
+              fail(dict(good,source_sha='a'*40),'select','a'*40,'a'*40)
+              fail(dict(good,source_sha='a'*40),'verify-apk',apk,'a'*40)
+              old=dict(good,source_sha=g['BETA_083'],beta_base_run='52592559354')
+              invoke(old,'select',g['BETA_083'],g['BETA_083'])
+              invoke(old,'verify-apk',apk.replace('111','110').replace('0.3.84','0.3.83'),g['BETA_083'])
+              assert calls==['fetch','apk','fetch','apk']
+          print('Pinned 084 and 083 accepted; 26 forbidden cases rejected; identity and native digests unchanged')
+          PY
