@@ -71,3 +71,25 @@ def fresh_ui_xml(package, allow_missing=False, check_output=subprocess.check_out
         return None
     assert xml.strip(), "Empty UI hierarchy"
     return xml
+
+
+def compact_server_rtts(root):
+    """Match only the same server row, including API 37's sibling semantics."""
+    import re
+    parents = {child: parent for parent in root.iter() for child in parent}
+    prefix = "Выбрать сервер "
+    measured = {}
+    for row in root.iter("node"):
+        label = row.get("content-desc", "")
+        if not label.startswith(prefix):
+            continue
+        container = parents.get(row)
+        if container is None or not row.get("bounds") or container.get("bounds") != row.get("bounds"):
+            container = row
+        nodes = list(container.iter("node"))
+        if sum(n.get("content-desc", "").startswith(prefix) for n in nodes) != 1:
+            continue
+        values = [n.get("text", "") for n in nodes if re.fullmatch(r"[1-9][0-9]* мс", n.get("text", ""))]
+        if len(values) == 1:
+            measured[label[len(prefix):]] = values[0]
+    return measured

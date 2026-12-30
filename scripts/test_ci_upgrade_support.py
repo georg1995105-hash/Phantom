@@ -15,6 +15,22 @@ def stat(state="S", pid=PID, start=START):
     return f"{pid} (name with ) spaces) " + " ".join([state] + ["0"] * 18 + [str(start)] + ["0"] * 30)
 
 
+class ServerRttTest(unittest.TestCase):
+    def test_api37_sibling_and_nested_rtts_do_not_cross_rows(self):
+        from xml.etree.ElementTree import fromstring
+        from ci_upgrade_support import compact_server_rtts
+        xml = ('<hierarchy><node bounds="[61,1156][901,1282]">'
+               '<node bounds="[61,1156][901,1282]" content-desc="Выбрать сервер QuicProbe"/>'
+               '<node text="145 мс"/></node>'
+               '<node content-desc="Выбрать сервер BareTcp"><node text="81 мс"/></node>'
+               '<node text="56 мс"/></hierarchy>')
+        self.assertEqual(compact_server_rtts(fromstring(xml)),
+                         {"QuicProbe": "145 мс", "BareTcp": "81 мс"})
+        for bad in ("—", "0 мс", "TCP · 145 мс"):
+            self.assertEqual(compact_server_rtts(fromstring(xml.replace("145 мс", bad))),
+                             {"BareTcp": "81 мс"})
+
+
 class ProcessExitTest(unittest.TestCase):
     def test_verified_absent_pid_and_zombie(self):
         self.assertTrue(old_process_terminated(GONE, PID, START))

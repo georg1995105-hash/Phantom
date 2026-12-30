@@ -14,6 +14,7 @@ import xml.etree.ElementTree as ET
 import urllib.request
 from ci_verify_installed_native import verify_native
 from ci_endpoint_proof import processes, tunnels, persisted_state, tcp_probe, udp_dns_probe
+from ci_upgrade_support import compact_server_rtts
 from ci_upgrade_support import fresh_ui_xml, wait_for_verified_main_exit
 
 PACKAGE = "xyz.wraithnet.phantom"
@@ -36,7 +37,7 @@ def report_crash(kind, error, traceback):
 sys.excepthook = report_crash
 
 
-def node(label, attempts=8, allow_legacy_update_prompt=False, *, forbidden=None, historical=None):
+def node(label, attempts=8, allow_legacy_update_prompt=False, *, forbidden=None):
     launcher_recovered = False
     legacy_prompt_dismissed = False
     root = None
@@ -60,15 +61,14 @@ def node(label, attempts=8, allow_legacy_update_prompt=False, *, forbidden=None,
                 return item
         visible_text = " ".join((item.get("text") or "") for item in root.iter("node"))
         if allow_legacy_update_prompt and not legacy_prompt_dismissed:
-            code, name = historical or (BASELINE_CODE, BASELINE_NAME)
             app_nodes = [item for item in root.iter("node") if item.get("package") == PACKAGE]
             texts = {item.get("text", "") for item in app_nodes}
             required = {"Обновление Phantom", "Позже", "Обновить"}
             versions = [match for text in texts if
                         (match := re.fullmatch(r"Версия (\d{1,3})\.(\d{1,3})\.(\d{1,3})", text))]
             if (required <= texts and len(versions) == 1 and
-                    tuple(map(int, versions[0].groups())) > tuple(map(int, name.split(".")))):
-                assert installed_version() == (code, name), "Historical OTA prompt is only expected on the baseline"
+                    tuple(map(int, versions[0].groups())) > tuple(map(int, BASELINE_NAME.split(".")))):
+                assert installed_version() == (BASELINE_CODE, BASELINE_NAME), "Historical OTA prompt is only expected on the baseline"
                 path = Path("upgrade-screens")
                 path.mkdir(exist_ok=True)
                 (path / "baseline-public-update-prompt.xml").write_text(ET.tostring(root, encoding="unicode"))
@@ -79,7 +79,7 @@ def node(label, attempts=8, allow_legacy_update_prompt=False, *, forbidden=None,
                 adb("shell", "input", "tap", str((left + right) // 2), str((top + bottom) // 2))
                 legacy_prompt_dismissed = True
                 print("Dismissed the observed public " + ".".join(versions[0].groups()) +
-                      f" update offer on baseline {name} via Later", flush=True)
+                      f" update offer on baseline {BASELINE_NAME} via Later", flush=True)
                 continue
         known_launcher = ("Pixel Launcher isn't responding" in visible_text or
                           "Quickstep isn't responding" in visible_text)
@@ -105,7 +105,7 @@ def node(label, attempts=8, allow_legacy_update_prompt=False, *, forbidden=None,
 
 def wait_compact_latencies(min_count=2, attempts=30, required=()):
     """Verify numerical RTTs without old TCP/QUIC/VPN source prefixes."""
-    last = []
+    measured = {}
     for _ in range(attempts):
         xml = fresh_ui_xml(PACKAGE, allow_missing=True)
         if xml is None:
@@ -113,16 +113,15 @@ def wait_compact_latencies(min_count=2, attempts=30, required=()):
             continue
         root = ET.fromstring(xml)
         last = [(item.get("text") or "") for item in root.iter("node")]
-        readings = [v for v in last if re.fullmatch(r"[1-9][0-9]* мс", v)]
+        measured = compact_server_rtts(root)
         assert not any(re.match(r"^(?:VPN|TCP|QUIC) · ", v) for v in last), (
             "Legacy transport labels leaked into server UI"
         )
-        measured = {item.get("content-desc", "") for item in root.iter("node")
-                    if any(child.get("text") in readings for child in item.iter("node"))}
-        if len(readings) >= min_count and all("Выбрать сервер " + name in measured for name in required):
-            return readings
+        if len(measured) >= min_count and all(name in measured for name in required):
+            print("Measured server RTTs", measured, flush=True)
+            return list(measured.values())
         time.sleep(0.5)
-    raise AssertionError(f"Expected {min_count} measured server pings, found {last[:40]}")
+    raise AssertionError(f"Expected {min_count} measured server pings including {required}, found {measured}")
 
 
 def verify_tun_transfer(host="198.18.0.1"):
@@ -143,8 +142,8 @@ def verify_tun_transfer(host="198.18.0.1"):
           flush=True)
 
 
-def tap(label, *, historical=None):
-    left, top, right, bottom = map(int, re.findall(r"\d+", node(label, allow_legacy_update_prompt=historical is not None, historical=historical).get("bounds")))
+def tap(label):
+    left, top, right, bottom = map(int, re.findall(r"\d+", node(label).get("bounds")))
     adb("shell", "input", "tap", str((left + right) // 2), str((top + bottom) // 2))
 
 
@@ -749,10 +748,9 @@ if os.environ.get("PHANTOM_ACTIVE_UPGRADE"):
     fixture = json.loads(Path("app/src/androidTest/assets/peers.json").read_text())["VLESS-XHTTP"]
     adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY,
                             "-a", "android.intent.action.VIEW", "-d", fixture + "#LiveUpgrade"]))
-    baseline = (91, "0.3.64")
-    node("LiveUpgrade", attempts=25, allow_legacy_update_prompt=True, historical=baseline)
-    tap("Подключить VPN", historical=baseline)
-    node("Подключено", attempts=30, allow_legacy_update_prompt=True, historical=baseline)
+    node("LiveUpgrade", attempts=25)
+    tap("Подключить VPN")
+    node("Подключено", attempts=30)
     verify_tun_transfer()
     before = persisted_state()
     assert before["profile_sha256"] and before["since"] > 0
