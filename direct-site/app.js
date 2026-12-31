@@ -42,13 +42,50 @@
     }
     return names.size<=40 && c.faq.every(f=>f&&txt(f.question,160)&&txt(f.answer,600)&&(f.store_link===undefined||typeof f.store_link==='boolean'));
   }
+  // Only paraphrase a known description. New release text always takes precedence.
+  const summaries = new Map([
+    ['subscriptions', {
+      original: "Добавляйте несколько подписок, импортируйте ссылки и ключи из буфера или по QR-коду. Новые провайдеры получают отдельные идентификаторы устройства.",
+      brief: 'Добавьте ссылку или ключ из буфера обмена либо отсканируйте QR-код подписки.'
+    }],
+    ['servers', {
+      original: "Пинг обновляется при смене сети. Для Hysteria 2 проверяется HTTPS через туннель. В режиме трёх замеров XHTTP учитывается разброс задержки, а при автоматическом переподключении в той же сети — скорость недавних загрузок. При зависании XHTTP можно разрешить переход на «Автовыбор» той же подписки.",
+      brief: 'Сравните время отклика серверов. Чем оно меньше, тем быстрее сервер отвечает.'
+    }],
+    ['traffic', {
+      original: "Выбирайте приложения для туннелирования, настройте DNS и доступ к локальной сети.",
+      brief: 'Выберите, какие приложения будут выходить в интернет через VPN.'
+    }],
+    ['interface', {
+      original: "Android 8.0+, телефоны, планшеты и TV. Темы, управление пультом и плитка быстрого доступа Android.",
+      brief: 'Смените тему на телефоне или управляйте подключением с пульта телевизора.'
+    }],
+    ['backup', {
+      original: "Защищайте копии подписок и настроек паролем. Старые архивы можно импортировать. На Android TV приложение проверяет записанный архив и показывает, где он сохранён.",
+      brief: 'Сохраните подписки и настройки в резервной копии и защитите её паролем.'
+    }],
+    ['ota', {
+      original: "Обновление из приложения с проверкой целостности и подписи. Дельта-патчи при наличии, иначе полный APK. После установки приложение пытается восстановить активный VPN в фоне и при открытии. Phantom получает только стабильные обновления.",
+      brief: 'Обновляйте Phantom прямо в приложении. Перед установкой оно проверит файл.'
+    }]
+  ]);
   function renderSite(site) {
     const c = site.catalog;
     const features = c.features.map((item,i)=>{
       const card=el('article',undefined,'feature-card');
       const mark=el('div',undefined,'feature-icon'); mark.append(icon(icons[item.id]||'check'));
       const num=el('span',String(i+1).padStart(2,'0'),'feature-number'); num.setAttribute('aria-hidden','true');
-      card.append(mark,num,el('h3',item.title),el('p',item.description)); return card;
+      const copy = summaries.get(item.id);
+      const summary = copy?.original === item.description ? copy.brief : null;
+      card.append(mark,num,el('h3',item.title),el('p',summary || item.description));
+      if (summary) {
+        const more = el('details', undefined, 'feature-detail');
+        const toggle = el('summary','Подробнее');
+        toggle.setAttribute('aria-label','Подробнее о функции «'+item.title+'»');
+        more.append(toggle,el('p',item.description));
+        card.append(more);
+      }
+      return card;
     });
     const groups = c.protocol_groups.map((group,i)=>{
       const card=el('article',undefined,'protocol-core'+(group.protocols.length>3?' protocol-xray':''));
@@ -82,7 +119,7 @@
     const coreCount=c.protocol_groups.length;
     title.replaceChildren(document.createTextNode(count(total,'протокол','протокола','протоколов')+'.'),el('br'),
       el('span',coreCount===2?'Два сетевых ядра.':count(coreCount,'сетевое ядро','сетевых ядра','сетевых ядер')+'.'));
-    document.getElementById('release-protocol-intro').textContent='Поддержка профилей через '+c.protocol_groups.map(g=>g.core).join(' и ')+' — в одном приложении.';
+    document.getElementById('release-protocol-intro').textContent='При импорте ссылки Phantom читает настройки подключения из профиля. Вручную выбирать сетевое ядро не нужно.';
     document.getElementById('release-changes-version').textContent=site.tag_name.slice(1);
     document.getElementById('release-notes').replaceChildren(...site.notes.map(n=>el('li',n)));
     document.querySelectorAll('[data-catalog]').forEach(n=>n.hidden=false);
@@ -107,5 +144,5 @@
       renderSite(site);
     })
     .catch(()=>{ /* Static official APK links and neutral information remain usable. */ })
-    .finally(()=>{window.clearTimeout(timeout);document.querySelectorAll('[data-catalog-fallback]:not([hidden])').forEach(n=>{if(n.textContent.startsWith('Актуальное описание'))n.textContent='Сведения о возможностях текущего релиза временно недоступны. APK можно скачать по постоянной ссылке.';});});
+    .finally(()=>window.clearTimeout(timeout));
 })();

@@ -5,14 +5,22 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#0b111a">
-  <meta name="description" content="Phantom — VPN-клиент для Android, планшетов и Android TV. Подписки, ключи, актуальные сетевые протоколы и официальный APK.">
+  <meta name="description" content="Скачайте официальный APK Phantom для Android и Android TV. Подключите свою подписку или выберите тариф и настройте VPN за четыре шага.">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Phantom — ваши подключения под контролем">
-  <meta property="og:description" content="Подписки и ключи, выбор серверов и настройки подключения. Актуальная информация из стабильного релиза.">
+  <meta property="og:locale" content="ru_RU">
+  <meta property="og:title" content="Phantom — VPN-клиент для Android и Android TV">
+  <meta property="og:description" content="Официальный APK, тарифы и пошаговая настройка подключения на телефоне, планшете и телевизоре.">
   <meta property="og:url" content="https://phantom.veor.pro/">
+  <meta property="og:image" content="https://phantom.veor.pro/assets/phantom-preview.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Phantom для Android и Android TV. Главный экран приложения с демонстрационными данными.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://phantom.veor.pro/assets/phantom-preview.png">
   <link rel="canonical" href="https://phantom.veor.pro/">
   <link rel="icon" type="image/svg+xml" href="./favicon.svg">
-  <link rel="stylesheet" href="./styles.css?v=20261211.4">
+  <link rel="stylesheet" href="./styles.css?v=20261231.1">
   <title>Phantom — VPN-клиент для Android</title>
 </head>
 <body>
@@ -20,6 +28,7 @@
   <svg class="icon-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
     <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></symbol>
     <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M5 18H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-9l-6 4zM7 9h10M7 13h6"/></symbol>
     <symbol id="i-layers" viewBox="0 0 24 24"><path d="m3 8 9-5 9 5-9 5-9-5Zm0 5 9 5 9-5M3 18l9 5 9-5"/></symbol>
     <symbol id="i-signal" viewBox="0 0 24 24"><path d="M4 20v-4m5 4v-8m5 8V8m5 12V4"/></symbol>
     <symbol id="i-route" viewBox="0 0 24 24"><rect x="3" y="3" width="6" height="6" rx="1.5"/><rect x="15" y="15" width="6" height="6" rx="1.5"/><path d="M6 9v9h9M9 6h9v5m-3-3 3 3 3-3"/></symbol>
@@ -50,13 +59,19 @@
       <div class="hero-copy">
         <div class="eyebrow"><span class="status-dot" aria-hidden="true"></span>VPN-клиент для Android</div>
         <h1 id="hero-title">Phantom<span class="title-dot">.</span></h1>
-        <p class="hero-heading">Ваши подключения.<br><span>Под вашим контролем.</span></p>
-        <p class="hero-description">Подписки, серверы и настройки — в одном приложении. Добавьте свой доступ и выберите, как подключаться.</p>
+        <p class="hero-heading">Ваши подписки<br><span>в одном приложении.</span></p>
+        <p class="hero-description">Для VPN нужна подписка или ключ. Используйте свои данные или выберите тариф Phantom.</p>
         <div class="hero-actions">
           <a class="button button-primary" href="https://phantom.veor.pro/download/phantom-universal-release.apk"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Скачать для Android</a>
-          <div class="hero-links"><a class="button-link" href="#interface">Посмотреть интерфейс <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a><a class="button-link mobile-protocol-link" href="#protocols">Протоколы <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a></div>
+          <a class="button button-secondary" href="https://go.veor.pro/#plans">Купить подписку <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
         </div>
         <div class="release-note"><span data-release>Последняя стабильная версия</span><span class="note-separator" aria-hidden="true">·</span><span>Универсальный APK</span></div>
+        <div class="hero-links">
+          <a class="button-link" href="#install">Установка и QR-код</a>
+          <a class="button-link" href="#interface">Интерфейс</a>
+          <a class="button-link mobile-protocol-link" href="#protocols">Протоколы</a>
+          <a class="button-link" href="https://t.me/PhantomVPN_HelpDesk"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>Поддержка</a>
+        </div>
         <div class="device-list" id="release-devices" data-catalog hidden aria-label="Поддерживаемые устройства"></div>
       </div>
       <div class="hero-visual">
@@ -69,14 +84,14 @@
     <section class="principles container" id="release-highlights" data-catalog hidden aria-label="Основные возможности"></section>
 
     <section class="section container" id="features" aria-labelledby="features-title">
-      <div class="section-heading"><div><span class="eyebrow">Возможности</span><h2 id="features-title">Всё важное.<br><span>Ничего лишнего.</span></h2></div><p>Понятное управление на каждый день — и отдельные настройки, когда нужно больше контроля.</p></div>
-      <p class="site-content-status" data-catalog-fallback>Актуальное описание возможностей загружается из стабильного релиза.</p>
+      <div class="section-heading"><div><span class="eyebrow">Возможности</span><h2 id="features-title">Что умеет <span>Phantom</span></h2></div><p>Начните с выбора сервера. Дополнительные настройки можно изменить в любой момент.</p></div>
+      <p class="site-content-status" data-catalog-fallback>Добавьте ссылку на подписку или ключ, выберите сервер и включите VPN. В настройках можно выбрать приложения, которые будут работать через VPN. <a href="#install">Как подключиться</a></p>
       <div class="feature-grid" id="release-features" data-catalog hidden></div>
     </section>
 
     <section class="section container protocol-section" id="protocols" aria-labelledby="protocols-title">
-      <div class="section-heading"><div><span class="eyebrow">Совместимость</span><h2 id="protocols-title">Протоколы.<br><span>Сетевые ядра.</span></h2></div><p id="release-protocol-intro">Поддерживаемые протоколы актуализируются вместе со стабильным релизом.</p></div>
-      <p class="site-content-status" data-catalog-fallback>Список протоколов временно недоступен. Ссылка на APK работает независимо.</p>
+      <div class="section-heading"><div><span class="eyebrow">Совместимость</span><h2 id="protocols-title">Протоколы подключения</h2></div><p id="release-protocol-intro">Протокол указан в настройках вашего сервера или в описании подписки.</p></div>
+      <p class="site-content-status" data-catalog-fallback>В профиле могут встречаться названия VLESS, Trojan или Shadowsocks. Если у вас готовая ссылка, добавьте её в Phantom — выбирать протокол вручную не нужно. <a href="https://github.com/georg1995105-hash/Phantom/releases/latest">Проверить сведения о выпуске</a></p>
       <div class="protocol-cores" id="release-protocols" data-catalog hidden></div>
       <p class="protocol-note">Доступность конкретных протоколов и транспортов зависит от конфигурации сервера и сети.</p>
     </section>
@@ -94,9 +109,43 @@
     </section>
 
     <section class="section container install-section" id="install" aria-labelledby="install-title">
-      <div class="section-heading"><div><span class="eyebrow">Начало работы</span><h2 id="install-title">От загрузки<br><span>до подключения.</span></h2></div><p id="release-install-summary">Официальный универсальный APK. Точная совместимость отображается по сведениям стабильного релиза.</p></div>
-      <ol class="steps"><li><span class="step-number" aria-hidden="true">1</span><h3>Скачайте Phantom</h3><p>Нажмите кнопку загрузки и получите последний официальный APK.</p></li><li><span class="step-number" aria-hidden="true">2</span><h3>Установите приложение</h3><p>Откройте скачанный файл. Android может попросить разрешить установку из браузера.</p></li><li><span class="step-number" aria-hidden="true">3</span><h3>Добавьте свой доступ</h3><p>Импортируйте совместимую подписку или ключ, выберите сервер и подключитесь.</p></li></ol>
-      <div class="client-note"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><p><strong>Phantom — это приложение-клиент.</strong> Для подключения нужна совместимая подписка или отдельный ключ. Установка приложения сама по себе не предоставляет VPN-доступ.</p></div>
+      <div class="section-heading">
+        <div><span class="eyebrow">Начало работы</span><h2 id="install-title">Первое подключение<br><span>за четыре шага</span></h2></div>
+        <p id="release-install-summary">Один APK для телефона, планшета и Android TV. Проверьте совместимость в <a href="https://github.com/georg1995105-hash/Phantom/releases/latest">описании выпуска</a>.</p>
+      </div>
+      <div class="install-layout">
+        <ol class="steps">
+          <li>
+            <span class="step-number" aria-hidden="true">1</span>
+            <h3>Установите Phantom</h3>
+            <p>Нажмите «Скачать для Android» и откройте APK из загрузок. Если Android запросит разрешение на установку, проверьте, что файл скачан с phantom.veor.pro.</p>
+          </li>
+          <li>
+            <span class="step-number" aria-hidden="true">2</span>
+            <h3>Скопируйте ссылку или ключ</h3>
+            <p>Возьмите данные у своего провайдера. Если подписки ещё нет, <a href="https://go.veor.pro/#plans">выберите тариф Phantom</a> и скопируйте ссылку после оплаты.</p>
+          </li>
+          <li>
+            <span class="step-number" aria-hidden="true">3</span>
+            <h3>Добавьте подписку</h3>
+            <p>В Phantom нажмите «Добавить подписку или ключ». Если у вас QR-код подписки от провайдера, нажмите значок сканера рядом с кнопкой.</p>
+            <a class="step-screen" href="./assets/start.webp" target="_blank" rel="noopener" aria-label="Открыть экран добавления подписки целиком">
+              <img src="./assets/start.webp" width="691" height="1536" loading="lazy" alt="Кнопка «Добавить подписку или ключ» и сканер справа">
+            </a>
+          </li>
+          <li>
+            <span class="step-number" aria-hidden="true">4</span>
+            <h3>Подключитесь к серверу</h3>
+            <p>Выберите сервер и нажмите кнопку питания. При первом запуске подтвердите запрос Android на VPN-подключение. В приложении появится статус «Подключено».</p>
+          </li>
+        </ol>
+        <aside class="install-qr" aria-labelledby="qr-title">
+          <h3 id="qr-title">Скачать APK по QR-коду</h3>
+          <img src="./assets/download-qr.svg" alt="QR-код для загрузки официального APK Phantom" width="245" height="245">
+          <p>Открыли сайт на компьютере или ТВ? Наведите камеру телефона на код, чтобы скачать приложение на телефон.</p>
+          <p>Для установки на Android TV откройте <strong>phantom.veor.pro</strong> в браузере телевизора или перенесите APK с телефона.</p>
+        </aside>
+      </div>
     </section>
 
     <section class="section container release-changes" id="release-changes" data-catalog hidden aria-labelledby="release-changes-title">
@@ -105,8 +154,16 @@
     </section>
 
     <section class="section container faq-section" aria-labelledby="faq-title">
-      <div><span class="eyebrow">Коротко о главном</span><h2 id="faq-title">Есть вопросы?</h2></div>
-      <p class="site-content-status" data-catalog-fallback>Ответы об актуальной версии временно недоступны. <a href="https://github.com/georg1995105-hash/Phantom/releases/latest">Официальные релизы</a>.</p>
+      <div>
+        <span class="eyebrow">Помощь</span><h2 id="faq-title">Есть вопросы?</h2>
+        <a class="button button-secondary help-button" href="https://t.me/PhantomVPN_HelpDesk"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>Поддержка в Telegram</a>
+      </div>
+      <div class="site-content-status" data-catalog-fallback>
+        <strong>Что входит в APK?</strong>
+        <p>APK устанавливает приложение. Для доступа к VPN добавьте ключ или подписку. <a href="https://go.veor.pro/#plans">Посмотреть тарифы</a></p>
+        <strong>Где найти последнюю версию?</strong>
+        <p>Кнопка «Скачать» ведёт на стабильную версию. Изменения перечислены в <a href="https://github.com/georg1995105-hash/Phantom/releases/latest">официальном выпуске</a>.</p>
+      </div>
       <div class="faq-list" id="release-faq" data-catalog hidden></div>
     </section>
 
@@ -114,6 +171,6 @@
   </main>
 
   <footer class="footer container"><a class="brand footer-brand" href="./"><svg class="brand-mark" viewBox="0 0 44 52" fill="none" aria-hidden="true"><path d="m22 3 17 7v17c0 10-7 17-17 22C12 44 5 37 5 27V10l17-7Z"/><path d="M17 35V16h8c10 0 10 12 0 12h-8"/></svg><span>Phantom</span></a><span class="copyright">© 2026 Phantom</span><nav aria-label="Ссылки проекта"><a href="https://github.com/georg1995105-hash/Phantom/releases/latest">Официальные релизы</a><a href="https://github.com/georg1995105-hash/Phantom">Исходный код</a><a href="https://go.veor.pro/">Магазин подписок</a></nav></footer>
-  <script src="./app.js?v=20261211.4" defer></script>
+  <script src="./app.js?v=20261231.1" defer></script>
 </body>
 </html>
