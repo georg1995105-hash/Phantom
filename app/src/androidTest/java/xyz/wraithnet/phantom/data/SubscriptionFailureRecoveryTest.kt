@@ -24,6 +24,7 @@ class SubscriptionFailureRecoveryTest {
         var dieAfter: String? = null
         val failNext = AtomicBoolean(false)
         val failSettings = AtomicBoolean(false)
+        var rejectSettingsWrites = false
         override fun getNoBackupFilesDir(): File = File(super.getNoBackupFilesDir(), prefix).apply { mkdirs() }
         override fun getSharedPreferences(name: String, mode: Int): SharedPreferences {
             val prefs = super.getSharedPreferences(prefix + name, mode)
@@ -40,7 +41,8 @@ class SubscriptionFailureRecoveryTest {
                             // Model the dangerous case where the memory map was
                             // changed before disk persistence reports failure.
                             if (name == "phantom_preferences" && failSettings.getAndSet(false)) return false
-                            return if (failNext.compareAndSet(true, false)) false else result
+                            if (name == "phantom_preferences" && rejectSettingsWrites) return false
+                            return if (name == "phantom_data" && failNext.compareAndSet(true, false)) false else result
                         }
                     }
                 }
@@ -64,7 +66,7 @@ class SubscriptionFailureRecoveryTest {
             val incoming = owner.copy(id = "incoming", source = "https://example.invalid/import")
             c.dieAfter = if (committed) "phantom_preferences" else "phantom_data"
             assertThrows(SimulatedDeath::class.java) {
-                old.restoreBackup(JSONArray().put(old.backupJson(incoming)), "new-device") {
+                old.restoreBackup(JSONArray().put(old.backupJson(incoming).put("providerHwid", "provider-device")), "new-device") {
                     put("theme", "LIGHT")
                 }
             }
@@ -75,9 +77,28 @@ class SubscriptionFailureRecoveryTest {
             assertEquals(if (committed) "new-device" else originalId, reopened.deviceId())
             assertEquals(if (committed) "LIGHT" else null, prefs.getString("theme", null))
             assertEquals(if (committed) listOf(owner, incoming) else listOf(owner), reopened.read())
+            val key = requireNotNull(ProviderIdentity.key(incoming.source))
+            assertEquals(if (committed) "provider-device" else null, data.getString(key, null))
+            if (committed) assertEquals("provider-device", reopened.deviceId(incoming.source))
             assertEquals(reopened.read(), SubscriptionStore(c).read())
             assertFalse(data.all.keys.any { it.startsWith("restore_stage_") || it == "pending_restore_id" })
         }
+    }
+
+    @Test fun unconfirmedRollbackRetainsStagingUntilSettingsAreDurable() {
+        val c = context()
+        val store = SubscriptionStore(c)
+        val data = c.getSharedPreferences("phantom_data", Context.MODE_PRIVATE)
+        val before = data.all
+        c.rejectSettingsWrites = true
+        assertThrows(IllegalStateException::class.java) {
+            store.restoreBackup(JSONArray().put(store.backupJson(sample())), null) { put("theme", "LIGHT") }
+        }
+        assertThrows(IllegalStateException::class.java) { SubscriptionStore(c).read() }
+        assertTrue(data.contains("pending_restore_id"))
+        c.rejectSettingsWrites = false
+        assertTrue(SubscriptionStore(c).read().isEmpty())
+        assertEquals(before, data.all)
     }
 
     @Test fun rejectedSettingsCommitRestoresBothPreferenceMaps() {

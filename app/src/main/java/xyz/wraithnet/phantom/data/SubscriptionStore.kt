@@ -39,6 +39,10 @@ class SubscriptionStore(context: Context) {
     private fun recoverPendingLocked() {
         val token = prefs.getString(RESTORE_ID, null) ?: return
         val committed = settings.getString(COMMITTED_ID, null) == token
+        // A failed settings commit AND failed rollback may leave the in-memory
+        // token older than disk. Wait for a confirmed synchronous write before
+        // discarding the only recoverable copy. On failure keep staging intact.
+        if (!committed) check(settings.edit().commit()) { "Не удалось подтвердить откат настроек" }
         val update = mutableMapOf<String, String?>(RESTORE_ID to null)
         for ((key, value) in prefs.all) {
             if (!key.startsWith(STAGED)) continue
