@@ -19,8 +19,8 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class SubscriptionFailureRecoveryTest {
     private class SimulatedDeath : Error()
-    private class IsolatedContext(base: Context) : ContextWrapper(base) {
-        private val prefix = "storage-fault-${UUID.randomUUID()}-"
+    private class IsolatedContext(base: Context,
+        private val prefix: String = "storage-fault-${UUID.randomUUID()}-") : ContextWrapper(base) {
         var dieAfter: String? = null
         val failNext = AtomicBoolean(false)
         val failSettings = AtomicBoolean(false)
@@ -71,6 +71,10 @@ class SubscriptionFailureRecoveryTest {
                 }
             }
             assertTrue(data.contains("pending_restore_id"))
+            c.rejectSettingsWrites = true
+            assertThrows(IllegalStateException::class.java) { SubscriptionStore(c).read() }
+            assertTrue(data.contains("pending_restore_id"))
+            c.rejectSettingsWrites = false
             c.failNext.set(true)
             assertThrows(IllegalStateException::class.java) { SubscriptionStore(c).deviceId() }
             val reopened = SubscriptionStore(c)
@@ -82,6 +86,35 @@ class SubscriptionFailureRecoveryTest {
             if (committed) assertEquals("provider-device", reopened.deviceId(incoming.source))
             assertEquals(reopened.read(), SubscriptionStore(c).read())
             assertFalse(data.all.keys.any { it.startsWith("restore_stage_") || it == "pending_restore_id" })
+        }
+    }
+
+    @Test fun diskStateAcrossForcedStop() {
+        val phase = InstrumentationRegistry.getArguments().getString("restorePhase")
+        org.junit.Assume.assumeTrue(phase == "stage" || phase == "reopen")
+        for (committed in listOf(false, true)) {
+            val c = IsolatedContext(InstrumentationRegistry.getInstrumentation().targetContext,
+                "cold-restore-$committed-")
+            val store = SubscriptionStore(c)
+            val data = c.getSharedPreferences("phantom_data", Context.MODE_PRIVATE)
+            val preferences = c.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
+            val source = "https://example.invalid/restart"
+            val key = requireNotNull(ProviderIdentity.key(source))
+            if (phase == "stage") {
+                assertTrue(data.all.isEmpty() && preferences.all.isEmpty())
+                val record = store.backupJson(sample().copy(source = source)).put("providerHwid", "cold-id")
+                c.dieAfter = if (committed) "phantom_preferences" else "phantom_data"
+                assertThrows(SimulatedDeath::class.java) {
+                    store.restoreBackup(JSONArray().put(record), null) { put("theme", "LIGHT") }
+                }
+            } else {
+                assertTrue(data.contains("pending_restore_id"))
+                assertEquals(if (committed) listOf(source) else emptyList(), store.read().map { it.source })
+                assertEquals(if (committed) "LIGHT" else null, preferences.getString("theme", null))
+                assertEquals(if (committed) "cold-id" else null, data.getString(key, null))
+                assertFalse(data.contains("pending_restore_id"))
+                assertEquals(store.read(), SubscriptionStore(c).read())
+            }
         }
     }
 
