@@ -653,13 +653,6 @@ def verify_active_label_ownership(apk, active_raw):
     path = Path("upgrade-screens/active-session-ownership.json")
     expected_profile = hashlib.sha256(active_raw.encode()).hexdigest()
     rejected_name = "Sweden-Rejected-Provider"
-    # Structurally valid provider JSON must reach native preflight, where the
-    # unsupported transport is rejected without replacing the active tunnel.
-    # Empty outbounds are now correctly rejected earlier by the importer.
-    rejected_profile = json.dumps({"remarks": rejected_name, "outbounds": [
-        {"protocol": "vless", "settings": {"vnext": [{"address": "192.0.2.1", "port": 443,
-            "users": [{"id": "00000000-0000-4000-8000-000000000001"}]}]},
-            "streamSettings": {"network": "quic"}}]}, separators=(",", ":"))
     try:
         assert adb("shell", "getprop", "ro.kernel.qemu").strip() == "1", "Refusing a physical device"
         assert adb("shell", "id", "-u").strip() == "2000", "TUN test traffic must remain a separate shell UID"
@@ -675,8 +668,6 @@ def verify_active_label_ownership(apk, active_raw):
         initial_selection = read_private_preferences().get("selected_server_id")
         assert initial_selection, "The connected profile has no persisted UI selection"
         proof["initial_selected_server_id"] = initial_selection
-        adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY, "-a", "android.intent.action.SEND",
-            "-t", "text/plain", "--es", "android.intent.extra.TEXT", rejected_profile]))
         show_servers()
         tap_in_list("Выбрать сервер " + rejected_name)
         for _ in range(20):
@@ -790,6 +781,16 @@ tap("Главная")
 visible_after_scroll("В избранное", max_swipes=10)
 tap("В избранное")
 tap("Главная")
+# Current imports reject unsupported transports before persistence. Only
+# the historical app can create this genuine legacy selection. No DB edits.
+rejected_name = "Sweden-Rejected-Provider"
+rejected_profile = json.dumps({"remarks": rejected_name, "outbounds": [
+    {"protocol": "vless", "settings": {"vnext": [{"address": "192.0.2.1", "port": 443,
+        "users": [{"id": "00000000-0000-4000-8000-000000000001"}]}]},
+        "streamSettings": {"network": "quic"}}]}, separators=(",", ":"))
+adb("shell", shlex.join(["am", "start", "-W", "-n", ACTIVITY, "-a", "android.intent.action.SEND",
+    "-t", "text/plain", "--es", "android.intent.extra.TEXT", rejected_profile]))
+visible_after_scroll("Выбрать сервер " + rejected_name, max_swipes=12)
 measured_full_install(new, "-r")
 verify_native(new, PACKAGE)
 current_code, current_name = installed_version()

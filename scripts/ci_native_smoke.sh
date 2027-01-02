@@ -75,9 +75,23 @@ if [ "$preflight_rc" -eq 0 ]; then
     if [ "$observer_rc" -eq 124 ] || [ "$observer_rc" -eq 137 ]; then
         adb shell am force-stop xyz.wraithnet.phantom || true
     fi
+    # Isolate the slow real-network probes and cross-process VPN suites.
+    # Preserve the remaining suite's deadline, all assertions and all failures.
+    probes="xyz.wraithnet.phantom.service.LatencyProbeAndroidTest,xyz.wraithnet.phantom.service.DualCoreNativeSmokeTest"
     timeout --signal=TERM --kill-after=15s 480s ./gradlew --no-daemon --max-workers=1 -PnativeSmoke \
-        "-Pandroid.testInstrumentationRunnerArguments.notClass=$preflight,$ota,$observer,$theme" :app:connectedDebugAndroidTest
+        "-Pandroid.testInstrumentationRunnerArguments.class=$probes" :app:connectedDebugAndroidTest
+    probes_rc=$?
+    mkdir -p full-native-evidence/transport
+    if [ -d app/build/outputs/androidTest-results ]; then
+        cp -a app/build/outputs/androidTest-results full-native-evidence/transport/ || true
+    fi
+    if [ "$probes_rc" -ne 0 ]; then
+        adb shell am force-stop xyz.wraithnet.phantom || true
+    fi
+    timeout --signal=TERM --kill-after=15s 480s ./gradlew --no-daemon --max-workers=1 -PnativeSmoke \
+        "-Pandroid.testInstrumentationRunnerArguments.notClass=$preflight,$ota,$observer,$theme,$probes" :app:connectedDebugAndroidTest
     rc=$?
+    if [ "$probes_rc" -ne 0 ]; then rc=$probes_rc; fi
 else
     rc=$preflight_rc
 fi

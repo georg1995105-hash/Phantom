@@ -154,7 +154,17 @@ class LatencyProbeAndroidTest {
         addr.put("address", "10.0.2.2")
         peer.getJSONObject("streamSettings").remove("sockopt")
         val profile = SubscriptionParser.parse(raw.toString()).servers.single()
-        assertTrue((LatencyProbe.measureServer(instrumentation.targetContext, profile).milliseconds ?: 0) > 0)
+        val ctx = instrumentation.targetContext
+        // The visible primary is deliberately offline. The live fallback
+        // must never make that row look reachable in the list.
+        assertEquals(listOf(TcpEndpoint("127.0.0.1", 34999)), TcpEndpoint.listEntries(profile))
+        assertNull(LatencyProbe.measureServer(ctx, profile).milliseconds)
+        val reachable = JSONObject(raw.toString())
+        val primary = reachable.getJSONArray("outbounds").getJSONObject(1)
+            .getJSONObject("settings").getJSONArray("vnext").getJSONObject(0)
+        primary.put("address", "10.0.2.2").put("port", addr.getInt("port"))
+        val control = SubscriptionParser.parse(reachable.toString()).servers.single()
+        assertTrue((LatencyProbe.measureServer(ctx, control).milliseconds ?: 0) > 0)
         val timing = ProfileLatencyClient.measure(instrumentation.targetContext,
             XrayConfigBuilder.build(profile), false, target, 6_000)
         assertTrue((timing?.milliseconds ?: 0) >= 45)
