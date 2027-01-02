@@ -21,6 +21,7 @@ class SubscriptionFailureRecoveryTest {
     private class IsolatedContext(base: Context) : ContextWrapper(base) {
         private val prefix = "storage-fault-${UUID.randomUUID()}-"
         val failNext = AtomicBoolean(false)
+        val failSettings = AtomicBoolean(false)
         override fun getNoBackupFilesDir(): File = File(super.getNoBackupFilesDir(), prefix).apply { mkdirs() }
         override fun getSharedPreferences(name: String, mode: Int): SharedPreferences {
             val prefs = super.getSharedPreferences(prefix + name, mode)
@@ -32,6 +33,7 @@ class SubscriptionFailureRecoveryTest {
                             val result = editor.commit()
                             // Model the dangerous case where the memory map was
                             // changed before disk persistence reports failure.
+                            if (name == "phantom_preferences" && failSettings.getAndSet(false)) return false
                             return if (failNext.compareAndSet(true, false)) false else result
                         }
                     }
@@ -43,6 +45,40 @@ class SubscriptionFailureRecoveryTest {
     private val password = "test-архив-2026".toCharArray()
     private fun sample() = SubscriptionParser.parse(
         "vless://00000000-0000-0000-0000-000000000001@example.org:443#Saved")
+
+    @Test fun rejectedSettingsCommitRestoresBothPreferenceMaps() {
+        val c = context()
+        val store = SubscriptionStore(c)
+        val data = c.getSharedPreferences("phantom_data", Context.MODE_PRIVATE)
+        val prefs = c.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
+        val owner = sample()
+        store.write(listOf(owner))
+        assertTrue(prefs.edit().putString("theme", "FOREST").commit())
+        val oldData = data.all
+        val oldPrefs = prefs.all
+        val incoming = JSONArray().put(store.backupJson(owner.copy(id = "incoming")))
+        c.failSettings.set(true)
+        assertThrows(IllegalStateException::class.java) {
+            PhantomBackup.restore(c, PhantomBackup.Snapshot(incoming, JSONObject().put("theme", "LIGHT"), null))
+        }
+        assertFalse(c.failSettings.get())
+        assertEquals(oldData, data.all)
+        assertEquals(oldPrefs, prefs.all)
+        assertEquals(listOf(owner), SubscriptionStore(c).read())
+    }
+
+    @Test fun legacyOwnersKeepTheirSlotsWhenAnUnrelatedArchiveIsRestored() {
+        val c = context()
+        val store = SubscriptionStore(c)
+        val first = sample()
+        val second = first.copy(title = "Other")
+        store.write(listOf(first, second))
+        val added = sample().copy(source = "https://example.invalid/import")
+        store.restoreBackup(JSONArray().put(store.backupJson(added)), null) {}
+        val data = c.getSharedPreferences("phantom_data", Context.MODE_PRIVATE)
+        assertTrue(data.edit().putString("subscriptions", "{broken").commit())
+        assertEquals(listOf(first, second, added), SubscriptionStore(c).read())
+    }
 
     @Test fun commitFailureDoesNotPublishAnUnconfirmedStoreSnapshot() {
         val context = context()

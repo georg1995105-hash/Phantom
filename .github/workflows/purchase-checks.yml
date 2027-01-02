@@ -44,12 +44,35 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: gradle
-      - name: Prepare pinned Xray and Android SDK
+      - name: Recover pinned AndroidLib source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: 2dust/AndroidLibXrayLite
+          ref: b5a377087e74eaa34e86718710b04c50f4b767f5
+          path: pinned-lite
+          persist-credentials: false
+      - name: Recover pinned Xray source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: XTLS/Xray-core
+          ref: 676eaf66f8f05d4d558ee7a74b4736623d3feeb9
+          path: pinned-core
+          persist-credentials: false
+      - name: Select reproducible native Java toolchain
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '21.0.13+2'
+      - name: Select reproducible native Go toolchain
+        uses: actions/setup-go@0a12ed9d6a96ab950c8f026ed9f722fe0da7ef32
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Reproduce reviewed Xray on all four ABIs
         run: |
           set -euo pipefail
-          mkdir -p app/libs
-          curl --retry 3 -fSL -o app/libs/libv2ray.aar https://github.com/2dust/AndroidLibXrayLite/releases/download/v26.11.9/libv2ray.aar
-          echo 'cdfef146218233a31a8b52c8b1016557730d3b63fc121d4c84cacea50e669155  app/libs/libv2ray.aar' | sha256sum -c -
+          bash tools/mobile-xhttp/universal/build_engine.sh
+          echo 'a7e4965a79b65cd4160f822b6cc8d82162a02faba44027b27372d2e44eb9a4d7  app/libs/libv2ray.aar' | sha256sum -c -
           SDKMGR=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)
           "$SDKMGR" --install 'platforms;android-35' 'build-tools;35.0.0'
 

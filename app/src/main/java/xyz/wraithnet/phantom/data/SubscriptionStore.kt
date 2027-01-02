@@ -197,9 +197,11 @@ class SubscriptionStore(context: Context) {
         // A successful restore commits a new set of owners. Recovery may use
         // earlier profiles only for the same ID and source. New or replaced
         // owners must remain present, including on a previously empty device.
-        val prior = current.associateBy { it.id }
-        val fallback = decoded.map { restored ->
-            prior[restored.id]?.takeIf { it.source == restored.source } ?: restored
+        // merge preserves slots even for legacy records with non-unique IDs.
+        val fallback = decoded.mapIndexed { index, restored ->
+            current.getOrNull(index)?.takeIf {
+                it.id == restored.id && it.source == restored.source
+            } ?: restored
         }
         values[PREVIOUS] = if (fallback == decoded) encrypted
             else cipher.protectSnapshot(JSONArray(fallback.map(::toJson)).toString())
