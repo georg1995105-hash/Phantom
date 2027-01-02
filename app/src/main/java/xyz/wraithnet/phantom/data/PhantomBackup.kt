@@ -48,12 +48,19 @@ object PhantomBackup {
         }
     }
 
+    internal fun readDeviceId(root: JSONObject): String? {
+        if (root.isNull("deviceId")) return null
+        val id = root.opt("deviceId")
+        require(id is String) { "Недопустимый ID устройства" }
+        return id.takeIf { it.isNotBlank() }.also(::verifyDeviceId)
+    }
+
     internal fun verifySubscriptions(array: JSONArray) {
         for (i in 0 until array.length()) {
             val item = array.optJSONObject(i)
                 ?: throw IllegalArgumentException("Повреждённая подписка в архиве")
-            require(item.optString("id").isNotBlank() &&
-                    item.optString("title").isNotBlank() &&
+            require((item.opt("id") as? String)?.isNotBlank() == true &&
+                    (item.opt("title") as? String)?.isNotBlank() == true &&
                     item.has("source") && item.opt("source") is String) {
                 "В подписке отсутствуют необходимые поля"
             }
@@ -69,7 +76,7 @@ object PhantomBackup {
                 val server = servers.optJSONObject(j)
                     ?: throw IllegalArgumentException("Повреждённая запись сервера")
                 require(listOf("id", "name", "scheme", "raw").all {
-                    server.optString(it).isNotBlank()
+                    (server.opt(it) as? String)?.isNotBlank() == true
                 }) { "В архиве неполная конфигурация сервера" }
                 require(serverIds.add(server.getString("id"))) {
                     "В подписке повторяется идентификатор сервера"
@@ -154,8 +161,7 @@ object PhantomBackup {
             ?: throw IllegalArgumentException("В архиве нет настроек")
         verifySubscriptions(subscriptions)
         verifySettings(settings)
-        val deviceId = root.optString("deviceId").takeIf { it.isNotBlank() }
-        verifyDeviceId(deviceId)
+        val deviceId = readDeviceId(root)
         return Snapshot(subscriptions, settings, deviceId, root.getInt("version"))
     }
 

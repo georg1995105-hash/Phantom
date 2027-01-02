@@ -65,6 +65,38 @@ class PhantomBackupRestoreTest {
             assertTrue(xyz.wraithnet.phantom.service.VpnSettingsBridge.read(context).smoothAuto)
             assertEquals(9, prefs.getInt("ping_timeout_seconds", 0))
             assertFalse(prefs.getBoolean("auto_apk_updates", true))
+
+            // Corrupt the active snapshot on the first install, then reopen.
+            assertTrue(data.edit().putString("subscriptions", "{broken").commit())
+            assertEquals(original, SubscriptionStore(context).read())
+
+            val previousData = data.all
+            val previousSettings = prefs.all
+            val record = archive.subscriptions.getJSONObject(0)
+            val server = record.getJSONArray("servers").getJSONObject(0)
+            val raw = server.getString("raw")
+            for (bad in listOf(org.json.JSONObject.NULL, 123, org.json.JSONArray())) {
+                server.put("raw", bad)
+                assertThrows(IllegalArgumentException::class.java) { PhantomBackup.restore(context, archive) }
+                assertEquals(previousData, data.all)
+                assertEquals(previousSettings, prefs.all)
+            }
+            server.put("raw", raw)
+
+            // Failure between the two stores must roll back the fallback as well.
+            record.put("id", "replacement")
+            val incoming = org.json.JSONArray().put(record)
+            assertThrows(java.io.IOException::class.java) {
+                store.restoreBackup(incoming, null) { throw java.io.IOException("test settings failure") }
+            }
+            assertEquals(previousData, data.all)
+            assertEquals(original, SubscriptionStore(context).read())
+
+            val replacement = original[0].copy(id = "replacement")
+            val updated = store.restoreBackup(incoming, null) {}
+            assertEquals(listOf(replacement, original[1]), updated)
+            assertTrue(data.edit().putString("subscriptions", "{broken").commit())
+            assertEquals(updated, SubscriptionStore(context).read())
         } finally {
             restorePrefs(data, savedData)
             restorePrefs(prefs, savedPrefs)

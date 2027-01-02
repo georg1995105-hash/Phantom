@@ -132,8 +132,7 @@ internal object PhantomBackupArchive {
             require(count in 0..MAX_RECORDS) { "Недопустимое число подписок в архиве" }
             val settings = manifest.getJSONObject("settings")
             PhantomBackup.verifySettings(settings)
-            val device = manifest.optString("deviceId").takeIf(String::isNotBlank)
-            PhantomBackup.verifyDeviceId(device)
+            val device = PhantomBackup.readDeviceId(manifest)
             val records = JSONArray()
             repeat(count) { index ->
                 val record = JSONObject(readEntry(index + 1, "subscriptions/$index", PhantomBackup.MAX_SIZE))
