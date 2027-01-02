@@ -18,8 +18,10 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class SubscriptionFailureRecoveryTest {
+    private class SimulatedDeath : Error()
     private class IsolatedContext(base: Context) : ContextWrapper(base) {
         private val prefix = "storage-fault-${UUID.randomUUID()}-"
+        var dieAfter: String? = null
         val failNext = AtomicBoolean(false)
         val failSettings = AtomicBoolean(false)
         override fun getNoBackupFilesDir(): File = File(super.getNoBackupFilesDir(), prefix).apply { mkdirs() }
@@ -31,6 +33,10 @@ class SubscriptionFailureRecoveryTest {
                     return object : SharedPreferences.Editor by editor {
                         override fun commit(): Boolean {
                             val result = editor.commit()
+                            if (name == dieAfter && result) {
+                                dieAfter = null
+                                throw SimulatedDeath()
+                            }
                             // Model the dangerous case where the memory map was
                             // changed before disk persistence reports failure.
                             if (name == "phantom_preferences" && failSettings.getAndSet(false)) return false
@@ -45,6 +51,34 @@ class SubscriptionFailureRecoveryTest {
     private val password = "test-архив-2026".toCharArray()
     private fun sample() = SubscriptionParser.parse(
         "vless://00000000-0000-0000-0000-000000000001@example.org:443#Saved")
+
+    @Test fun restartOnEitherSideOfTheSettingsCommitIsIdempotent() {
+        for (committed in listOf(false, true)) {
+            val c = context()
+            val old = SubscriptionStore(c)
+            val owner = sample()
+            old.write(listOf(owner))
+            val prefs = c.getSharedPreferences("phantom_preferences", Context.MODE_PRIVATE)
+            val data = c.getSharedPreferences("phantom_data", Context.MODE_PRIVATE)
+            val originalId = old.deviceId()
+            val incoming = owner.copy(id = "incoming", source = "https://example.invalid/import")
+            c.dieAfter = if (committed) "phantom_preferences" else "phantom_data"
+            assertThrows(SimulatedDeath::class.java) {
+                old.restoreBackup(JSONArray().put(old.backupJson(incoming)), "new-device") {
+                    put("theme", "LIGHT")
+                }
+            }
+            assertTrue(data.contains("pending_restore_id"))
+            c.failNext.set(true)
+            assertThrows(IllegalStateException::class.java) { SubscriptionStore(c).deviceId() }
+            val reopened = SubscriptionStore(c)
+            assertEquals(if (committed) "new-device" else originalId, reopened.deviceId())
+            assertEquals(if (committed) "LIGHT" else null, prefs.getString("theme", null))
+            assertEquals(if (committed) listOf(owner, incoming) else listOf(owner), reopened.read())
+            assertEquals(reopened.read(), SubscriptionStore(c).read())
+            assertFalse(data.all.keys.any { it.startsWith("restore_stage_") || it == "pending_restore_id" })
+        }
+    }
 
     @Test fun rejectedSettingsCommitRestoresBothPreferenceMaps() {
         val c = context()

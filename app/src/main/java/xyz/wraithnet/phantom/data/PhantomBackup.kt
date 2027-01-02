@@ -260,53 +260,34 @@ object PhantomBackup {
         for (key in keys) if (snapshot.settings.has(key)) exportedSettings.put(key, snapshot.settings.get(key))
         if (!snapshot.settings.has(LatencyProbe.STALL_AUTO)) exportedSettings.remove(LatencyProbe.STALL_AUTO)
         verifySettings(exportedSettings)
-        fun restorePreviousSettings() {
-            val rollback = settings.edit()
-            for (key in keys) {
-                when (val value = oldSettings[key]) {
-                    is String -> rollback.putString(key, value)
-                    is Boolean -> rollback.putBoolean(key, value)
-                    is Int -> rollback.putInt(key, value)
-                    is Set<*> -> rollback.putStringSet(key, value.filterIsInstance<String>().toSet())
-                    null -> rollback.remove(key)
-                }
-            }
-            check(rollback.commit()) { "Не удалось откатить настройки" }
-        }
         val restored = SubscriptionStore(context).restoreBackup(snapshot.subscriptions, snapshot.deviceId,
             recoverUnreadableStore = recoverUnreadableStore, exportSettings = exportedSettings) {
-            val edit = settings.edit()
+            val edit = this
             // A legacy archive carries no consent to change countries.
-            if (!snapshot.settings.has(LatencyProbe.STALL_AUTO)) edit.remove(LatencyProbe.STALL_AUTO)
+            if (!snapshot.settings.has(LatencyProbe.STALL_AUTO)) edit[LatencyProbe.STALL_AUTO] = null
             // v2 captures all supported preferences; missing values mean defaults.
             // v1 lacked some keys: preserve current values for backward compatibility.
             if (snapshot.version >= 2) {
-                for (key in knownKeys) if (!snapshot.settings.has(key)) edit.remove(key)
+                for (key in knownKeys) if (!snapshot.settings.has(key)) edit[key] = null
                 // Expansion belongs to each subscription. Preserve unrelated local groups.
                 for (i in 0 until snapshot.count) {
                     val key = EXPANSION_PREFIX + snapshot.subscriptions.getJSONObject(i).getString("id")
-                    if (!snapshot.settings.has(key)) edit.remove(key)
+                    if (!snapshot.settings.has(key)) edit[key] = null
                 }
             }
             for (key in textKeys) {
-                if (snapshot.settings.has(key)) edit.putString(key, snapshot.settings.getString(key))
+                if (snapshot.settings.has(key)) edit.put(key, snapshot.settings.getString(key))
             }
             for (key in booleanKeys) {
-                if (snapshot.settings.has(key)) edit.putBoolean(key, snapshot.settings.getBoolean(key))
+                if (snapshot.settings.has(key)) edit.put(key, snapshot.settings.getBoolean(key))
             }
             for (key in setKeys.filter(snapshot.settings::has)) {
                 val list = snapshot.settings.getJSONArray(key)
-                edit.putStringSet(key, (0 until list.length()).map { list.getString(it) }.toSet())
+                edit.put(key, (0 until list.length()).map { list.getString(it) }.toSet())
             }
-            if (snapshot.settings.has(TIMEOUT_KEY)) edit.putInt(TIMEOUT_KEY, snapshot.settings.getInt(TIMEOUT_KEY))
+            if (snapshot.settings.has(TIMEOUT_KEY)) edit.put(TIMEOUT_KEY, snapshot.settings.getInt(TIMEOUT_KEY))
             for (key in snapshot.settings.keys().asSequence().filter { it.startsWith(EXPANSION_PREFIX) }) {
-                edit.putBoolean(key, snapshot.settings.getBoolean(key))
-            }
-            try {
-                check(edit.commit()) { "Не удалось сохранить настройки" }
-            } catch (failure: Exception) {
-                runCatching { restorePreviousSettings() }.exceptionOrNull()?.let(failure::addSuppressed)
-                throw failure
+                edit.put(key, snapshot.settings.getBoolean(key))
             }
         }
         return restored.size

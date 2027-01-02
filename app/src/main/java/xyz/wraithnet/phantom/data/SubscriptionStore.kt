@@ -23,20 +23,44 @@ class SubscriptionStore(context: Context) {
         private const val PICKS = "subscription_picks"
         private const val CURRENT = "subscriptions"
         private const val PREVIOUS = "subscriptions_previous"
+        private const val RESTORE_ID = "pending_restore_id"
+        private const val COMMITTED_ID = "committed_restore_id"
+        private const val STAGED = "restore_stage_"
+        private val providerKey = Regex("provider_hwid_[a-zA-Z0-9_-]{43}")
     }
 
     private fun commitValues(values: Map<String, String?>, message: String) =
         DurablePreferences.write(prefs,
             if (CURRENT in values && PICKS !in values) values + (PICKS to null) else values, message)
 
+    // Only ciphertext and the existing device bindings go into the staging area.
+    // The settings file is the commit point. Promotion and cleanup are one disk
+    // write, so an interrupted promotion can safely be repeated by any reader.
+    private fun recoverPendingLocked() {
+        val token = prefs.getString(RESTORE_ID, null) ?: return
+        val committed = settings.getString(COMMITTED_ID, null) == token
+        val update = mutableMapOf<String, String?>(RESTORE_ID to null)
+        for ((key, value) in prefs.all) {
+            if (!key.startsWith(STAGED)) continue
+            val target = key.removePrefix(STAGED)
+            check(target == CURRENT || target == PREVIOUS || target == "device_id" || providerKey.matches(target))
+            if (committed) update[target] = value as String
+            update[key] = null
+        }
+        check(!committed || (CURRENT in update && PREVIOUS in update))
+        commitValues(update, "Не удалось завершить восстановление подписок")
+    }
+
     // Legacy backup identity. Never send this value directly in a request.
     internal fun deviceId(): String = synchronized(lock) {
+        recoverPendingLocked()
         prefs.getString("device_id", null) ?: UUID.randomUUID().toString().also {
             commitValues(mapOf("device_id" to it), "Не удалось сохранить ID устройства")
         }
     }
 
     fun deviceId(source: String): String = synchronized(lock) {
+        recoverPendingLocked()
         val key = requireNotNull(ProviderIdentity.key(source)) { "Некорректный адрес подписки" }
         prefs.getString(key, null)?.let { return@synchronized it }
         // Only origins already in the pre-upgrade collection may retain an old binding.
@@ -62,6 +86,7 @@ class SubscriptionStore(context: Context) {
 
     /** Do not silently turn malformed saved subscriptions into an empty list. */
     private fun readLocked(): List<Subscription> {
+        recoverPendingLocked()
         val current = prefs.getString(CURRENT, null)
         val previous = prefs.getString(PREVIOUS, null)
         if (current == null && previous == null) return emptyList()
@@ -139,7 +164,7 @@ class SubscriptionStore(context: Context) {
     // collection that has become readable since the dialog was opened.
     internal fun startFreshAfterFailure() {
         restoreBackup(JSONArray(), null, recoverUnreadableStore = true, onlyIfUnreadable = true) {
-            DurablePreferences.write(settings, VpnResumeProfile.cleared + mapOf(
+            putAll(VpnResumeProfile.cleared + mapOf(
                 "selected_server_id" to null, "selected_subscription_id" to null, "pinned_sub_id" to null))
         }
     }
@@ -149,7 +174,8 @@ class SubscriptionStore(context: Context) {
         recoverUnreadableStore: Boolean = false,
         exportSettings: JSONObject = JSONObject(),
         onlyIfUnreadable: Boolean = false,
-        saveSettings: () -> Unit): List<Subscription> = synchronized(lock) {
+        saveSettings: MutableMap<String, Any?>.() -> Unit): List<Subscription> = synchronized(lock) {
+        recoverPendingLocked()
         val before = mutableMapOf(CURRENT to prefs.getString(CURRENT, null),
             PREVIOUS to prefs.getString(PREVIOUS, null), "device_id" to prefs.getString("device_id", null))
         before[PICKS] = prefs.getString(PICKS, null)
@@ -209,14 +235,18 @@ class SubscriptionStore(context: Context) {
             values[key] = id
         }
         deviceId?.let { values["device_id"] = it }
+        val token = UUID.randomUUID().toString()
+        val preferences = mutableMapOf<String, Any?>().apply(saveSettings)
+        preferences[COMMITTED_ID] = token
+        commitValues(values.mapKeys { STAGED + it.key } + (RESTORE_ID to token),
+            "Не удалось сохранить подписки")
         try {
-            commitValues(values, "Не удалось сохранить подписки")
-            saveSettings()
+            DurablePreferences.write(settings, preferences)
         } catch (failure: Exception) {
-            runCatching { commitValues(before, "Не удалось откатить подписки") }
-                .exceptionOrNull()?.let(failure::addSuppressed)
+            runCatching { recoverPendingLocked() }.exceptionOrNull()?.let(failure::addSuppressed)
             throw failure
         }
+        recoverPendingLocked()
         decoded
     }
 
